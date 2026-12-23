@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs the sandboxed executable that build.sh makes, with leave to open files
+# and to read the working directory's name, and nothing else.
+build=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/../build" && pwd) || exit 2
+if [ "${1-}" = lsp ]; then
+    shift
+    set -- lsp --stdlib "$build/stdlib" "$@"
+fi
+exec "$build/goose-tools.elf" --allow-files / --allow-env PWD -- "$@"

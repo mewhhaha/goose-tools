@@ -1,0 +1,26 @@
+name: Tools
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: ['-O0', '-O2']
+    env:
+      GOOSE_OPT: ${{ matrix.opt }}
+      GOOSEW_DAEMON: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: ./build.sh
+      - run: python3 tests/test_format.py
+      - run: python3 tests/test_lsp.py
+      - run: git ls-files -z '*.goose' | xargs -0 bin/goose-tools fmt --check
