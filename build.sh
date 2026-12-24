@@ -25,25 +25,25 @@ unpack() {
     tar -xzf "$archive" -C "$stage"
 }
 
-pkg=goose-to-wasm-v2026.6-18-linux-x64
+pkg=goose-to-wasm-v2026.6-24-linux-x64
 if [[ -n "${GOOSEW:-}" ]]; then
     goosew_bin="$GOOSEW"
 elif [[ -x "$HOME/.local/opt/$pkg/bin/goosew" ]]; then
     goosew_bin="$HOME/.local/opt/$pkg/bin/goosew"
 else
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-18/$pkg.tar.gz" \
-        39083d4f19847448574878d76729a34098663450b2c7aaeeaa92371bdce6963c
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-24/$pkg.tar.gz" \
+        f7b77b426273f05e1e5e1770f23d1cf6910ba47cdbbda015a4072328cbe762d3
     goosew_bin="$stage/$pkg/bin/goosew"
 fi
-wtime_bin_sha=276648f3bf0c013aa70ec35327419267f5b91c17fea4213b4e2711d16ab07f71
-wtime_home="$HOME/.local/opt/wtime-v0.18.39/wtime-aot"
+wtime_bin_sha=4089f5919cd096a35c647f94e8d31339f0231a29fe80304fafbe1f76d0552a0a
+wtime_home="$HOME/.local/opt/wtime-v0.18.48/wtime-aot"
 if [[ -n "${WTIME_AOT:-}" ]]; then
     wtime_bin="$WTIME_AOT"
 elif [[ -x "$wtime_home" ]] && echo "$wtime_bin_sha  $wtime_home" | sha256sum --check --status; then
     wtime_bin="$wtime_home"
 else
-    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.39/wtime-aot-v0.18.39-x86_64-unknown-linux-gnu.tar.gz" \
-        1956ca338902ad0500a88e5eae6175e3a6d82d78ddd7e0bada488abba69bd2b0
+    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.48/wtime-aot-v0.18.48-x86_64-unknown-linux-gnu.tar.gz" \
+        b04d8a053ab6a18cbed4049c69792f535a6c6da3633d1044148a8b2d0275e9df
     wtime_bin="$stage/wtime-aot"
     echo "$wtime_bin_sha  $wtime_bin" | sha256sum --check --status
 fi
