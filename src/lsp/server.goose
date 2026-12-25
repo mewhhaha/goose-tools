@@ -7,10 +7,15 @@ import fmt;
 import version;
 import syntax.format;
 import lsp.analysis;
+import lsp.calls;
+import lsp.colours;
 import lsp.complete;
 import lsp.describe;
 import lsp.documents;
+import lsp.fixes;
+import lsp.hints;
 import lsp.lookup;
+import lsp.modules;
 import lsp.roots;
 import lsp.text;
 
@@ -32,18 +37,32 @@ const E_NOT_READY: i64 = -32002;
 const E_FAILED:    i64 = -32803;
 
 // A program that open files are checked in.
-struct Root { path: PathSpan, package: PathSpan, stale: bool, used: bool }
-// A file some root's program has, and one diagnostic in it if json is not empty.
-struct Row { root: i64, path: PathSpan, json: PathSpan }
+// After an edit its types are checked first, and its lifetimes, for which
+// `late` is set, once no edit follows.
+struct Root { path: PathSpan, package: PathSpan, stale: bool, used: bool, late: bool = false, took: i64 = 0 }
+// A file some root's program has, and one diagnostic in it if json is not
+// empty. `late` is for one that came of checking lifetimes.
+struct Row {
+    root:    i64, path: PathSpan, json: PathSpan,
+    message: PathSpan = PathSpan { start: 0, end: 0 }, start: i64 = 0, end: i64 = 0, warning: bool = false, late: bool = false,
+}
+// A file whose diagnostics the client has, and a hash of what it was sent.
+struct Published { path: PathSpan, hash: u64 }
 
 root struct State {
     bytes: u8[>..]   = [],
     roots: Root[>..] = [],
     rows:  Row[>..]  = [],
     // The root each document is checked in, beside `documents`.
-    of_document: i64[>..]      = [],
-    published:   PathSpan[>..] = [],    // Files whose diagnostics are not empty.
+    of_document: i64[>..]       = [],
+    published:   Published[>..] = [],   // Files whose diagnostics are not empty.
+    choices:     Choice[>..]    = [],
+    trials:      Trial[>..]     = [],
 }
+
+// For checking the lifetimes of the programs `a` and `b`.
+var scopes_a = Scopes {};
+var scopes_b = Scopes {};
 
 struct Server {
     s: State&,
@@ -56,16 +75,26 @@ struct Server {
     can_ask:   bool = false,        // The client answers workspace/configuration.
     asked:     i64  = 0,            // The last such question, and
     waiting:   bool = false,        // whether its answer is still to come.
-    ready:     bool = false,
-    done:      bool = false,
+    quiet:     i64  = 0,            // When to check, if no edit comes before.
+    // Whether it can be told to ask again for colours and hints, and whether
+    // it should be: it has some from a program older than the text.
+    can_recolour: bool = false,
+    can_rehint:   bool = false,
+    dim:          bool = false,
+    refreshes:    i64  = 0,
+    ready:        bool = false,
+    done:         bool = false,
 }
 
 fn good(v: Server&) -> Program& { return if v.good_is_b { v.b } else { v.a }; }
 fn spare(v: Server&) -> Program& { return if v.good_is_b { v.a } else { v.b }; }
 
 fn analyze_spare(v: Server&, root: const u8[:]) -> bool {
-    if v.good_is_b { return analyze(v.a, root); }
-    return analyze(v.b, root);
+    // The front end keeps some of its tables outside the program.
+    scopes_a.due = false;
+    scopes_b.due = false;
+    if v.good_is_b { return analyze(v.a, root, scopes_a); }
+    return analyze(v.b, root, scopes_b);
 }
 
 fn keep(s: State&, bytes: const u8[:]) -> PathSpan {
@@ -158,10 +187,60 @@ fn put_uri(out: u8[>..]&, path: const u8[:]) {
     put_string(out, uri);
 }
 
+// Which root a file was given where there are several. `errors` of a trial.
+struct Choice { path: PathSpan, root: PathSpan, package: PathSpan }
+struct Trial { root: PathSpan, errors: i64 }
+
+// Where several programs have the file, the one in use if there is one, or
+// else the first that checks: a folder may well have one that no longer does.
+fn choose_root(v: Server&, path: const u8[:], root: u8[>..]&, package: u8[>..]&, try_them: bool) {
+    var found = Candidates {};
+    find_roots(path, found);
+    var best = 0;
+    if found.roots.len > 1 {
+        for c in v.s.choices {
+            if bytes_at(v.s, c.path) != path { continue; }
+            for r, i in found.roots {
+                if found.text[r.start..r.end] == bytes_at(v.s, c.root) { root.append(bytes_at(v.s, c.root)); package.append(bytes_at(v.s, c.package)); return; }
+            }
+        }
+        if try_them {
+            var least = 1 << 40;
+            var until = clock_ns() + TRIAL_NS;
+            for r, i in found.roots {
+                if least == 0 || (i > 0 && clock_ns() > until) { break; }
+                var name: u8[>..] = [];
+                name.append(found.text[r.start..r.end]);
+                package_directory.clear();
+                package_directory.append(found.text[found.packages[i].start..found.packages[i].end]);
+                let errors = try_root(v, name);
+                if errors < least { least = errors; best = i; }
+            }
+            let a = keep(v.s, path);
+            let b = keep(v.s, found.text[found.roots[best].start..found.roots[best].end]);
+            let c = keep(v.s, found.text[found.packages[best].start..found.packages[best].end]);
+            v.s.choices.push(Choice { path: a, root: b, package: c });
+        }
+    }
+    root.append(found.text[found.roots[best].start..found.roots[best].end]);
+    package.append(found.text[found.packages[best].start..found.packages[best].end]);
+}
+const TRIAL_NS: i64 = 2000000000;
+
+// How many errors the types of the program at `root` have.
+fn try_root(v: Server&, root: const u8[:]) -> i64 {
+    for t in v.s.trials { if bytes_at(v.s, t.root) == root { return t.errors; } }
+    let parsed = analyze_spare(v, root);
+    let errors = if parsed { spare(v).diagnostics.len } else { 1 << 30 };
+    let name = keep(v.s, root);
+    v.s.trials.push(Trial { root: name, errors: errors });
+    return errors;
+}
+
 fn root_for(v: Server&, path: const u8[:]) -> i64 {
     var root:    u8[>..] = [];
     var package: u8[>..] = [];
-    find_root(path, root, package);
+    choose_root(v, path, root, package, true);
     for r, i in v.s.roots {
         if bytes_at(v.s, r.path) == root && bytes_at(v.s, r.package) == package { return i; }
     }
@@ -204,32 +283,39 @@ fn mark_stale(v: Server&, path: const u8[:]) {
     if at >= 0 && at < v.s.of_document.len { v.s.roots[v.s.of_document[at]].stale = true; }
 }
 
-fn put_diagnostic(p: const Program&, d: const Diagnostic&, warning: bool, out: u8[>..]&) {
-    let text = source_text(p, d.source);
-    let base = p.sources[d.source].text_start;
-    var start = d.start - base;
-    var end = d.end - base;
-    if start < 0 || start > text.len { start = 0; end = 0; }
-    if end <= start && start < text.len && text[start] != '\n' { end = start + char_bytes(text[start]); }
-    var c = LineCursor { text: text };
+fn put_diagnostic(c: LineCursor&, start: i64, end: i64, message: const u8[:], warning: bool, out: u8[>..]&) {
     out.append("{\"range\":");
     put_range(out, c, start, end);
     out.append(if warning { ",\"severity\":2" } else { ",\"severity\":1" });
     out.append(",\"source\":\"goose\",\"message\":");
-    put_string(out, p.messages[d.message_start..d.message_start + d.message_len]);
+    put_string(out, message);
     out.push('}');
 }
 
-fn add_diagnostic(s: State&, p: const Program&, r: i64, path: PathSpan, d: const Diagnostic&, warning: bool) {
-    var out: u8[>..] = [];
-    put_diagnostic(p, d, warning, out);
-    let json = keep(s, out);
-    s.rows.push(Row { root: r, path: path, json: json });
+// Keeps the diagnostics of one source from the `from`th on.
+fn add_diagnostics(s: State&, p: const Program&, r: i64, source: i64, path: PathSpan, found: const Diagnostic[:], warning: bool, late: bool) {
+    let text = source_text(p, source);
+    let base = p.sources[source].text_start;
+    var c = LineCursor { text: text };
+    for d in found {
+        if d.source != source { continue; }
+        var start = d.start - base;
+        var end = d.end - base;
+        // One about code the compiler wrote itself has only a line.
+        if start < 0 || start > text.len { start = min(line_start(text, d.line - 1) + max(d.column - 1, 0), text.len); end = start; }
+        if end <= start && start < text.len && text[start] != '\n' { end = start + char_bytes(text[start]); }
+        var out: u8[>..] = [];
+        put_diagnostic(c, start, end, p.messages[d.message_start..d.message_start + d.message_len], warning, out);
+        let json = keep(s, out);
+        let message = keep(s, p.messages[d.message_start..d.message_start + d.message_len]);
+        s.rows.push(Row { root: r, path: path, json: json, message: message, start: start, end: end, warning: warning, late: late });
+    }
 }
 
-// Checks root `r` and keeps what it found. The program becomes the one that
-// questions are answered from if it parsed.
+// Checks the types of root `r` and keeps what it found. The program becomes
+// the one that questions are answered from if it parsed.
 fn check_root(v: Server&, r: i64) {
+    let began = clock_ns();
     let root = v.s.roots[r];
     v.s.roots[r].stale = false;
     package_directory.clear();
@@ -238,52 +324,113 @@ fn check_root(v: Server&, r: i64) {
     path.append(bytes_at(v.s, root.path));
     let parsed = analyze_spare(v, path);
     let p = spare(v);
+    let due = parsed && (if v.good_is_b { scopes_a.due } else { scopes_b.due });
+    v.s.roots[r].late = due;
+    // What the last check of its lifetimes found stands until the next has
+    // run, moved along with the text.
+    var old: Row[>..] = [];
+    if due && v.good_root == r { for w in v.s.rows { if w.root == r && w.late && w.json.end > w.json.start { old.push(w); } } }
     drop_rows(v, r);
     for i in p.sources.len {
         if p.sources[i].library { continue; }
         let name = keep(v.s, source_path(p, i));
         v.s.rows.push(Row { root: r, path: name, json: PathSpan { start: 0, end: 0 } });
-        for d in p.diagnostics { if d.source == i { add_diagnostic(v.s, p, r, name, d, false); } }
-        for d in p.warnings { if d.source == i { add_diagnostic(v.s, p, r, name, d, true); } }
+        add_diagnostics(v.s, p, r, i, name, p.diagnostics, false, false);
+        add_diagnostics(v.s, p, r, i, name, p.warnings, true, false);
+        let text = source_text(p, i);
+        var c = LineCursor { text: text };
+        for w in old {
+            if bytes_at(v.s, w.path) != source_path(p, i) { continue; }
+            let before = find_source(good(v), source_path(p, i));
+            if before < 0 { continue; }
+            let start = carry_offset(source_text(good(v), before), text, w.start);
+            let end = carry_offset(source_text(good(v), before), text, w.end);
+            if start < 0 || end < start { continue; }
+            var out:     u8[>..] = [];
+            var message: u8[>..] = [];
+            message.append(bytes_at(v.s, w.message));
+            put_diagnostic(c, start, end, message, w.warning, out);
+            var moved = w;
+            moved.path = name;
+            moved.json = keep(v.s, out);
+            moved.start = start;
+            moved.end = end;
+            v.s.rows.push(moved);
+        }
     }
     if parsed {
         v.good_is_b = !v.good_is_b;
         v.good_root = r;
         index_nodes(good(v));
     }
+    v.s.roots[r].took = clock_ns() - began;
+}
+
+// Checks the lifetimes of root `r`, and its types again if the program was
+// not kept.
+fn check_root_lifetimes(v: Server&, r: i64) {
+    if v.good_root != r || !(if v.good_is_b { scopes_b.due } else { scopes_a.due }) {
+        check_root(v, r);
+        if !v.s.roots[r].late { return; }
+    }
+    let began = clock_ns();
+    v.s.roots[r].late = false;
+    let p = good(v);
+    let errors = p.diagnostics.len;
+    let warnings = p.warnings.len;
+    if v.good_is_b { analyze_lifetimes(v.b, scopes_b); } else { analyze_lifetimes(v.a, scopes_a); }
+    var kept: Row[>..] = [];
+    for w in v.s.rows { if w.root != r || !w.late { kept.push(w); } }
+    v.s.rows.clear();
+    v.s.rows.append(kept);
+    for w in kept {
+        if w.root != r || w.json.end > w.json.start { continue; }
+        let i = find_source(p, bytes_at(v.s, w.path));
+        if i < 0 { continue; }
+        add_diagnostics(v.s, p, r, i, w.path, p.diagnostics[errors..], false, true);
+        add_diagnostics(v.s, p, r, i, w.path, p.warnings[warnings..], true, true);
+    }
+    v.s.roots[r].took += clock_ns() - began;
 }
 
 // Sends every file's diagnostics that a client may not have. An open file's
 // come from its own program; another's from any program that has it.
 fn publish(v: Server&) {
     var files: PathSpan[>..] = [];
-    for r in v.s.rows { add_file(v.s, files, r.path); }
-    for f in v.s.published { add_file(v.s, files, f); }
-    var now: PathSpan[>..] = [];
+    for r in v.s.rows { if r.json.end == r.json.start { add_file(v.s, files, r.path); } }
+    for f in v.s.published { add_file(v.s, files, f.path); }
+    var now: Published[>..] = [];
     for f in files {
         let path = bytes_at(v.s, f);
         let open = find_document(path);
-        var out: u8[>..] = [];
-        out.append("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
-        put_uri(out, path);
-        if open >= 0 { format(out, ",\"version\":", documents[open].version); }
-        out.append(",\"diagnostics\":[");
+        var list: u8[>..]       = [];
         var sent: PathSpan[>..] = [];
         for r in v.s.rows {
             if r.json.end == r.json.start || bytes_at(v.s, r.path) != path { continue; }
             if open >= 0 && v.s.of_document[open] != r.root { continue; }
             var again = false;
-            for x in sent { if bytes_at(v.s, x) == bytes_at(v.s, r.json) { again = true; } }
+            for x in sent { if bytes_at(v.s, x) == bytes_at(v.s, r.json) { again = true; break; } }
             if again { continue; }
-            if sent.len > 0 { out.push(','); }
+            if sent.len > 0 { list.push(','); }
             sent.push(r.json);
-            out.append(bytes_at(v.s, r.json));
+            list.append(bytes_at(v.s, r.json));
         }
-        out.append("]}}");
+        let hash = hash(list);
         var known = false;
-        for x in v.s.published { if bytes_at(v.s, x) == path { known = true; } }
-        if sent.len > 0 { now.push(f); }
-        if sent.len > 0 || known || open >= 0 { send(out); }
+        var same = false;
+        for x in v.s.published { if bytes_at(v.s, x.path) == path { known = true; same = x.hash == hash; } }
+        if sent.len > 0 { now.push(Published { path: f, hash: hash }); }
+        // An open file's marks have moved with the editor's text, so they are
+        // sent again even if they are the same.
+        if open < 0 && (same || (sent.len == 0 && !known)) { continue; }
+        var out: u8[>..] = [];
+        out.append("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+        put_uri(out, path);
+        if open >= 0 { format(out, ",\"version\":", documents[open].version); }
+        out.append(",\"diagnostics\":[");
+        out.append(list);
+        out.append("]}}");
+        send(out);
     }
     v.s.published.clear();
     v.s.published.append(now);
@@ -305,8 +452,15 @@ fn pack_state(s: State&) {
     for i in s.rows.len {
         s.rows[i].path = move_bytes(s, kept, s.rows[i].path);
         s.rows[i].json = move_bytes(s, kept, s.rows[i].json);
+        s.rows[i].message = move_bytes(s, kept, s.rows[i].message);
     }
-    for i in s.published.len { s.published[i] = move_bytes(s, kept, s.published[i]); }
+    for i in s.choices.len {
+        s.choices[i].path = move_bytes(s, kept, s.choices[i].path);
+        s.choices[i].root = move_bytes(s, kept, s.choices[i].root);
+        s.choices[i].package = move_bytes(s, kept, s.choices[i].package);
+    }
+    for i in s.trials.len { s.trials[i].root = move_bytes(s, kept, s.trials[i].root); }
+    for i in s.published.len { s.published[i].path = move_bytes(s, kept, s.published[i].path); }
     s.bytes.clear();
     s.bytes.append(kept);
 }
@@ -316,24 +470,76 @@ fn move_bytes(s: const State&, to: u8[>..]&, at: PathSpan) -> PathSpan {
     return PathSpan { start: start, end: to.len };
 }
 
-fn check_stale(v: Server&) {
-    var any = false;
-    for i in v.s.roots.len {
-        if v.s.roots[i].stale && v.s.roots[i].used { check_root(v, i); any = true; }
-    }
-    if any { publish(v); }
+fn any_stale(v: Server&) -> bool {
+    for r in v.s.roots { if r.stale && r.used { return true; } }
+    return false;
 }
+fn first_late(v: Server&) -> i64 {
+    for r, i in v.s.roots { if r.late && r.used { return i; } }
+    return -1;
+}
+
+// Checks the types of every program that changed.
+fn check_stale(v: Server&) {
+    if !any_stale(v) { return; }
+    for i in v.s.roots.len {
+        if v.s.roots[i].stale && v.s.roots[i].used { check_root(v, i); }
+    }
+    publish(v);
+}
+
+// The longest a check waits for typing to stop, and the longest that messages
+// wait meanwhile, as the server cannot look whether there are any.
+const QUIET_NS: i64 = 100000000;
+const LATE_NS:  i64 = 600000000;    // The same before checking lifetimes.
+const NAP_MS:   i64 = 20;
 
 // After an edit. The client answers in order, so when its answer to a
 // question comes, every edit it made before has been read: checking then,
 // not at once, checks the last of a run of quick edits only.
 fn check_later(v: Server&) {
-    if !v.can_ask { check_stale(v); return; }
+    if !v.can_ask {
+        check_stale(v);
+        loop {
+            let r = first_late(v);
+            if r < 0 { break; }
+            check_root_lifetimes(v, r);
+            publish(v);
+        }
+        return;
+    }
+    // A check that takes long is worth a wait for the next key.
+    var took = 0;
+    for r in v.s.roots { if r.stale && r.used { took += r.took; } }
+    v.quiet = clock_ns() + min(QUIET_NS, took / 10);
+    ask_client(v);
+}
+fn ask_client(v: Server&) {
     if v.waiting { return; }
     v.waiting = true;
     v.asked++;
     send(str("{\"jsonrpc\":\"2.0\",\"id\":\"edits-", v.asked,
              "\",\"method\":\"workspace/configuration\",\"params\":{\"items\":[{\"section\":\"goose\"}]}}"));
+}
+
+// The client has nothing more to say for now.
+fn check_in_quiet(v: Server&) {
+    let stale = any_stale(v);
+    let late = first_late(v);
+    if !stale && late < 0 { return; }
+    if clock_ns() < v.quiet {
+        sleep_ms(NAP_MS);
+    } else if stale {
+        var took = 0;
+        for r in v.s.roots { if r.stale && r.used { took += r.took; } }
+        check_stale(v);
+        refresh(v);
+        v.quiet = clock_ns() + min(LATE_NS, took / 4);
+    } else {
+        check_root_lifetimes(v, late);
+        publish(v);
+    }
+    if any_stale(v) || first_late(v) >= 0 { ask_client(v); }
 }
 
 // ---- Places ----
@@ -350,10 +556,12 @@ fn find_place(params: json::Node?, place: Place&) -> bool {
     return true;
 }
 
-// The document's source in the good program, checked again if it is stale.
-fn program_source(v: Server&, document: i64) -> i64 {
+// The document's source in the good program, checked again if it is stale and
+// `fresh` asks for that. Large programs take long enough to notice, so what an
+// editor asks on its own, as the cursor moves, is answered without.
+fn program_source(v: Server&, document: i64, fresh: bool) -> i64 {
     let r = v.s.of_document[document];
-    if v.s.roots[r].stale || v.good_root != r {
+    if v.good_root != r || (fresh && v.s.roots[r].stale) {
         check_root(v, r);
         publish(v);
     }
@@ -362,8 +570,8 @@ fn program_source(v: Server&, document: i64) -> i64 {
 }
 
 // The name at a place, as a token of the good program.
-fn place_token(v: Server&, place: Place&) -> i64 {
-    let source = program_source(v, place.document);
+fn place_token(v: Server&, place: Place&, fresh: bool = true) -> i64 {
+    let source = program_source(v, place.document, fresh);
     if source < 0 { return -1; }
     let at = carry_offset(document_text(place.document), source_text(good(v), source), place.offset);
     if at < 0 { return -1; }
@@ -467,7 +675,8 @@ fn definition(v: Server&, place: Place&, out: u8[>..]&) {
         out.append(",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}");
         return;
     }
-    let token = place_token(v, place);
+    var token = place_token(v, place, false);
+    if token < 0 { token = place_token(v, place); }
     let target = if token < 0 { NO_TARGET } else { resolve_loosely(good(v), token) };
     if target.token < 0 { out.append("null"); return; }
     put_location(good(v), target, out);
@@ -527,10 +736,9 @@ fn add_uses(p: Program&, path: const u8[:], offset: i64, only: i64, uses: Uses&)
 
 const SEARCH_NS: i64 = 6000000000;      // How long a search of the workspace may take.
 
-// The uses of the declaration that the name at a place refers to, in every
-// program of the workspace that has its file. False if there is none.
-fn find_uses(v: Server&, place: Place&, whole: bool, uses: Uses&, library: bool&) -> bool {
-    let token = place_token(v, place);
+// The uses of the declaration that `token` of the good program refers to, in
+// every program of the workspace that has its file. False if there is none.
+fn find_uses(v: Server&, token: i64, whole: bool, uses: Uses&, library: bool&) -> bool {
     if token < 0 { return false; }
     let p = good(v);
     let target = resolve_loosely(p, token);
@@ -564,11 +772,14 @@ fn find_uses(v: Server&, place: Place&, whole: bool, uses: Uses&, library: bool&
         if known { continue; }
         var text: u8[>..] = [];
         if !overlay_read(file, text) || find(text, word) < 0 { continue; }
-        var root: u8[>..] = [];
-        find_root(file, root, package_directory_for_search);
+        var root:    u8[>..] = [];
+        var package: u8[>..] = [];
+        choose_root(v, file, root, package, false);
+        // Reading the imports is much quicker than checking the program.
+        var budget = ROOT_CANDIDATES;
+        if !program_has(root, package, path, budget) && budget > 0 { continue; }
         package_directory.clear();
-        package_directory.append(package_directory_for_search);
-        package_directory_for_search.clear();
+        package_directory.append(package);
         if !analyze_spare(v, root) {
             // Broken, but it may well have the file.
             if find_source(spare(v), path) >= 0 { uses.partial = true; }
@@ -582,7 +793,6 @@ fn find_uses(v: Server&, place: Place&, whole: bool, uses: Uses&, library: bool&
     if changed { index_nodes(good(v)); }
     return true;
 }
-var package_directory_for_search: u8[>..] = [];
 
 // Whether a token is inside braces: a declaration there is a local.
 fn enclosed(p: const Program&, token: i64) -> bool {
@@ -604,7 +814,7 @@ fn put_use_range(uses: const Uses&, u: Use, out: u8[>..]&) {
 fn references(v: Server&, place: Place&, declarations: bool, out: u8[>..]&) {
     var uses = Uses {};
     var library = false;
-    if !find_uses(v, place, true, uses, library) { out.append("null"); return; }
+    if !find_uses(v, place_token(v, place), true, uses, library) { out.append("null"); return; }
     out.push('[');
     var first = true;
     for u in uses.list {
@@ -623,7 +833,7 @@ fn references(v: Server&, place: Place&, declarations: bool, out: u8[>..]&) {
 fn highlights(v: Server&, place: Place&, out: u8[>..]&) {
     var uses = Uses {};
     var library = false;
-    if !find_uses(v, place, false, uses, library) { out.append("null"); return; }
+    if !find_uses(v, place_token(v, place, false), false, uses, library) { out.append("null"); return; }
     out.push('[');
     var first = true;
     for u in uses.list {
@@ -644,7 +854,7 @@ fn rename(v: Server&, id: json::Node?, place: Place&, name: const u8[:]) {
     for c in name { if !syn::is_ident(c) { refuse(id, E_PARAMS, "not a name"); return; } }
     var uses = Uses {};
     var library = false;
-    if !find_uses(v, place, true, uses, library) { refuse(id, E_FAILED, "nothing to rename here"); return; }
+    if !find_uses(v, place_token(v, place), true, uses, library) { refuse(id, E_FAILED, "nothing to rename here"); return; }
     if library { refuse(id, E_FAILED, "this name is the standard library's"); return; }
     if uses.partial { refuse(id, E_FAILED, "a program that has this file does not check, or the workspace is too large to search"); return; }
     for r in v.s.rows {
@@ -931,7 +1141,7 @@ fn completion(v: Server&, place: Place&, out: u8[>..]&) {
     let before = if last >= 0 { l.toks[last].kind as i64 } else { syn::T_EOF };
     if before == syn::T_INT { if l.toks[last].end == start && prefix.len > 0 { out.append("null"); return; } }
     var items = Items {};
-    let source = program_source(v, place.document);
+    let source = program_source(v, place.document, false);
     if before == syn::T_DOT && last > 0 {
         let value = l.toks[last - 1];
         complete_member(v, place, value.start, value.end, l.toks[last].start, prefix, items);
@@ -957,20 +1167,110 @@ fn completion(v: Server&, place: Place&, out: u8[>..]&) {
             if own.len > 0 { put_declarations(good(v), items, own, prefix); }
             put_declarations(good(v), items, "", prefix);
             put_namespaces(good(v), items, prefix);
-        } else {
-            for d in t.decls {
-                if d.parent < 0 && d.kind <= syn::D_GLOBAL {
-                    let k = l.toks[d.name];
-                    if k.start != start { put_item(items, text[k.start..k.end], prefix, if d.kind == syn::D_FUNCTION { C_FUNCTION } else { C_STRUCT }, "", '3'); }
-                }
+            if prefix.len > 0 { put_library(v, items, text, prefix); }
+        }
+        // Those of this file that the program last checked does not have.
+        for d in t.decls {
+            if d.parent < 0 && d.kind <= syn::D_GLOBAL {
+                let k = l.toks[d.name];
+                if k.start != start { put_item(items, text[k.start..k.end], prefix, if d.kind == syn::D_FUNCTION { C_FUNCTION } else { C_STRUCT }, "", '3'); }
             }
         }
         put_keywords(items, prefix);
         for k in ["print", "format", "str", "assert", "abort"] { put_item(items, k, prefix, C_FUNCTION, "builtin", '5'); }
     }
-    out.append("{\"isIncomplete\":false,\"items\":[");
+    // Told that some are missing, the client asks again as more is typed.
+    out.append(if items.spans.len >= COMPLETION_LIMIT { "{\"isIncomplete\":true,\"items\":[" } else { "{\"isIncomplete\":false,\"items\":[" });
     out.append(items.out);
     out.append("]}");
+}
+
+// The type of a `name.field.field` that ends at `end`, by where the last good
+// program declares the name, which holds unless its declaration is what was
+// edited since. -1 where that does not say.
+fn known_type(v: Server&, place: Place&, text: const u8[:], end: i64) -> i64 {
+    let source = program_source(v, place.document, false);
+    if source < 0 { return -1; }
+    let p = good(v);
+    var l = syn::Lexed {};
+    var t = syn::Tree {};
+    syn::lex(text, l);
+    syn::parse(text, l, t);
+    var last = -1;
+    for k, i in l.toks { if k.end == end && k.kind == syn::T_IDENT { last = i; } }
+    if last < 0 { return -1; }
+    var first = last;
+    while first > 1 && l.toks[first - 1].kind == syn::T_DOT && l.toks[first - 2].kind == syn::T_IDENT { first -= 2; }
+    let before = if first > 0 { l.toks[first - 1].kind as i64 } else { syn::T_EOF };
+    if before == syn::T_DOT || before == syn::T_COLONCOLON { return -1; }
+    let name = text[l.toks[first].start..l.toks[first].end];
+    var locals: Local[>..] = [];
+    locals_at(l, t, first, locals);
+    var declared = -1;
+    while locals.len > 0 && declared < 0 {
+        let k = l.toks[locals.pop().token];
+        if text[k.start..k.end] == name { declared = k.start; }
+    }
+    if declared < 0 {
+        for d in t.decls { if d.parent < 0 && d.kind == syn::D_GLOBAL && text[l.toks[d.name].start..l.toks[d.name].end] == name { declared = l.toks[d.name].start; } }
+    }
+    if declared < 0 { return -1; }
+    let old = source_text(p, source);
+    // The type may be the edit itself, so what follows the name must stand.
+    var stop = declared;
+    while stop < text.len && text[stop] != ';' && text[stop] != '{' && text[stop] != ')' && text[stop] != '\n' { stop++; }
+    let from = carry_offset(text, old, declared);
+    let to = carry_offset(text, old, stop);
+    if from < 0 || to - from != stop - declared { return -1; }
+    let token = token_at(p, source, from);
+    if token < 0 || token_text(p, token) != name { return -1; }
+    let node = token_nodes[token];
+    if node < 0 { return -1; }
+    var type_id = p.nodes[node].type_id as i64;
+    for i in 0..(last - first) / 2 {
+        while type_id >= 0 && p.types[type_id].kind == TY_REF { type_id = p.types[type_id].element; }
+        if type_id < 0 || p.types[type_id].kind != TY_STRUCT { return -1; }
+        let k = l.toks[first + 2 * i + 2];
+        var m = p.types[type_id].first as i64;
+        type_id = -1;
+        while m >= 0 && type_id < 0 {
+            if p.nodes[m].token >= 0 && token_text(p, p.nodes[m].token) == text[k.start..k.end] { type_id = p.nodes[m].type_id; }
+            m = p.nodes[m].next;
+        }
+    }
+    if type_id >= 0 && (p.types[type_id].kind == TY_GENERIC || p.types[type_id].kind == TY_FN) { return -1; }
+    return type_id;
+}
+
+// The standard library's names that lack only an import, with it.
+fn put_library(v: Server&, items: Items&, text: const u8[:], prefix: const u8[:]) {
+    read_library();
+    let e = library_exports;
+    var module = -1;
+    var there = false;
+    var edit: u8[>..] = [];
+    for x in e.list {
+        let name = e.text[x.name.start..x.name.end];
+        if name.len < prefix.len || (name[0] | 0x20) != (prefix[0] | 0x20) { continue; }
+        if x.module.start != module {
+            module = x.module.start;
+            there = has_module(v, standard_library, e.text[x.module.start..x.module.end]);
+            var line: u8[>..] = [];
+            let at = place_import(text, e.text[x.module.start..x.module.end], line);
+            var c = LineCursor { text: text };
+            edit.clear();
+            edit.append("{\"range\":");
+            put_range(edit, c, at, at);
+            edit.append(",\"newText\":");
+            put_string(edit, line);
+            edit.push('}');
+        }
+        if there { continue; }
+        var label: u8[>..] = [];
+        format(label, e.text[x.space.start..x.space.end], name);
+        put_item(items, label, prefix, if x.kind == syn::D_FUNCTION { C_FUNCTION } else if x.kind == syn::D_GLOBAL { C_CONSTANT } else { C_STRUCT },
+                 str("import ", e.text[x.module.start..x.module.end]), '7', edit);
+    }
 }
 
 // Members of the value whose last token is value_start..value_end. The text
@@ -990,6 +1290,8 @@ fn complete_member(v: Server&, place: Place&, value_start: i64, value_end: i64, 
         }
         if items.spans.len > 0 { return; }
     }
+    let known = known_type(v, place, text, value_end);
+    if known >= 0 { put_value_members(good(v), items, known, prefix); return; }
     trial_path.clear();
     trial_path.append(document_path(place.document));
     let r = v.s.roots[v.s.of_document[place.document]];
@@ -1013,7 +1315,10 @@ fn complete_member(v: Server&, place: Place&, value_start: i64, value_end: i64, 
         if source < 0 { continue; }
         let type_id = type_ending_at(spare(v), source, value_end);
         if type_id < 0 { continue; }
+        // What describes a declaration looks its node up.
+        index_nodes(spare(v));
         put_value_members(spare(v), items, type_id, prefix);
+        if v.good_root >= 0 { index_nodes(good(v)); }
         break;
     }
     trial_path.clear();
@@ -1028,7 +1333,7 @@ fn signature_help(v: Server&, place: Place&, out: u8[>..]&) {
     var last = -1;
     for k, i in l.toks { if k.kind != syn::T_EOF && k.end <= place.offset { last = i; } }
     var name, argument = call_around(l, last);
-    if name < 0 || program_source(v, place.document) < 0 { out.append("null"); return; }
+    if name < 0 || program_source(v, place.document, false) < 0 { out.append("null"); return; }
     let word = text[l.toks[name].start..l.toks[name].end];
     // value.f(a) passes the value first.
     let dotted = name > 0 && l.toks[name - 1].kind == syn::T_DOT;
@@ -1055,6 +1360,336 @@ fn signature_help(v: Server&, place: Place&, out: u8[>..]&) {
     format(out, "],\"activeSignature\":", max(active, 0), ",\"activeParameter\":", argument, "}");
 }
 
+// ---- Colours and hints ----
+
+// The offsets of a question's range, or all of the document.
+fn place_range(params: json::Node?, place: Place&, from: i64&, to: i64&) {
+    let text = document_text(place.document);
+    let range = json::member(params, "range");
+    from = 0;
+    to = text.len;
+    if range {
+        let a = json::member(range, "start");
+        let b = json::member(range, "end");
+        from = offset_at(text, int_member(a, "line", 0), int_member(a, "character", 0));
+        to = offset_at(text, int_member(b, "line", 0), int_member(b, "character", 0));
+        if to < from { to = from; }
+    }
+}
+
+fn colours(v: Server&, place: Place&, from: i64, to: i64, previous: const u8[:], whole: bool, out: u8[>..]&) {
+    let source = program_source(v, place.document, false);
+    if v.s.roots[v.s.of_document[place.document]].stale { v.dim = true; }
+    var found: i64[>..] = [];
+    var text:  u8[>..]  = [];
+    text.append(document_text(place.document));
+    colour_text(good(v), source, text, from, to, found);
+    if whole { put_colours(document_path(place.document), found, previous, out); return; }
+    out.append("{\"data\":");
+    put_numbers(out, found);
+    out.push('}');
+}
+
+fn hints(v: Server&, place: Place&, from: i64, to: i64, out: u8[>..]&) {
+    let source = program_source(v, place.document, false);
+    if v.s.roots[v.s.of_document[place.document]].stale { v.dim = true; }
+    if source < 0 { out.append("null"); return; }
+    var text: u8[>..] = [];
+    text.append(document_text(place.document));
+    put_hints(good(v), source, text, from, to, out);
+}
+
+// Has the client ask again for what a program older than its text answered.
+fn refresh(v: Server&) {
+    if !v.dim || any_stale(v) { return; }
+    v.dim = false;
+    v.refreshes++;
+    if v.can_recolour { send(str("{\"jsonrpc\":\"2.0\",\"id\":\"colours-", v.refreshes, "\",\"method\":\"workspace/semanticTokens/refresh\"}")); }
+    if v.can_rehint { send(str("{\"jsonrpc\":\"2.0\",\"id\":\"hints-", v.refreshes, "\",\"method\":\"workspace/inlayHint/refresh\"}")); }
+}
+
+// ---- Types and calls ----
+
+fn type_definition(v: Server&, place: Place&, out: u8[>..]&) {
+    let token = place_token(v, place);
+    let p = good(v);
+    var type_id = if token >= 0 && token_nodes[token] >= 0 { p.nodes[token_nodes[token]].type_id as i64 } else { -1 };
+    while type_id >= 0 && (p.types[type_id].kind == TY_REF || p.types[type_id].kind == TY_ARRAY || p.types[type_id].kind == TY_SLICE) { type_id = p.types[type_id].element; }
+    if type_id < 0 || p.types[type_id].declaration < 0 { out.append("null"); return; }
+    let target = target_of(p, p.nodes[p.types[type_id].declaration].token);
+    if target.token < 0 { out.append("null"); return; }
+    put_location(p, target, out);
+}
+
+fn put_program_function(p: const Program&, token: i64, out: u8[>..]&) {
+    let source = p.tokens[token].source;
+    var text: u8[>..] = [];
+    text.append(source_text(p, source));
+    var l = syn::Lexed {};
+    var t = syn::Tree {};
+    syn::lex(text, l);
+    syn::parse(text, l, t);
+    let at = function_around(l, t, p.tokens[token].start - p.sources[source].text_start);
+    var uri: u8[>..] = [];
+    put_uri(uri, source_path(p, source));
+    if at < 0 { out.append("null"); } else { put_function(text, l, t.decls[at], uri, out); }
+}
+
+fn prepare_calls(v: Server&, place: Place&, out: u8[>..]&) {
+    let token = place_token(v, place);
+    let p = good(v);
+    let target = if token < 0 { NO_TARGET } else { resolve_loosely(p, token) };
+    let node = declaring_node(p, target.token);
+    if node < 0 || p.nodes[node].kind != N_FUNCTION { out.append("null"); return; }
+    out.push('[');
+    put_program_function(p, target.token, out);
+    out.push(']');
+}
+
+// The function that a call hierarchy item is of, as a token of the good
+// program. The item's file need not be open.
+fn item_token(v: Server&, item: json::Node?) -> i64 {
+    var path: u8[>..] = [];
+    document_name(text_member(item, "uri"), path);
+    if v.good_root < 0 { return -1; }
+    if v.s.roots[v.good_root].stale { check_root(v, v.good_root); publish(v); }
+    let p = good(v);
+    let source = find_source(p, path);
+    if source < 0 { return -1; }
+    let start = json::member(json::member(item, "selectionRange"), "start");
+    let token = token_at(p, source, offset_at(source_text(p, source), int_member(start, "line", 0), int_member(start, "character", 0)));
+    return if token >= 0 { resolve_loosely(p, token).token } else { -1 };
+}
+
+fn incoming_calls(v: Server&, item: json::Node?, out: u8[>..]&) {
+    let token = item_token(v, item);
+    var uses = Uses {};
+    var library = false;
+    if token < 0 || !find_uses(v, token, true, uses, library) { out.append("null"); return; }
+    out.push('[');
+    var first = true;
+    for f in uses.files {
+        var text: u8[>..] = [];
+        var any = false;
+        for u in uses.list { if u.path.start == f.start && u.sure && !u.declares { any = true; break; } }
+        if !any { continue; }
+        overlay_read(uses.text[f.start..f.end], text);
+        var l = syn::Lexed {};
+        var t = syn::Tree {};
+        syn::lex(text, l);
+        syn::parse(text, l, t);
+        var uri: u8[>..] = [];
+        put_uri(uri, uses.text[f.start..f.end]);
+        for d in t.decls {
+            if d.kind != syn::D_FUNCTION || d.parent >= 0 { continue; }
+            var count = 0;
+            var c = LineCursor { text: text };
+            for u in uses.list {
+                if u.path.start != f.start || !u.sure || u.declares || u.start < l.toks[d.first].start || u.end > l.toks[d.last].end { continue; }
+                if count == 0 {
+                    if !first { out.push(','); }
+                    first = false;
+                    out.append("{\"from\":");
+                    put_function(text, l, d, uri, out);
+                    out.append(",\"fromRanges\":[");
+                } else { out.push(','); }
+                count++;
+                put_range(out, c, u.start, u.end);
+            }
+            if count > 0 { out.append("]}"); }
+        }
+    }
+    out.push(']');
+}
+
+fn outgoing_calls(v: Server&, item: json::Node?, out: u8[>..]&) {
+    let token = item_token(v, item);
+    if token < 0 { out.append("null"); return; }
+    let p = good(v);
+    let source = p.tokens[token].source;
+    let base = p.sources[source].text_start;
+    var text: u8[>..] = [];
+    text.append(source_text(p, source));
+    var l = syn::Lexed {};
+    var t = syn::Tree {};
+    syn::lex(text, l);
+    syn::parse(text, l, t);
+    let at = function_around(l, t, p.tokens[token].start - base);
+    if at < 0 { out.append("null"); return; }
+    let from = l.toks[t.decls[at].first].start + base;
+    let to = l.toks[t.decls[at].last].end + base;
+    var calls: Target[>..] = [];        // The use's token, as `source`, and what it calls.
+    for k in p.sources[source].token_start..p.sources[source].token_end {
+        if p.tokens[k].start < from || p.tokens[k].end > to || p.tokens[k].kind != T_IDENT || k == token { continue; }
+        let target = resolve_token(p, k);
+        let node = declaring_node(p, target.token);
+        if node >= 0 && p.nodes[node].kind == N_FUNCTION { calls.push(Target { source: k, token: target.token }); }
+    }
+    out.push('[');
+    var first = true;
+    for i in calls.len {
+        var again = false;
+        for x in calls[..i] { if x.token == calls[i].token { again = true; break; } }
+        if again { continue; }
+        if !first { out.push(','); }
+        first = false;
+        out.append("{\"to\":");
+        put_program_function(p, calls[i].token, out);
+        out.append(",\"fromRanges\":[");
+        var c = LineCursor { text: text };
+        var some = false;
+        for x in calls {
+            if x.token != calls[i].token { continue; }
+            if some { out.push(','); }
+            some = true;
+            put_range(out, c, p.tokens[x.source].start - base, p.tokens[x.source].end - base);
+        }
+        out.append("]}");
+    }
+    out.push(']');
+}
+
+// ---- Quick fixes ----
+
+fn put_action(place: Place&, text: const u8[:], kind: const u8[:], f: Fix&, diagnostic: const u8[:], preferred: bool, out: u8[>..]&) {
+    if out.len > 1 { out.push(','); }
+    out.append("{\"title\":");
+    put_string(out, f.title);
+    format(out, ",\"kind\":\"", kind, "\"");
+    if diagnostic.len > 0 { format(out, ",\"diagnostics\":[", diagnostic, "]"); }
+    if preferred { out.append(",\"isPreferred\":true"); }
+    out.append(",\"edit\":{\"changes\":{");
+    put_uri(out, document_path(place.document));
+    out.append(":[");
+    var c = LineCursor { text: text };
+    for e, i in f.edits {
+        if i > 0 { out.push(','); }
+        out.append("{\"range\":");
+        put_range(out, c, e.start, e.end);
+        out.append(",\"newText\":");
+        put_string(out, f.text[e.text.start..e.text.end]);
+        out.push('}');
+    }
+    out.append("]}}}");
+}
+
+// Whether a client that asks for the kinds `only` wants `kind`.
+fn wants(only: json::Node?, kind: const u8[:]) -> bool {
+    if !only { return true; }
+    var found = false;
+    json::each(only) { o =>
+        let k, _ = json::as_string(o);
+        if k.len == 0 || k == kind || (starts_with(kind, k) && kind[k.len] == '.') { found = true; }
+    };
+    return found;
+}
+
+fn code_actions(v: Server&, place: Place&, from: i64, to: i64, only: json::Node?, out: u8[>..]&) {
+    let source = program_source(v, place.document, true);
+    if source < 0 { out.append("null"); return; }
+    var text: u8[>..] = [];
+    text.append(document_text(place.document));
+    // The program is the document's unless its root did not parse.
+    if source_text(good(v), source) != text { out.append("[]"); return; }
+    let root = v.s.of_document[place.document];
+    var l = syn::Lexed {};
+    syn::lex(text, l);
+    var f = Fix {};
+    var casts: i64[>..] = [];
+    var here = false;
+    let quick = wants(only, "quickfix");
+    out.push('[');
+    for i in v.s.rows.len {
+        let r = v.s.rows[i];
+        if r.root != root || r.json.end == r.json.start || bytes_at(v.s, r.path) != document_path(place.document) { continue; }
+        var message: u8[>..] = [];
+        var json:    u8[>..] = [];
+        message.append(bytes_at(v.s, r.message));
+        json.append(bytes_at(v.s, r.json));
+        if is_redundant_cast(message) { casts.push(r.start); }
+        if !quick || r.start > to || r.end < from { continue; }
+        if is_redundant_cast(message) { here = true; }
+        let lacks = lacks_name(message);
+        if lacks { suggest_names(v, place, text, l, r.start, json, f, out); }
+        if suggest_fix(good(v), source, text, l, r.start, r.end, message, f) { put_action(place, text, "quickfix", f, json, !lacks, out); }
+    }
+    sort(casts) { a, b => a < b };
+    // The kind that editors run on saving is given only if asked for.
+    let all = only != null && wants(only, "source.fixAll.goose");
+    if (casts.len > 1 && quick && here) || all {
+        if drop_casts(text, l, casts, f) > 0 {
+            f.title.append("Remove the redundant casts in this file");
+            put_action(place, text, if all { "source.fixAll.goose" } else { "quickfix" }, f, "", false, out);
+        }
+    }
+    out.push(']');
+}
+
+// Offers what declares the name at `start`: with its namespace, if it is in
+// the program, or with an import.
+fn suggest_names(v: Server&, place: Place&, text: const u8[:], l: const syn::Lexed&, start: i64, json: const u8[:], f: Fix&, out: u8[>..]&) {
+    let at = token_from(l, start);
+    if l.toks[at].kind != syn::T_IDENT { return; }
+    let word = text[l.toks[at].start..l.toks[at].end];
+    var first = at;
+    while first > 1 && l.toks[first - 1].kind == syn::T_COLONCOLON && l.toks[first - 2].kind == syn::T_IDENT { first -= 2; }
+    let space = text[l.toks[first].start..l.toks[at].start];
+    let method = first > 0 && l.toks[first - 1].kind == syn::T_DOT;
+    let p = good(v);
+    if space.len == 0 && !method {
+        for s in p.sources.len {
+            var own: u8[>..] = [];
+            put_namespace(p, s, own);
+            if own.len == 0 { continue; }
+            var found = false;
+            each_declaration(p, s) { d => if p.nodes[d].token >= 0 && declaration_kind(p.nodes[d]) != 0 && token_text(p, p.nodes[d].token) == word { found = true; } };
+            if !found { continue; }
+            clear_fix(f);
+            format(f.title, "Change to `", own, word, "`");
+            add_edit(f, l.toks[at].start, l.toks[at].start, own);
+            put_action(place, text, "quickfix", f, json, false, out);
+        }
+    }
+    read_library();
+    var package: u8[>..] = [];
+    package.append(bytes_at(v.s, v.s.roots[v.s.of_document[place.document]].package));
+    var others = Exports {};
+    find_exports(package, word, others);
+    offer_imports(v, place, text, library_exports, standard_library, word, space, method, l.toks[at].start, json, f, out);
+    offer_imports(v, place, text, others, package, word, space, method, l.toks[at].start, json, f, out);
+}
+
+fn offer_imports(v: Server&, place: Place&, text: const u8[:], e: const Exports&, dir: const u8[:], word: const u8[:], space: const u8[:], method: bool,
+                 start: i64, json: const u8[:], f: Fix&, out: u8[>..]&) {
+    var last = -1;
+    for x in e.list {
+        if e.text[x.name.start..x.name.end] != word || x.module.start == last { continue; }
+        let own = e.text[x.space.start..x.space.end];
+        if space.len > 0 && space != own { continue; }
+        if method && x.kind != syn::D_FUNCTION { continue; }
+        let module = e.text[x.module.start..x.module.end];
+        if has_module(v, dir, module) { continue; }
+        last = x.module.start;
+        clear_fix(f);
+        format(f.title, "Import ", module);
+        var line: u8[>..] = [];
+        let at = place_import(text, module, line);
+        add_edit(f, at, at, line);
+        if space.len == 0 && !method && own.len > 0 { add_edit(f, start, start, own); }
+        put_action(place, text, "quickfix", f, json, false, out);
+    }
+}
+
+// Whether the good program has the module already.
+fn has_module(v: Server&, dir: const u8[:], module: const u8[:]) -> bool {
+    var path: u8[>..] = [];
+    path.append(dir);
+    path.push('/');
+    for c in module { path.push(if c == '.' { '/' } else { c }); }
+    path.append(".goose");
+    return find_source(good(v), path) >= 0;
+}
+
 // ---- The conversation ----
 
 const CAPABILITIES: const u8[:] = """
@@ -1062,6 +1697,8 @@ const CAPABILITIES: const u8[:] = """
     "hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentHighlightProvider":true,
     "renameProvider":{"prepareProvider":true},"documentSymbolProvider":true,"workspaceSymbolProvider":true,
     "foldingRangeProvider":true,"documentFormattingProvider":true,"documentRangeFormattingProvider":true,
+    "typeDefinitionProvider":true,"callHierarchyProvider":true,"inlayHintProvider":true,
+    "codeActionProvider":{"codeActionKinds":["quickfix","source.fixAll.goose"]},
     "completionProvider":{"triggerCharacters":[".",":"]},"signatureHelpProvider":{"triggerCharacters":["(",","]}
     """;
 
@@ -1081,7 +1718,10 @@ fn initialize(v: Server&, id: json::Node?, params: json::Node?) {
             if name == "utf-8" { utf8_columns = true; }
         };
     }
-    v.can_ask = bool_member(json::member(capabilities, "workspace"), "configuration");
+    let workspace = json::member(capabilities, "workspace");
+    v.can_ask = bool_member(workspace, "configuration");
+    v.can_recolour = bool_member(json::member(workspace, "semanticTokens"), "refreshSupport");
+    v.can_rehint = bool_member(json::member(workspace, "inlayHint"), "refreshSupport");
     let folders = json::member(params, "workspaceFolders");
     if folders { json::each(folders) { f => add_folder(text_member(f, "uri")); }; }
     if workspace_folders.spans.len == 0 { add_folder(text_member(params, "rootUri")); }
@@ -1107,7 +1747,9 @@ fn initialize(v: Server&, id: json::Node?, params: json::Node?) {
     out.append("{\"capabilities\":{\"positionEncoding\":");
     out.append(if utf8_columns { "\"utf-8\"," } else { "\"utf-16\"," });
     out.append(CAPABILITIES);
-    out.append("},\"serverInfo\":{\"name\":\"goose-tools\",\"version\":\"");
+    out.append(",\"semanticTokensProvider\":{\"full\":{\"delta\":true},\"range\":true,\"legend\":");
+    out.append(COLOUR_LEGEND);
+    out.append("}},\"serverInfo\":{\"name\":\"goose-tools\",\"version\":\"");
     out.append(VERSION);
     out.append("\"}}");
     answer(id, out);
@@ -1181,12 +1823,21 @@ fn request(v: Server&, id: json::Node?, method: const u8[:], params: json::Node?
         answer(id, out);
         return;
     }
+    if starts_with(method, "callHierarchy/") {
+        let item = json::member(params, "item");
+        if method == "callHierarchy/incomingCalls" { incoming_calls(v, item, out); }
+        else if method == "callHierarchy/outgoingCalls" { outgoing_calls(v, item, out); }
+        else { refuse(id, E_METHOD, str("unknown method ", method)); return; }
+        answer(id, out);
+        return;
+    }
     if !starts_with(method, "textDocument/") { refuse(id, E_METHOD, str("unknown method ", method)); return; }
     let known = find_place(params, place);
     let what = method[13..];
     let range = json::member(params, "range");
     for name in ["hover", "definition", "references", "documentHighlight", "rename", "prepareRename", "documentSymbol",
-                 "foldingRange", "formatting", "rangeFormatting", "completion", "signatureHelp"] {
+                 "foldingRange", "formatting", "rangeFormatting", "completion", "signatureHelp", "typeDefinition", "prepareCallHierarchy",
+                 "codeAction", "inlayHint", "semanticTokens/full", "semanticTokens/full/delta", "semanticTokens/range"] {
         if name == what && !known { refuse(id, E_PARAMS, "the document is not open"); return; }
     }
     if what == "hover" { hover(v, place, out); }
@@ -1199,6 +1850,19 @@ fn request(v: Server&, id: json::Node?, method: const u8[:], params: json::Node?
     else if what == "foldingRange" { folding(place, out); }
     else if what == "completion" { completion(v, place, out); }
     else if what == "signatureHelp" { signature_help(v, place, out); }
+    else if what == "typeDefinition" { type_definition(v, place, out); }
+    else if what == "prepareCallHierarchy" { prepare_calls(v, place, out); }
+    else if what == "codeAction" || what == "inlayHint" || starts_with(what, "semanticTokens/") {
+        var from = 0;
+        var to = 0;
+        if known { place_range(params, place, from, to); }
+        if what == "codeAction" { code_actions(v, place, from, to, json::member(json::member(params, "context"), "only"), out); }
+        else if what == "inlayHint" { hints(v, place, from, to, out); }
+        else if what == "semanticTokens/full" { colours(v, place, from, to, "", true, out); }
+        else if what == "semanticTokens/full/delta" { colours(v, place, from, to, text_member(params, "previousResultId"), true, out); }
+        else if what == "semanticTokens/range" { colours(v, place, from, to, "", false, out); }
+        else { refuse(id, E_METHOD, str("unknown method ", method)); return; }
+    }
     else if what == "formatting" || what == "rangeFormatting" {
         var from = 0;
         var to = 1 << 40;
@@ -1214,6 +1878,7 @@ fn request(v: Server&, id: json::Node?, method: const u8[:], params: json::Node?
 fn serve(v: Server&) -> i64 {
     var body: u8[>..] = [];
     while read_message(body) {
+        forget_imports();
         var nodes:   json::Node[>..] = [];
         var decoded: u8[>..]         = [];
         let message, why = json::parse(body, nodes, decoded);
@@ -1224,7 +1889,7 @@ fn serve(v: Server&) -> i64 {
         if !has_method {
             // An answer, to the one kind of question there is.
             let which, _ = json::as_string(id);
-            if v.waiting && which == str("edits-", v.asked) { v.waiting = false; check_stale(v); }
+            if v.waiting && !v.done && which == str("edits-", v.asked) { v.waiting = false; check_in_quiet(v); }
             continue;
         }
         if method == "exit" { return if v.done { 0 } else { 1 }; }

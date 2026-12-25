@@ -166,6 +166,155 @@ class Server(unittest.TestCase):
         c.edit(self.main, MAIN.replace("x: 1", "x: true"))
         self.assertIn("has errors", refusal("v =", "w"))
 
+    def test_completion_with_import(self):
+        c = self.client
+        c.open(self.main)
+        c.edit(self.main, MAIN.replace("    match", "    arg_c\n    match"))
+        item = next(i for i in c.at("completion", self.main, "arg_c", inside=5)["items"] if i["label"] == "arg_count")
+        edit, = item["additionalTextEdits"]
+        self.assertEqual((edit["range"]["start"], edit["newText"]), ({"line": 2, "character": 0}, "import os;\n"))
+
+    def test_lifetime_errors(self):
+        c = self.client
+        bad = "fn bad() -> i64& { var x = 1; return x; }\nfn main() { print(bad()); }\n"
+        c.open(self.main, bad)
+        found = c.diagnostics["main.goose"]
+        self.assertEqual([d["range"]["start"]["line"] for d in found], [0])
+        self.assertIn("returned reference", found[0]["message"])
+        # It stays, and moves with the text, until the next check of lifetimes.
+        c.edit(self.main, "\n\n" + bad)
+        before = c.published
+        while c.published == before:
+            c.take(c.read())
+        self.assertEqual([d["range"]["start"]["line"] for d in c.diagnostics["main.goose"]], [2])
+        c.edit(self.main, bad.replace("i64&", "i64"))
+        c.settle()
+        self.assertEqual(c.diagnostics["main.goose"], [])
+
+    def test_the_program_that_checks_is_chosen(self):
+        # aaa.goose comes first, but no longer checks.
+        (self.root / "main.goose").unlink()
+        (self.root / "aaa.goose").write_text("import lib.geo;\nfn main() { gone(); }\n")
+        (self.root / "bbb.goose").write_text(MAIN.replace("v.add(3)", "v.add(true)").replace("true", "3"))
+        self.client.open(self.geo)
+        self.assertEqual(set(self.client.diagnostics), {"geo.goose"})
+        found = self.client.at("references", self.geo, "twice", context={"includeDeclaration": False})
+        self.assertEqual([l["uri"].rsplit("/", 1)[1] for l in found], ["bbb.goose"])
+
+    def colours(self, path, data):
+        """The words of a file with what each is, from the five numbers a word."""
+        legend = self.client.info["capabilities"]["semanticTokensProvider"]["legend"]
+        lines = self.client.texts[path].split("\n")
+        words, line, column = [], 0, 0
+        for i in range(0, len(data), 5):
+            down, right, length, kind, marks = data[i:i + 5]
+            line, column = line + down, right if down else column + right
+            marks = [m for k, m in enumerate(legend["tokenModifiers"]) if marks & 1 << k]
+            words.append((lines[line].encode()[column:column + length].decode(), legend["tokenTypes"][kind], *marks))
+        return words
+
+    def test_semantic_tokens(self):
+        c = self.client
+        c.open(self.main)
+        document = c.place(self.main, 0, 0)
+        first = c.ask("textDocument/semanticTokens/full", document)
+        words = self.colours(self.main, first["data"])
+        for want in [("geo", "namespace"), ("Vec", "struct"), ("circle", "enumMember", "declaration"), ("x", "property"),
+                     ("push", "function", "defaultLibrary"), ("s", "variable", "declaration", "readonly"), ("match", "keyword"), ("3", "number")]:
+            self.assertIn(want, words)
+        c.edit(self.main, "/* two\nlines */\n" + MAIN.replace("x: 1", "x: 12345"))
+        change = c.ask("textDocument/semanticTokens/full/delta", {**document, "previousResultId": first["resultId"]})
+        data = list(first["data"])
+        for e in change["edits"]:
+            data[e["start"]:e["start"] + e["deleteCount"]] = e["data"]
+        words = self.colours(self.main, data)
+        self.assertEqual(words[:3], [("/* two", "comment"), ("lines */", "comment"), ("import", "keyword")])
+        self.assertIn(("12345", "number"), words)
+        self.assertEqual(data, c.ask("textDocument/semanticTokens/full", document)["data"])
+
+    def test_inlay_hints(self):
+        c = self.client
+        text = "import std;\nfn area(width: i64, high: i64) -> i64 { return width * high; }\n" \
+               "fn main() { let a = area(2, 3); let b = 1; let c: i64 = a; print(a + b + c); }\n"
+        c.open(self.main, text)
+        found = c.ask("textDocument/inlayHint", {**c.place(self.main, 0, 0), "range": {
+            "start": {"line": 0, "character": 0}, "end": {"line": 9, "character": 0}}})
+        self.assertEqual([(h["position"]["character"], h["label"]) for h in found], [(17, ": i64"), (25, "width:"), (28, "high:")])
+
+    def test_calls_and_types(self):
+        c = self.client
+        c.open(self.main)
+        item, = c.at("prepareCallHierarchy", self.main, "add(3")
+        self.assertEqual(item["name"], "add")
+        caller, = c.ask("callHierarchy/incomingCalls", {"item": item})
+        self.assertEqual((caller["from"]["name"], len(caller["fromRanges"])), ("main", 2))
+        called, = c.ask("callHierarchy/outgoingCalls", {"item": item})
+        self.assertEqual((called["to"]["name"], called["to"]["uri"].rsplit("/", 1)[1]), ("helper", "base.goose"))
+        self.assertEqual(self.spots([c.at("typeDefinition", self.main, "item.y")]), [("geo.goose", 3, 7)])
+
+    def fixed(self, text, mark, title, **context):
+        """The text after the quick fix called `title` at `mark`."""
+        c = self.client
+        if self.main in c.texts:
+            c.edit(self.main, text)
+        else:
+            c.open(self.main, text)
+        place = c.find(self.main, mark)
+        actions = c.ask("textDocument/codeAction", {**place, "range": {"start": place["position"], "end": place["position"]},
+                                                    "context": {"diagnostics": [], **context}})
+        action = next((a for a in actions if a["title"] == title), None)
+        self.assertIsNotNone(action, [a["title"] for a in actions])
+        lines = text.split("\n")
+        for e in reversed(action["edit"]["changes"][c.uri(self.main)]):
+            a, b = e["range"]["start"], e["range"]["end"]
+            head, tail = lines[a["line"]][:a["character"]], lines[b["line"]][b["character"]:]
+            lines[a["line"]:b["line"] + 1] = (head + e["newText"] + tail).split("\n")
+        return "\n".join(lines)
+
+    def test_quick_fixes(self):
+        def body(text):
+            return "fn main() {\n    " + text + "\n}\n"
+        cast = "Remove the redundant cast"
+        for before, mark, title, after in [
+            ("let n: u8 = 1; let m: i64 = (n as i64); print(m);", "as", cast, "let n: u8 = 1; let m: i64 = n; print(m);"),
+            ("let n: u8 = 1; let m: i64 = n as i64; print(m);", "as", cast, "let n: u8 = 1; let m: i64 = n; print(m);"),
+            ("let n = 1; n = 2; print(n);", "n = 2", "Declare `n` with var", "var n = 1; n = 2; print(n);"),
+            ("let count = 1; print(coutn);", "coutn", "Change to `count`", "let count = 1; print(count);"),
+            ("match 3 { 1 => print(1) }", "match", "Add the missing arm", "match 3 { 1 => print(1), _ => {} }"),
+        ]:
+            with self.subTest(before):
+                self.assertEqual(self.fixed(body(before), mark, title), body(after))
+        enum = "enum Shape { round, square, flat }\n"
+        self.assertEqual(self.fixed(enum + body("let s = Shape.flat;\n    match s {\n        flat => print(1)\n    }"), "match", "Add the missing arms"),
+                         enum + body("let s = Shape.flat;\n    match s {\n        flat => print(1),\n        round => {},\n        square => {},\n    }"))
+
+    def test_missing_imports(self):
+        self.assertEqual(self.fixed("fn main() { print(arg_count()); }\n", "arg_count", "Import os"),
+                         "import os;\nfn main() { print(arg_count()); }\n")
+        self.assertEqual(self.fixed("import std;\nfn main() { print(twice(1)); }\n", "twice", "Import lib.geo"),
+                         "import std;\nimport lib.geo;\nfn main() { print(geo::twice(1)); }\n")
+        self.assertEqual(self.fixed("import lib.geo;\nfn main() { print(twice(1)); }\n", "twice", "Change to `geo::twice`"),
+                         "import lib.geo;\nfn main() { print(geo::twice(1)); }\n")
+
+    def test_casts_of_a_file(self):
+        # One a statement: without both casts the bytes would be added as bytes.
+        text = "fn f(a: u8, b: u8) -> i64 { let x: i64 = a as i64; let y: i64 = b as i64; return (a as i64) + (b as i64) + x + y; }\n" \
+               "fn main() { print(f(1, 2)); }\n"
+        self.assertEqual(self.fixed(text, "fn f", "Remove the redundant casts in this file", only=["source.fixAll"]),
+                         text.replace("= a as i64", "= a").replace("= b as i64", "= b").replace("+ (b as i64)", "+ b"))
+
+    def test_broken_code(self):
+        # Each of these ended the server.
+        c = self.client
+        c.open(self.main)
+        for text in ["fn main() { for i in &nope {} }\n", "fn main() { &nope = 1; }\n",
+                     'import std from "";\nimport tools from "./a\\0b";\nfn main() {}\n', "root struct A { a: i64[>..] = [].", "match"]:
+            with self.subTest(text):
+                c.edit(self.main, text)
+                c.settle()
+                self.assertTrue(c.diagnostics["main.goose"])
+                c.at("completion", self.main, text[-1:], inside=1)
+
     def test_completion(self):
         c = self.client
         c.open(self.main)

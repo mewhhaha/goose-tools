@@ -37,9 +37,18 @@ fn clear_program(p: Program&) {
     coro_reset(p.coro);
 }
 
-// Loads and checks the program of `root`. What it finds is in `p`. False where
-// a file is missing or does not parse, and nothing was checked.
-fn analyze(p: Program&, root: const u8[:]) -> bool {
+// What checking a program's lifetimes needs from checking its types.
+root struct Scopes {
+    parents:   i64[>..] = [],
+    depths:    i64[>..] = [],
+    functions: i64[>..] = [],
+    pools:     i64[>..] = [],
+    due:       bool     = false,     // The types are fine, the lifetimes unchecked.
+}
+
+// Loads the program of `root` and checks its types. What it finds is in `p`.
+// False where a file is missing or does not parse, and nothing was checked.
+fn analyze(p: Program&, root: const u8[:], scopes: Scopes&) -> bool {
     clear_program(p);
     p.check_only = true;
     initialize_types(p);
@@ -47,6 +56,29 @@ fn analyze(p: Program&, root: const u8[:]) -> bool {
     library.append(standard_library);
     load_sources(p, root, library);
     if p.diagnostics.len > 0 { return false; }
-    check_program(p);
+    scopes.parents.clear();
+    scopes.depths.clear();
+    scopes.functions.clear();
+    scopes.pools.clear();
+    let whole = check_program_types(p, false, scopes.parents, scopes.depths, scopes.functions, scopes.pools);
+    scopes.due = whole && p.diagnostics.len == 0;
     return true;
+}
+
+// The rest of the front end's check_program. In large programs it takes longer
+// than checking the types, and only errors come of it.
+fn analyze_lifetimes(p: Program&, scopes: Scopes&) {
+    if !scopes.due { return; }
+    scopes.due = false;
+    // Copies, because the lifetime checker cannot tell these from p's arrays.
+    var parents:   i64[>..] = [];
+    var depths:    i64[>..] = [];
+    var functions: i64[>..] = [];
+    var pools:     i64[>..] = [];
+    parents.append(scopes.parents);
+    depths.append(scopes.depths);
+    functions.append(scopes.functions);
+    pools.append(scopes.pools);
+    check_lifetimes(p, parents, depths, functions, pools);
+    if p.diagnostics.len == 0 { check_validate_thread_globals(p); }
 }
