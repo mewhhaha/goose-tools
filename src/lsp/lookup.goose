@@ -260,15 +260,23 @@ fn resolve_loosely(p: const Program&, token: i64) -> Target {
 // Where `offset` of `from` is in `to`, a version of the same text edited in
 // one place, or -1 inside the edit.
 fn carry_offset(from: const u8[:], to: const u8[:], offset: i64) -> i64 {
-    if from.len == to.len && from == to { return offset; }
+    return carry(find_edit(from, to), offset);
+}
+
+// The same for many offsets: how much is alike before the edit, where what is
+// alike after it starts, and how far that moved.
+struct TextEdit { head: i64, tail: i64, shift: i64 }
+fn find_edit(from: const u8[:], to: const u8[:]) -> TextEdit {
     let shorter = min(from.len, to.len);
     var head = 0;
     while head < shorter && from[head] == to[head] { head++; }
-    if offset <= head { return offset; }
     var tail = 0;
     while tail < shorter - head && from[from.len - 1 - tail] == to[to.len - 1 - tail] { tail++; }
-    if offset >= from.len - tail { return offset - from.len + to.len; }
-    return -1;
+    return TextEdit { head: head, tail: from.len - tail, shift: to.len - from.len };
+}
+fn carry(e: TextEdit, offset: i64) -> i64 {
+    if offset <= e.head { return offset; }
+    return if offset >= e.tail { offset + e.shift } else { -1 };
 }
 
 // Whether the bytes around `at` are the start and end of one same word.

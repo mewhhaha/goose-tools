@@ -49,7 +49,16 @@ fn column_of(line: const u8[:]) -> i64 {
 struct LineCursor { text: const u8[:], at: i64 = 0, line: i64 = 0, start: i64 = 0 }
 fn put_position(out: u8[>..]&, c: LineCursor&, offset: i64) {
     let to = max(0, min(offset, c.text.len));
-    if to < c.start { c.at = 0; c.line = 0; c.start = 0; }
+    // Back over the lines between, which for a diagnostic are often few.
+    if to < c.start {
+        var at = c.start;
+        while at > to || (at > 0 && c.text[at - 1] != '\n') {
+            at--;
+            if c.text[at] == '\n' { c.line--; }
+        }
+        c.start = at;
+        c.at = at;
+    }
     while c.at < to {
         if c.text[c.at] == '\n' { c.line++; c.start = c.at + 1; }
         c.at++;
@@ -101,6 +110,7 @@ fn uri_path(uri: const u8[:], out: u8[>..]&) -> bool {
             at++;
         }
     }
+    for c in out { if c == 0 { return false; } }
     return out.len > 0;
 }
 

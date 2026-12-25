@@ -38,18 +38,29 @@ Where it differs from upstream:
 It checks programs with goosew's own front end, so an editor shows the errors that `goosew --check` would. It has:
 
 - errors and warnings as you type, for open files and those their program imports
-- hover, go to definition, highlights, references, and rename
-- completion, including `value.` and `namespace::`, and signature help
+- colours (semantic tokens), so an editor needs no grammar for Goose
+- hover, go to definition and to a value's type, highlights, references, rename, and the call hierarchy
+- completion, including `value.` and `namespace::`, and names of the standard library that still need an import, which it
+  adds; signature help
+- inlay hints: the types that `let`, `var` and `for` leave out, and the parameters that literal arguments are for
+- quick fixes: remove a redundant cast or `&`, add a missing import, namespace or match arm, make a `let` a `var`, take
+  the name the error suggests
 - document and workspace symbols, folding, and formatting of a file or a range
 
+An editor that runs `source.fixAll` on saving gets a file's redundant casts removed. That is off unless you turn it on.
+
 A file is checked as part of a program: one named in `entryFiles`, or else a file with a `main` that imports it, beside
-it or in a directory above. Without either it is checked alone.
+it or in a directory above. Where several do, it is the first of up to four that has no errors. Without any the file is
+checked alone.
+
+After an edit you see syntax and type errors first. Lifetimes are checked when you stop typing, as that can take longer.
+In the largest programs here (goose-surf, scriptw, goosew) type errors come after about a second. Completion, highlights and colours do
+not wait for that: they use the last program that parsed.
 
 Rename refuses if it could miss a use: where the program has errors, or where the same name is in code that nothing
 calls and the checker has not looked at.
 
 Limits: packages imported `from "host/repo@ref"` are not fetched. Workspace symbols cover the program last checked.
-There are no semantic tokens, inlay hints or call hierarchy yet.
 
 ### Editors
 
@@ -64,6 +75,7 @@ vim.lsp.config("goose", {
   init_options = { entryFiles = { "src/main.goose" } },  -- optional
 })
 vim.lsp.enable("goose")
+vim.lsp.inlay_hint.enable()
 ```
 
 Helix, in `languages.toml`:

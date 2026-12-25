@@ -18,6 +18,7 @@ class Client:
         self.texts = {}
         self.diagnostics = {}       # By file name, the last sent.
         self.published = 0
+        self.configured = 0         # Questions of the server's answered.
         self.configuration = configuration
         self.folder = Path(folder)
         self.info = self.ask("initialize", {
@@ -61,6 +62,7 @@ class Client:
             self.diagnostics[params["uri"].rsplit("/", 1)[1]] = params["diagnostics"]
             self.published += 1
         elif message.get("method") == "workspace/configuration":
+            self.configured += 1
             self.send({"id": message["id"], "result": [None]})
         else:
             raise AssertionError(f"unexpected message {message}")
@@ -85,7 +87,11 @@ class Client:
 
     def settle(self):
         """Waits until the server has nothing more to say."""
-        self.ask("workspace/symbol", {"query": "\0"})
+        while True:
+            before = self.configured
+            self.ask("workspace/symbol", {"query": "\0"})
+            if self.configured == before:
+                break
 
     def open(self, path, text=None):
         path = Path(path)

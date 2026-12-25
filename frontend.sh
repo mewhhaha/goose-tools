@@ -5,7 +5,7 @@
 # verifies the content. GOOSE_TO_WASM may name a local clone to fetch from.
 set -euo pipefail
 cd "$(dirname "$0")"
-commit=f9a707495fb7ff67095bffdf5a814fc79d37d5b0    # v2026.6-25
+commit=b0e6b357c0112e6e356904abab2295bc59dfce98    # v2026.6-29
 modules=(model lexer parser expansion_bind sources parallel watch thread_plan cache checker
          checker_validation checker_operations checker_lifetimes checker_rendering)
 stamp="$commit $(sha256sum frontend.sh | cut -d' ' -f1)"
@@ -35,7 +35,7 @@ open(path, "w", encoding="utf-8").write(text.replace(old, new))
 PY
 }
 edit "$work/out/watch.goose" "let ok = read_file(path, bytes);" "let ok = overlay_read(path, bytes);"
-edit "$work/out/watch.goose" "let ok = if directory { is_dir(path) } else { file_exists(path) };" "let ok = if directory { is_dir(path) } else { overlay_exists(path) };"
+edit "$work/out/watch.goose" "let ok = if directory { is_dir(path) } else { file_exists(path) };" "let ok = if directory { overlay_is_dir(path) } else { overlay_exists(path) };"
 edit "$work/out/sources.goose" "else { source_directory(root, package_root); }" "else { overlay_package_root(root, package_root); }"
 # With two programs in one process the lifetime checker no longer sees that
 # these two calls leave the table on the left alone, so they go first.
@@ -43,6 +43,10 @@ edit "$work/out/checker_rendering.goose" "p.nodes[destination].type_id = render_
     "let output_type = render_output_type(p) as i32; p.nodes[destination].type_id = output_type;"
 edit "$work/out/checker_rendering.goose" "p.nodes[descriptor].right = operation_type(p, render_reference(p, type_id), token) as i32;" \
     "let described = operation_type(p, render_reference(p, type_id), token) as i32; p.nodes[descriptor].right = described;"
+# A reference to something with an error has no type. As a reference to no type
+# it ends the checker where a loop or an assignment looks through it.
+edit "$work/out/checker.goose" "result = check_type(p, TY_REF, base_ty, 0, -1, rflags);" \
+    "result = if base_ty < 0 { -1 } else { check_type(p, TY_REF, base_ty, 0, -1, rflags) };"
 cp "$work/LICENSE" "$work/out/LICENSE"
 echo "$stamp" >"$work/out/STAMP"
 rm -rf src/frontend

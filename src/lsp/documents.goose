@@ -85,16 +85,25 @@ var trial_text: u8[>..] = [];
 // The directory whose files `import name;` names. Empty for the root's own.
 var package_directory: u8[>..] = [];
 
+// The host ends the program over a path with a NUL, which a string in an
+// import can have.
+fn openable(path: const u8[:]) -> bool {
+    for c in path { if c == 0 { return false; } }
+    return true;
+}
+
 fn overlay_read(path: const u8[:], out: u8[>..]&) -> bool {
     if trial_path.len > 0 && path == trial_path { out.append(trial_text); return true; }
     let at = find_document(path);
     if at >= 0 { out.append(document_text(at)); return true; }
-    return read_file(path, out);
+    return openable(path) && read_file(path, out);
 }
 
 fn overlay_exists(path: const u8[:]) -> bool {
-    return find_document(path) >= 0 || file_exists(path);
+    return find_document(path) >= 0 || (openable(path) && file_exists(path));
 }
+
+fn overlay_is_dir(path: const u8[:]) -> bool { return openable(path) && is_dir(path); }
 
 fn overlay_package_root(root: const u8[:], out: u8[>..]&) {
     if package_directory.len > 0 { out.append(package_directory); return; }

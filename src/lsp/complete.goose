@@ -23,7 +23,7 @@ const COMPLETION_LIMIT: i64 = 2000;
 
 root struct Items { out: u8[>..] = [], names: u8[>..] = [], spans: PathSpan[>..] = [] }
 
-fn put_item(items: Items&, name: const u8[:], prefix: const u8[:], kind: i64, detail: const u8[:], rank: u8) {
+fn put_item(items: Items&, name: const u8[:], prefix: const u8[:], kind: i64, detail: const u8[:], rank: u8, edit: const u8[:] = "") {
     if items.spans.len >= COMPLETION_LIMIT || name.len == 0 { return; }
     // The first letter must fit; the client does the rest of the matching.
     if prefix.len > 0 && (name[0] | 0x20) != (prefix[0] | 0x20) && !any_letter(name, prefix[0]) { return; }
@@ -40,7 +40,9 @@ fn put_item(items: Items&, name: const u8[:], prefix: const u8[:], kind: i64, de
     out.append(",\"sortText\":\"");
     out.push(rank);
     out.append(name);
-    out.append("\"}");
+    out.push('"');
+    if edit.len > 0 { format(out, ",\"additionalTextEdits\":[", edit, "]"); }
+    out.push('}');
 }
 fn any_letter(name: const u8[:], letter: u8) -> bool {
     for c in name { if (c | 0x20) == (letter | 0x20) { return true; } }
