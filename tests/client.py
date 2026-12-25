@@ -18,6 +18,7 @@ class Client:
         self.texts = {}
         self.diagnostics = {}       # By file name, the last sent.
         self.published = 0
+        self.refreshed = []         # What it asked to be asked again.
         self.configured = 0         # Questions of the server's answered.
         self.configuration = configuration
         self.folder = Path(folder)
@@ -26,7 +27,8 @@ class Client:
             "workspaceFolders": [{"uri": self.uri(folder), "name": "test"}],
             "initializationOptions": options or {},
             "capabilities": {"general": {"positionEncodings": [encoding]},
-                             "workspace": {"configuration": configuration}},
+                             "workspace": {"configuration": configuration, "semanticTokens": {"refreshSupport": True},
+                                           "inlayHint": {"refreshSupport": True}}},
         })
         self.tell("initialized", {})
 
@@ -64,6 +66,9 @@ class Client:
         elif message.get("method") == "workspace/configuration":
             self.configured += 1
             self.send({"id": message["id"], "result": [None]})
+        elif message.get("method", "").endswith("/refresh"):
+            self.refreshed.append(message["method"])
+            self.send({"id": message["id"], "result": None})
         else:
             raise AssertionError(f"unexpected message {message}")
 

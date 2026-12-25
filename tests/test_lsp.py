@@ -310,6 +310,46 @@ class Server(unittest.TestCase):
         leaf, = c.at("prepareCallHierarchy", self.main, "leaf")
         self.assertEqual([x["from"]["name"] for x in c.ask("callHierarchy/incomingCalls", {"item": leaf})], ["inner"])
 
+    def test_calls_across_programs(self):
+        c = self.client
+        one, two = self.root / "one.goose", self.root / "two.goose"
+        shared = self.root / "shared.goose"
+        shared.write_text("fn work() -> i64 { return 1; }\n")
+        for path, name in [(one, "first"), (two, "second")]:
+            path.write_text(f"import shared;\nfn {name}() -> i64 {{ return work(); }}\nfn main() {{ print({name}()); }}\n")
+        two.write_text(two.read_text() + "fn wrong() { gone(); }\n")
+        c.open(one)
+        item, = c.at("prepareCallHierarchy", one, "work")
+        callers = {x["from"]["name"]: x["from"] for x in c.ask("callHierarchy/incomingCalls", {"item": item})}
+        self.assertEqual(sorted(callers), ["first", "second"])
+        for name in ["second", "first", "second"]:
+            self.assertEqual([x["from"]["name"] for x in c.ask("callHierarchy/incomingCalls", {"item": callers[name]})], ["main"])
+            self.assertEqual([x["to"]["name"] for x in c.ask("callHierarchy/outgoingCalls", {"item": callers[name]})], ["work"])
+        self.assertFalse(c.diagnostics.get("two.goose"))
+        # The other program is read again after a change on the disk.
+        two.write_text(two.read_text().replace("print(second())", "print(1)"))
+        self.assertEqual(c.ask("callHierarchy/incomingCalls", {"item": callers["second"]}), [])
+
+    def test_library_uses_across_programs(self):
+        c = self.client
+        for name in ["one", "two"]:
+            (self.root / f"{name}.goose").write_text("import os;\nfn main() { print(arg_count()); }\n")
+        c.open(self.root / "one.goose")
+        found = c.at("references", self.root / "one.goose", "arg_count", context={"includeDeclaration": False})
+        self.assertEqual([f for f, _, _ in self.spots(found) if f != "os.goose"], ["one.goose", "two.goose"])
+
+    def test_refresh_after_a_question_checks(self):
+        c = self.client
+        c.open(self.main)
+        c.refreshed.clear()
+        document = {"textDocument": {"uri": c.uri(self.main)}}
+        c.edit(self.main, "\n" + MAIN)
+        c.ask("textDocument/semanticTokens/full", document)
+        self.hover(self.main, "item.y")
+        c.settle()
+        if c.configuration:
+            self.assertEqual(c.refreshed, ["workspace/semanticTokens/refresh", "workspace/inlayHint/refresh"])
+
     def fixed(self, text, mark, title, **context):
         """The text after the quick fix called `title` at `mark`."""
         c = self.client
@@ -339,6 +379,8 @@ class Server(unittest.TestCase):
             ("let n = 1; n = 2; print(n);", "n = 2", "Declare `n` with var", "var n = 1; n = 2; print(n);"),
             ("let count = 1; print(coutn);", "coutn", "Change to `count`", "let count = 1; print(count);"),
             ("match 3 { 1 => print(1) }", "match", "Add the missing arm", "match 3 { 1 => print(1), _ => {} }"),
+            ("match 3 { 1 => return }", "match", "Add the missing arm", "match 3 { 1 => { return; }, _ => {} }"),
+            ("match 3 {\n        1 => return\n    }", "match", "Add the missing arm", "match 3 {\n        1 => { return; },\n        _ => {},\n    }"),
         ]:
             with self.subTest(before):
                 self.assertEqual(self.fixed(body(before), mark, title), body(after))

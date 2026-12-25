@@ -82,8 +82,9 @@ fn import_path(i: i64, path: const u8[:], package: const u8[:], out: u8[>..]&) {
     out.append(".goose");
 }
 
-// Whether the program at `root` has the file `path`.
-fn program_has(root: const u8[:], package: const u8[:], path: const u8[:], budget: i64&) -> bool {
+// Whether the program at `root` has the file `path`. `library` is where the
+// standard library is if `path` is of it, or else empty.
+fn program_has(root: const u8[:], package: const u8[:], path: const u8[:], budget: i64&, library: const u8[:] = "") -> bool {
     if root == path { return true; }
     var files = Paths {};
     add_path(files, root, "");
@@ -96,7 +97,12 @@ fn program_has(root: const u8[:], package: const u8[:], path: const u8[:], budge
         let has = file_imports(file);
         for i in has.first..has.last {
             var other: u8[>..] = [];
-            import_path(i, file, package, other);
+            let inside = library.len > 0 && directory_of(file) == library;
+            import_path(i, file, if inside { library } else { package }, other);
+            if library.len > 0 && !inside && !import_cache.imports[i].relative && !overlay_exists(other) {
+                other.clear();
+                import_path(i, file, library, other);
+            }
             if other == path { return true; }
             var again = false;
             for s in files.spans { if files.text[s.start..s.end] == other { again = true; break; } }

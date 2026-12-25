@@ -531,8 +531,10 @@ fn ask_client(v: Server&) {
 }
 
 // A question may have had a program checked, and closing a file does: the
-// lifetimes of what they left are still to come.
-fn schedule_late(v: Server&) {
+// lifetimes of what they left are still to come. So is asking again for what
+// was answered from before the check.
+fn catch_up(v: Server&) {
+    if !v.done { refresh(v); }
     if v.waiting || v.done || first_late(v) < 0 { return; }
     if v.can_ask { ask_client(v); } else { check_later(v); }
 }
@@ -792,7 +794,7 @@ fn find_uses(v: Server&, token: i64, whole: bool, uses: Uses&, library: bool&) -
         choose_root(v, file, root, package, false);
         // Reading the imports is much quicker than checking the program.
         var budget = ROOT_CANDIDATES;
-        if !program_has(root, package, path, budget) && budget > 0 { continue; }
+        if !program_has(root, package, path, budget, if library { standard_library[..] } else { "" }) && budget > 0 { continue; }
         package_directory.clear();
         package_directory.append(package);
         if !analyze_spare(v, root) {
@@ -1467,13 +1469,32 @@ fn prepare_calls(v: Server&, place: Place&, out: u8[>..]&) {
     out.push(']');
 }
 
+// Checks a program to answer from, though none of its files may be open. Then
+// it is not told of edits, and what is wrong in it is not the client's to see.
+fn visit_root(v: Server&, r: i64) {
+    check_root(v, r);
+    if !v.s.roots[r].used {
+        drop_rows(v, r);
+        v.s.roots[r].stale = true;
+        v.s.roots[r].late = false;
+    }
+    publish(v);
+}
+
 // The function that a call hierarchy item is of, as a token of the good
 // program. The item's file need not be open.
 fn item_token(v: Server&, item: json::Node?) -> i64 {
     var path: u8[>..] = [];
     document_name(text_member(item, "uri"), path);
-    if v.good_root < 0 { return -1; }
-    if v.s.roots[v.good_root].stale { check_root(v, v.good_root); publish(v); }
+    if v.good_root >= 0 && v.s.roots[v.good_root].stale { visit_root(v, v.good_root); }
+    if v.good_root < 0 || find_source(good(v), path) < 0 {
+        // A caller found in another program.
+        let count = v.s.roots.len;
+        let r = root_for(v, path);
+        if r >= count { v.s.roots[r].used = false; }
+        visit_root(v, r);
+        if v.good_root != r { return -1; }
+    }
     let p = good(v);
     let source = find_source(p, path);
     if source < 0 { return -1; }
@@ -1920,14 +1941,14 @@ fn serve(v: Server&) -> i64 {
         }
         if method == "exit" { return if v.done { 0 } else { 1 }; }
         if !id {
-            if v.ready && !v.done { notify(v, method, params); schedule_late(v); }
+            if v.ready && !v.done { notify(v, method, params); catch_up(v); }
             continue;
         }
         if method == "initialize" && !v.ready { initialize(v, id, params); }
         else if !v.ready { refuse(id, E_NOT_READY, "not initialized"); }
         else if v.done { refuse(id, E_REQUEST, "the server is shutting down"); }
         else if method == "initialize" { refuse(id, E_REQUEST, "initialized already"); }
-        else { request(v, id, method, params); schedule_late(v); }
+        else { request(v, id, method, params); catch_up(v); }
     }
     return if v.done { 0 } else { 1 };
 }
