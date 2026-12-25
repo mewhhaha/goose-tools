@@ -191,6 +191,53 @@ class Server(unittest.TestCase):
         c.settle()
         self.assertEqual(c.diagnostics["main.goose"], [])
 
+    LIFETIME = "fn main() { print(bad()); }\nfn bad() -> i64& { var x = 1; return x; }\n"
+
+    def test_lifetimes_after_closing(self):
+        c = self.client
+        self.base.write_text("fn helper(n: i64) -> i64& { var x = n; return x; }\n")
+        c.open(self.main)
+        self.assertTrue(c.diagnostics["base.goose"])
+        c.open(self.base, BASE)
+        self.assertEqual(c.diagnostics["base.goose"], [])
+        c.tell("textDocument/didClose", {"textDocument": {"uri": c.uri(self.base)}})
+        c.settle()
+        self.assertTrue(c.diagnostics["base.goose"])
+
+    def test_lifetimes_of_two_programs(self):
+        c = self.client
+        other = self.root / "other.goose"
+        c.open(other, self.LIFETIME)
+        c.open(self.main)
+        for _ in range(2):
+            c.at("hover", other, "bad()")
+            c.settle()
+            self.assertEqual(len(c.diagnostics["other.goose"]), 1)
+            c.at("hover", self.main, "geo::twice")
+            c.settle()
+            self.assertEqual(len(c.diagnostics["other.goose"]), 1)
+
+    def test_highlights_right_after_an_edit(self):
+        c = self.client
+        c.open(self.main)
+        c.edit(self.main, "\n" + MAIN)
+        found = c.at("documentHighlight", self.main, "item.y")
+        self.assertEqual([h["range"]["start"] for h in found], [{"line": 8, "character": 8}, {"line": 8, "character": 32}])
+
+    def test_choice_follows_edits(self):
+        c = self.client
+        (self.root / "aaa.goose").write_text("import lib.geo;\nimport lib.base;\nfn main() {}\n")
+        (self.root / "bbb.goose").write_text("import lib.geo;\nimport lib.base;\nfn main() {}\n")
+        self.main.unlink()
+        c.open(self.geo)
+        c.open(self.root / "aaa.goose")
+        c.edit(self.root / "aaa.goose", "import lib.geo;\nimport lib.base;\nfn main() { gone(); }\n")
+        c.settle()
+        c.open(self.base)
+        # Were it checked under aaa.goose, the error would be in the way.
+        renamed = c.at("rename", self.base, "helper", newName="aid")
+        self.assertEqual(len(renamed["changes"]), 2)
+
     def test_the_program_that_checks_is_chosen(self):
         # aaa.goose comes first, but no longer checks.
         (self.root / "main.goose").unlink()
@@ -252,6 +299,17 @@ class Server(unittest.TestCase):
         self.assertEqual((called["to"]["name"], called["to"]["uri"].rsplit("/", 1)[1]), ("helper", "base.goose"))
         self.assertEqual(self.spots([c.at("typeDefinition", self.main, "item.y")]), [("geo.goose", 3, 7)])
 
+    def test_calls_of_an_inner_function(self):
+        c = self.client
+        text = "fn leaf() -> i64 { return 1; }\nfn main() {\n    fn inner() -> i64 { return leaf(); }\n    print(inner());\n}\n"
+        c.open(self.main, text)
+        item, = c.at("prepareCallHierarchy", self.main, "inner())")
+        self.assertEqual((item["name"], item["selectionRange"]["start"]), ("inner", {"line": 2, "character": 7}))
+        self.assertEqual([x["from"]["name"] for x in c.ask("callHierarchy/incomingCalls", {"item": item})], ["main"])
+        self.assertEqual([x["to"]["name"] for x in c.ask("callHierarchy/outgoingCalls", {"item": item})], ["leaf"])
+        leaf, = c.at("prepareCallHierarchy", self.main, "leaf")
+        self.assertEqual([x["from"]["name"] for x in c.ask("callHierarchy/incomingCalls", {"item": leaf})], ["inner"])
+
     def fixed(self, text, mark, title, **context):
         """The text after the quick fix called `title` at `mark`."""
         c = self.client
@@ -287,6 +345,8 @@ class Server(unittest.TestCase):
         enum = "enum Shape { round, square, flat }\n"
         self.assertEqual(self.fixed(enum + body("let s = Shape.flat;\n    match s {\n        flat => print(1)\n    }"), "match", "Add the missing arms"),
                          enum + body("let s = Shape.flat;\n    match s {\n        flat => print(1),\n        round => {},\n        square => {},\n    }"))
+        self.assertEqual(self.fixed(body("match 3 { 1 => print(\n        1) }"), "match", "Add the missing arm"),
+                         body("match 3 { 1 => print(\n        1),\n        _ => {},\n    }"))
 
     def test_missing_imports(self):
         self.assertEqual(self.fixed("fn main() { print(arg_count()); }\n", "arg_count", "Import os"),

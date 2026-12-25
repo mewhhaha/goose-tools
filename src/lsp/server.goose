@@ -317,6 +317,8 @@ fn add_diagnostics(s: State&, p: const Program&, r: i64, source: i64, path: Path
 fn check_root(v: Server&, r: i64) {
     let began = clock_ns();
     let root = v.s.roots[r];
+    // Checked again only because another program was in its place.
+    let same = !root.stale && !root.late;
     v.s.roots[r].stale = false;
     package_directory.clear();
     package_directory.append(bytes_at(v.s, root.package));
@@ -325,11 +327,11 @@ fn check_root(v: Server&, r: i64) {
     let parsed = analyze_spare(v, path);
     let p = spare(v);
     let due = parsed && (if v.good_is_b { scopes_a.due } else { scopes_b.due });
-    v.s.roots[r].late = due;
+    v.s.roots[r].late = due && !same;
     // What the last check of its lifetimes found stands until the next has
     // run, moved along with the text.
     var old: Row[>..] = [];
-    if due && v.good_root == r { for w in v.s.rows { if w.root == r && w.late && w.json.end > w.json.start { old.push(w); } } }
+    if due && (same || v.good_root == r) { for w in v.s.rows { if w.root == r && w.late && w.json.end > w.json.start { old.push(w); } } }
     drop_rows(v, r);
     for i in p.sources.len {
         if p.sources[i].library { continue; }
@@ -341,6 +343,12 @@ fn check_root(v: Server&, r: i64) {
         var c = LineCursor { text: text };
         for w in old {
             if bytes_at(v.s, w.path) != source_path(p, i) { continue; }
+            if same {
+                var kept = w;
+                kept.path = name;
+                v.s.rows.push(kept);
+                continue;
+            }
             let before = find_source(good(v), source_path(p, i));
             if before < 0 { continue; }
             let start = carry_offset(source_text(good(v), before), text, w.start);
@@ -520,6 +528,13 @@ fn ask_client(v: Server&) {
     v.asked++;
     send(str("{\"jsonrpc\":\"2.0\",\"id\":\"edits-", v.asked,
              "\",\"method\":\"workspace/configuration\",\"params\":{\"items\":[{\"section\":\"goose\"}]}}"));
+}
+
+// A question may have had a program checked, and closing a file does: the
+// lifetimes of what they left are still to come.
+fn schedule_late(v: Server&) {
+    if v.waiting || v.done || first_late(v) < 0 { return; }
+    if v.can_ask { ask_client(v); } else { check_later(v); }
 }
 
 // The client has nothing more to say for now.
@@ -834,14 +849,20 @@ fn highlights(v: Server&, place: Place&, out: u8[>..]&) {
     var uses = Uses {};
     var library = false;
     if !find_uses(v, place_token(v, place, false), false, uses, library) { out.append("null"); return; }
+    // The program may be older than the document's text.
+    let text = document_text(place.document);
+    let edit = find_edit(source_text(good(v), find_source(good(v), document_path(place.document))), text);
     out.push('[');
     var first = true;
     for u in uses.list {
-        if !u.sure { continue; }
+        let start = carry(edit, u.start);
+        let end = carry(edit, u.end);
+        if !u.sure || start < 0 || end < start { continue; }
         if !first { out.push(','); }
         first = false;
         out.append("{\"range\":");
-        put_use_range(uses, u, out);
+        var c = LineCursor { text: text };
+        put_range(out, c, start, end);
         out.push('}');
     }
     out.push(']');
@@ -1426,13 +1447,13 @@ fn put_program_function(p: const Program&, token: i64, out: u8[>..]&) {
     var text: u8[>..] = [];
     text.append(source_text(p, source));
     var l = syn::Lexed {};
-    var t = syn::Tree {};
+    var functions: FunctionSpan[>..] = [];
     syn::lex(text, l);
-    syn::parse(text, l, t);
-    let at = function_around(l, t, p.tokens[token].start - p.sources[source].text_start);
+    find_functions(l, functions);
+    let at = function_around(l, functions, p.tokens[token].start - p.sources[source].text_start);
     var uri: u8[>..] = [];
     put_uri(uri, source_path(p, source));
-    if at < 0 { out.append("null"); } else { put_function(text, l, t.decls[at], uri, out); }
+    if at < 0 { out.append("null"); } else { put_function(text, l, functions[at], uri, out); }
 }
 
 fn prepare_calls(v: Server&, place: Place&, out: u8[>..]&) {
@@ -1475,17 +1496,16 @@ fn incoming_calls(v: Server&, item: json::Node?, out: u8[>..]&) {
         if !any { continue; }
         overlay_read(uses.text[f.start..f.end], text);
         var l = syn::Lexed {};
-        var t = syn::Tree {};
+        var functions: FunctionSpan[>..] = [];
         syn::lex(text, l);
-        syn::parse(text, l, t);
+        find_functions(l, functions);
         var uri: u8[>..] = [];
         put_uri(uri, uses.text[f.start..f.end]);
-        for d in t.decls {
-            if d.kind != syn::D_FUNCTION || d.parent >= 0 { continue; }
+        for d, i in functions {
             var count = 0;
             var c = LineCursor { text: text };
             for u in uses.list {
-                if u.path.start != f.start || !u.sure || u.declares || u.start < l.toks[d.first].start || u.end > l.toks[d.last].end { continue; }
+                if u.path.start != f.start || !u.sure || u.declares || function_around(l, functions, u.start) != i { continue; }
                 if count == 0 {
                     if !first { out.push(','); }
                     first = false;
@@ -1511,19 +1531,19 @@ fn outgoing_calls(v: Server&, item: json::Node?, out: u8[>..]&) {
     var text: u8[>..] = [];
     text.append(source_text(p, source));
     var l = syn::Lexed {};
-    var t = syn::Tree {};
+    var functions: FunctionSpan[>..] = [];
     syn::lex(text, l);
-    syn::parse(text, l, t);
-    let at = function_around(l, t, p.tokens[token].start - base);
+    find_functions(l, functions);
+    let at = function_around(l, functions, p.tokens[token].start - base);
     if at < 0 { out.append("null"); return; }
-    let from = l.toks[t.decls[at].first].start + base;
-    let to = l.toks[t.decls[at].last].end + base;
+    let from = l.toks[functions[at].first].start + base;
+    let to = l.toks[functions[at].last].end + base;
     var calls: Target[>..] = [];        // The use's token, as `source`, and what it calls.
     for k in p.sources[source].token_start..p.sources[source].token_end {
         if p.tokens[k].start < from || p.tokens[k].end > to || p.tokens[k].kind != T_IDENT || k == token { continue; }
         let target = resolve_token(p, k);
         let node = declaring_node(p, target.token);
-        if node >= 0 && p.nodes[node].kind == N_FUNCTION { calls.push(Target { source: k, token: target.token }); }
+        if node >= 0 && p.nodes[node].kind == N_FUNCTION && target.token != k && function_around(l, functions, p.tokens[k].start - base) == at { calls.push(Target { source: k, token: target.token }); }
     }
     out.push('[');
     var first = true;
@@ -1788,11 +1808,15 @@ fn notify(v: Server&, method: const u8[:], params: json::Node?) {
     var path: u8[>..] = [];
     document_name(text_member(item, "uri"), path);
     if method == "textDocument/didOpen" {
+        var disk: u8[>..] = [];
+        overlay_read(path, disk);
+        if disk != text_member(item, "text") { v.s.trials.clear(); }
         set_document(path, text_member(item, "uri"), text_member(item, "text"), int_member(item, "version", 0));
         place_documents(v);
         mark_stale(v, path);
         check_later(v);
     } else if method == "textDocument/didChange" {
+        v.s.trials.clear();
         change_document(params, path);
         mark_stale(v, path);
         check_later(v);
@@ -1802,11 +1826,13 @@ fn notify(v: Server&, method: const u8[:], params: json::Node?) {
     } else if method == "textDocument/didClose" {
         // What others import is the disk's text again.
         mark_stale(v, path);
+        v.s.trials.clear();
         close_document(path);
         place_documents(v);
         check_stale(v);
         publish(v);
     } else if method == "workspace/didChangeWatchedFiles" {
+        v.s.trials.clear();
         place_documents(v);
         mark_stale(v, "");
         check_later(v);
@@ -1894,14 +1920,14 @@ fn serve(v: Server&) -> i64 {
         }
         if method == "exit" { return if v.done { 0 } else { 1 }; }
         if !id {
-            if v.ready && !v.done { notify(v, method, params); }
+            if v.ready && !v.done { notify(v, method, params); schedule_late(v); }
             continue;
         }
         if method == "initialize" && !v.ready { initialize(v, id, params); }
         else if !v.ready { refuse(id, E_NOT_READY, "not initialized"); }
         else if v.done { refuse(id, E_REQUEST, "the server is shutting down"); }
         else if method == "initialize" { refuse(id, E_REQUEST, "initialized already"); }
-        else { request(v, id, method, params); }
+        else { request(v, id, method, params); schedule_late(v); }
     }
     return if v.done { 0 } else { 1 };
 }

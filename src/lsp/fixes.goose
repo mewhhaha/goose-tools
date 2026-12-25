@@ -119,7 +119,15 @@ fn add_arms(text: const u8[:], l: const syn::Lexed&, at: i64, message: const u8[
     if lines && close == open + 1 {
         add_edit(f, l.toks[open].end, l.toks[close].start, str("\n", arms, text[line..indent]));
     } else if lines {
-        add_edit(f, l.lines[syn::line_of(l, l.toks[close].start)], l.lines[syn::line_of(l, l.toks[close].start)], arms);
+        // On lines of their own before the closing brace's, or before the
+        // brace where an arm ends on its line.
+        let brace = l.lines[syn::line_of(l, l.toks[close].start)] as i64;
+        if last.end <= brace { add_edit(f, brace, brace, arms); }
+        else {
+            var from = l.toks[close].start as i64;
+            while text[from - 1] == ' ' || text[from - 1] == '\t' { from--; }
+            add_edit(f, from, l.toks[close].start, str("\n", arms, text[line..indent]));
+        }
     } else { add_edit(f, last.end, last.end, arms); }
     format(f.title, if count == 1 { "Add the missing arm" } else { "Add the missing arms" });
     return true;
