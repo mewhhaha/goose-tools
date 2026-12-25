@@ -104,6 +104,20 @@ fn add_arms(text: const u8[:], l: const syn::Lexed&, at: i64, message: const u8[
     let last = l.toks[close - 1];
     let comma = last.kind != syn::T_COMMA && close > open + 1;
     var arms: u8[>..] = [];
+    // After a bare `return` or `break` a comma would go on with its values.
+    if comma {
+        var first = close - 1;
+        depth = 0;
+        while first > open && !(depth == 0 && l.toks[first].kind == syn::T_FATARROW) {
+            if closes(l.toks[first].kind) { depth++; } else if opens(l.toks[first].kind) { depth--; }
+            first--;
+        }
+        let k = l.toks[first + 1].kind;
+        if first > open && (k == syn::T_RETURN || k == syn::T_BREAK) {
+            add_edit(f, l.toks[first + 1].start, l.toks[first + 1].start, "{ ");
+            if lines { add_edit(f, last.end, last.end, "; }"); } else { arms.append("; }"); }
+        }
+    }
     if comma { if lines { add_edit(f, last.end, last.end, ","); } else { arms.push(','); } }
     var indent = l.lines[syn::line_of(l, l.toks[at].start)] as i64;
     let line = indent;
