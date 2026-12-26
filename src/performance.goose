@@ -1,4 +1,5 @@
 import performance.loops;
+import performance.shrink;
 import performance.builders;
 import performance.materials;
 import performance.dictionaries;
@@ -105,7 +106,7 @@ fn performance_checks(
             dict = i;
         }
     }
-    if !advice && (lib < 0 || p.has_unsafe_ref_cast) { return; }
+    if !advice && p.has_unsafe_ref_cast { return; }
     var seen: u8[>..] = [];
     seen.resize(p.tokens.len, 0);
     // Saturate at four. Include reads outside our flow walk, even in
@@ -116,14 +117,21 @@ fn performance_checks(
         uses.resize(p.symbols.len, 0);
     }
     var single_thread = !p.has_unsafe_ref_cast;
-    // Only nested trims and checked query bindings can emit warnings.
+    // Only checked query bindings, trims and buffer shrinks can emit warnings.
     // Reuse the token census to avoid a whole-program walk in their absence.
     // These are necessary conditions only. The live walk still has to prove
     // every contract, including which specialization the caller reached.
     var possible = advice;
     for &n, id in p.nodes {
         if !possible && (n.flags & F_CHECKED) != 0 {
-            if n.kind == N_CALL && n.first >= 0 && p.nodes[n.first].kind == N_CALL {
+            if n.kind == N_CALL &&
+                n.token >= 0 &&
+                !p.sources[p.tokens[n.token].source].library &&
+                (perf_builtin(p, id, 26) || perf_builtin(p, id, 28)) {
+                possible = true;
+            } else if n.kind == N_CALL &&
+                n.first >= 0 &&
+                p.nodes[n.first].kind == N_CALL {
                 let name = perf_std(p, lib, id);
                 possible = name == "trim" || name == "trim_start" || name == "trim_end";
             } else if n.kind == N_VARIABLE &&
@@ -268,6 +276,15 @@ fn performance_checks(
                 );
             }
             if report && seen[n.token] == 1 {
+                var reduced = false;
+                if single_thread && p.nodes[step.parent].kind == N_BLOCK {
+                    if n.kind == N_CALL {
+                        reduced = perf_shrink(p, step, rows);
+                    }
+                    if n.kind == N_WHILE {
+                        reduced = perf_drain(p, step, rows);
+                    }
+                }
                 if advice &&
                     lib >= 0 &&
                     dict >= 0 &&
@@ -285,7 +302,9 @@ fn performance_checks(
                 }
                 if advice && n.kind == N_CALL {
                     if single_thread && p.nodes[step.parent].kind == N_BLOCK {
-                        perf_resize(p, id, rows);
+                        if !reduced {
+                            perf_resize(p, id, rows);
+                        }
                         if n.next >= 0 {
                             perf_tail_copy(
                                 p,
@@ -341,6 +360,7 @@ fn performance_checks(
                         );
                     }
                 } else if advice &&
+                    !reduced &&
                     visits > 1 &&
                     (n.kind == N_FOR ||
                         n.kind == N_WHILE) {

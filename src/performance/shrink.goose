@@ -1,0 +1,245 @@
+// Direct Wasm shrink-only edits. Restrict storage to the ordinary
+// growable layout with a fixed-width, non-owning scalar element. For a
+// well-formed buffer the region cursor is base + len * sizeof(element).
+// All three operations rewind that same cursor and publish the new length.
+// No capacity change, allocation or element destructor is involved.
+import performance.flow;
+
+fn perf_plain_buffer(p: const Program&, receiver: i64) -> bool {
+    let ty = perf_receiver(p, receiver);
+    return perf_grow(p, ty) &&
+        p.types[ty].length_storage < 0 &&
+        !p.types[ty].length_explicit &&
+        p.types[ty].size == 6 * p.pointer_bytes &&
+        perf_place(p, receiver) &&
+        perf_same_place(p, receiver, receiver);
+}
+
+// The fact is local to the exact receiver. On a conjunction only the
+// last test is unconditionally fresh on entry to the true edge. Do not
+// carry a fact past a call, another statement or an earlier iteration.
+fn perf_at_least(
+    p: const Program&,
+    id: i64,
+    root: i64,
+    count: i64,
+    truth: bool
+) -> bool {
+    if id < 0 { return false; }
+    var n = p.nodes[id];
+    if n.kind == N_BINARY &&
+        n.integer == T_ANDAND &&
+        truth &&
+        n.right >= 0 {
+        n = p.nodes[n.right];
+    }
+    if n.kind != N_BINARY ||
+        n.type_id != TYPE_BOOL ||
+        (n.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
+        !perf_builtin(p, n.left, 21) ||
+        p.nodes[n.left].type_id != TYPE_I64 ||
+        !perf_same_place(p, root, p.nodes[n.left].first) ||
+        n.right < 0 { return false; }
+    let v = p.nodes[n.right];
+    if v.kind != N_INTEGER || v.type_id != TYPE_I64 || v.integer < 0 { return false; }
+    let op = n.integer;
+    if truth {
+        return op == T_GT &&
+            v.integer >= count - 1 ||
+            (op == T_GTEQ || op == T_EQ) &&
+            v.integer >= count ||
+            op == T_NEQ &&
+            v.integer == 0 &&
+            count == 1;
+    }
+    return op == T_LTEQ &&
+        v.integer >= count - 1 ||
+        (op == T_LT || op == T_NEQ) &&
+        v.integer >= count ||
+        op == T_EQ &&
+        v.integer == 0 &&
+        count == 1;
+}
+
+fn perf_has_tail(
+    p: const Program&,
+    step: PerfStep,
+    root: i64,
+    count: i64
+) -> bool {
+    if step.previous >= 0 {
+        let prev = p.nodes[step.previous];
+        if count == 1 &&
+            perf_builtin(p, step.previous, 24) &&
+            perf_scalar(p, perf_second(p, step.previous)) {
+            return perf_same_place(p, root, prev.first);
+        }
+        // A bare early return leaves only the false edge. Reject else
+        // arms and any intervening statement, even another read.
+        if prev.kind != N_IF || prev.third >= 0 || prev.right < 0 { return false; }
+        let then = p.nodes[prev.right];
+        return then.kind == N_BLOCK &&
+            then.first >= 0 &&
+            p.nodes[then.first].kind == N_RETURN &&
+            perf_at_least(
+                p,
+                prev.left,
+                root,
+                count,
+                false
+            );
+    }
+    if step.enclosing < 0 { return false; }
+    let parent = p.nodes[step.enclosing];
+    return (parent.kind == N_IF || parent.kind == N_WHILE) &&
+        parent.right == step.parent &&
+        perf_at_least(
+            p,
+            parent.left,
+            root,
+            count,
+            true
+        );
+}
+
+// Array member builtins take precedence over user functions in goosew
+// (check_array_member_builtin). Keep the exact original receiver in place.
+fn perf_shrink(
+    p: const Program&,
+    step: PerfStep,
+    rows: LintRow[>..]&
+) -> bool {
+    if !perf_builtin(p, step.id, 28) { return false; }
+    let n = p.nodes[step.id];
+    let arg = perf_second(p, step.id);
+    let at = n.token;
+    if arg < 0 ||
+        p.nodes[arg].next >= 0 ||
+        !perf_plain_buffer(p, n.first) ||
+        at < 1 ||
+        at + 3 >= p.tokens.len ||
+        p.tokens[at - 1].kind != T_DOT ||
+        !token_is(p, at, "resize") ||
+        p.tokens[at + 1].kind != T_LPAREN { return false; }
+    let x = p.nodes[arg];
+    if x.kind == N_INTEGER &&
+        x.integer == 0 &&
+        x.token == at + 2 &&
+        p.tokens[x.token].kind == T_INTLIT &&
+        p.tokens[at + 3].kind == T_RPAREN &&
+        perf_flat_tokens(p, at, at + 3) {
+        perf_note(
+            p,
+            rows,
+            at,
+            "resize-zero",
+            "A literal zero on this scalar buffer cannot grow it. Wasm resize checks the requested size and branches on growth. Clear resets the same length and cursor directly.",
+            false,
+            at,
+            at + 3
+        );
+        return true;
+    }
+    if x.kind != N_BINARY ||
+        x.integer != T_MINUS ||
+        x.type_id != TYPE_I64 ||
+        (x.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
+        x.right < 0 ||
+        !perf_builtin(p, x.left, 21) ||
+        p.nodes[x.left].type_id != TYPE_I64 ||
+        !perf_same_place(p, n.first, p.nodes[x.left].first) { return false; }
+    let amount = p.nodes[x.right];
+    if amount.kind != N_INTEGER ||
+        amount.type_id != TYPE_I64 ||
+        amount.integer <= 0 ||
+        amount.integer > 2147483647 ||
+        amount.token <= at + 3 ||
+        amount.token + 1 >= p.tokens.len ||
+        p.tokens[amount.token].kind != T_INTLIT ||
+        p.tokens[amount.token + 1].kind != T_RPAREN ||
+        !perf_has_tail(
+            p,
+            step,
+            n.first,
+            amount.integer
+        ) ||
+        !perf_flat_tokens(p, at, amount.token + 1) { return false; }
+    // Only the unparenthesized form a.b.len - k. A closing parenthesis
+    // inside this expression must never be mistaken for the call end.
+    if x.token != amount.token - 1 ||
+        p.tokens[x.token].kind != T_MINUS ||
+        !token_is(p, x.token - 1, "len") ||
+        (x.token - at) % 2 != 1 { return false; }
+    for i in at + 2..x.token {
+        if p.tokens[i].kind != (if (i - at) % 2 == 0 { T_IDENT } else { T_DOT }) {
+            return false;
+        }
+    }
+    perf_note(
+        p,
+        rows,
+        at,
+        "guarded-pop",
+        "The preceding check or push guarantees this many elements in the same buffer. Use pop_n to avoid the explicit length subtraction and general resize growth checks.",
+        false,
+        amount.token,
+        amount.token + 1
+    );
+    return true;
+}
+
+// Keep the first length test, including the zero-trip path. No replacement
+// of the receiver or guard spelling is needed. The only discarded bytes
+// are the while and pop identifiers. Preserve all trivia and source lines.
+fn perf_drain(
+    p: const Program&,
+    step: PerfStep,
+    rows: LintRow[>..]&
+) -> bool {
+    let n = p.nodes[step.id];
+    if n.kind != N_WHILE ||
+        n.left < 0 ||
+        n.right < 0 ||
+        n.third >= 0 ||
+        p.tokens[n.token].kind != T_WHILE { return false; }
+    let body = p.nodes[n.right];
+    if body.kind != N_BLOCK ||
+        body.first < 0 ||
+        body.right >= 0 ||
+        p.nodes[body.first].next >= 0 ||
+        !perf_builtin(p, body.first, 26) { return false; }
+    let call = p.nodes[body.first];
+    let test = p.nodes[n.left];
+    if test.kind != N_BINARY ||
+        test.integer != T_GT ||
+        (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
+        !perf_number(p, test.right, 0) ||
+        !perf_builtin(p, test.left, 21) ||
+        p.nodes[test.left].type_id != TYPE_I64 ||
+        !perf_plain_buffer(p, call.first) ||
+        !perf_same_place(p, call.first, p.nodes[test.left].first) ||
+        call.token <= n.token ||
+        call.token + 4 >= p.tokens.len ||
+        p.tokens[call.token + 1].kind != T_LPAREN ||
+        p.tokens[call.token + 2].kind != T_RPAREN ||
+        p.tokens[call.token + 3].kind != T_SEMI ||
+        p.tokens[call.token + 4].kind != T_RCURLY ||
+        p.tokens[call.token + 4].source != p.tokens[n.token].source ||
+        p.tokens[call.token + 4].end < p.tokens[call.token].end ||
+        p.tokens[call.token - 1].kind != T_DOT ||
+        !token_is(p, call.token, "pop") ||
+        p.tokens[n.token].source != p.tokens[call.token].source ||
+        p.tokens[n.token].end > p.tokens[call.token].start { return false; }
+    perf_note(
+        p,
+        rows,
+        n.token,
+        "drain-loop",
+        "Only a discarded scalar pop follows each nonempty test. One guarded clear keeps the empty path untouched and avoids repeated length tests, rewinds and stores.",
+        false,
+        call.token,
+        call.token + 4,
+        step.id
+    );
+    return true;
+}

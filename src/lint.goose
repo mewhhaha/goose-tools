@@ -225,7 +225,7 @@ fn lint_preview(
             1
         );
         if diff {
-            // Every approved replacement is confined to its original line.
+            // Approved replacements keep all original line boundaries.
             patch_open(changes, text, candidate);
             if changes.old.len != changes.new.len { return false; }
             for line in 0..changes.old.len - 1 {

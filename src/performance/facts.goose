@@ -255,3 +255,27 @@ fn perf_binding(
         p.nodes[id].kind == N_NAME &&
         p.nodes[id].symbol == sym;
 }
+
+// An edit that discards tokens must never discard a comment, cross a
+// source line or span tokens assembled by expansion. Never match text
+// first. This is the final check on a range established from typed nodes.
+fn perf_flat_tokens(
+    p: const Program&,
+    first: i64,
+    last: i64
+) -> bool {
+    if first < 0 || last < first || last >= p.tokens.len { return false; }
+    let source = p.tokens[first].source;
+    let s = p.sources[source];
+    if p.tokens[first].start < s.text_start ||
+        p.tokens[last].end > s.text_start + s.text_len { return false; }
+    for i in first..last {
+        let a = p.tokens[i];
+        let b = p.tokens[i + 1];
+        if b.source != source || a.end > b.start { return false; }
+        for ch in p.text[a.end..b.start] {
+            if ch != ' ' && ch != '\t' { return false; }
+        }
+    }
+    return true;
+}

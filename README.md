@@ -104,14 +104,14 @@ test "$status" -eq 1 && git apply --check build/review.patch
 
 ### Performance
 
-After type and lifetime checking, 15 rules warn about repeated searches, reductions, comparisons,
-trims and avoidable whole-slice scans. Fourteen can supply a JSON `fix` with a source `range` and
+After type and lifetime checking, 18 rules warn about repeated searches, reductions, comparisons,
+trims, avoidable whole-slice scans and proven buffer shrinks. Seventeen can supply a JSON `fix` with a source `range` and
 `newText`. For example, a test of `position(s, q) == 0` on checked immutable byte parameters
 can use `s.len > 0 && s[0] == q`. The length check protects empty slices.
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order
 and recheck the result.
 
-`--advice` enables 88 more rules for loop work, buffers, materialization, repeated passes and
+`--advice` enables 86 more rules for loop work, buffers, materialization, repeated passes and
 dictionaries. These suggestions describe the cost at the site and an alternative to measure. They
 never carry edits or affect the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from

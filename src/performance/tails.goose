@@ -38,16 +38,6 @@ fn perf_truncate(
         return;
     }
     let bound = p.nodes[test.right];
-    if bound.kind == N_INTEGER && bound.integer == 0 {
-        perf_note(
-            p,
-            rows,
-            call.token,
-            "drain-loop",
-            "The loop tests length and discards one pop until empty. Consider clear if capacity, live views and removal semantics permit."
-        );
-        return;
-    }
     if !perf_limit(p, test.right) {
         if bound.kind != N_BINARY ||
             bound.integer != T_PLUS ||

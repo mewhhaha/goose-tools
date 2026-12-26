@@ -183,7 +183,7 @@ class Lint(unittest.TestCase):
         rc, patch, err = lint('--diff', WARNINGS)
         self.assertEqual((rc, patch), (1, ''))
         self.assertIn('redundant-reference', err)
-        src = ROOT / 'tests/performance/buffers.goose'
+        src = ROOT / 'tests/performance/encoding.goose'
         rc, patch, err = lint('--diff', '--advice', src)
         self.assertEqual((rc, patch), (0, ''))
         self.assertIn('advice[', err)

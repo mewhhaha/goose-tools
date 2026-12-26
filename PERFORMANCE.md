@@ -11,8 +11,8 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 15 warnings below affect the exit
-status. The 88 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+A type or lifetime error suppresses the performance pass. The 18 warnings below affect the exit
+status. The 86 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -35,6 +35,9 @@ Profile a representative input before adopting an alternative.
 | `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
 | `first-byte-test` | An inferred binding tests byte `position` for equality or inequality with zero | Guard the empty slice and compare one byte. |
 | `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. Manual review only. |
+| `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
+| `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
+| `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
 
 For example, with `s` and `t` both `const u8[:]`, the second initializer has a JSON `fix` with
 `newText` equal to `first == 0`.
@@ -50,7 +53,7 @@ overlay. This detects a broken replacement or mismatched import, but cannot prov
 The CLI has no write mode. Use `lint --diff` for a review patch or `--performance-only --advice`
 for performance results without unrelated compiler warnings.
 
-### Why these edits are narrow
+### Why the query edits are narrow
 
 1. **Binding and scope.** Each candidate is an inferred immutable declaration in a live block.
    Its arguments resolve to immutable byte parameters in that function. Reuse requires identical
@@ -88,6 +91,26 @@ These arguments assume the pinned language and direct Wasm behavior in ordinary 
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is
 outside this model. Never apply edits to a stale document.
 
+### Buffer edits
+
+The direct Wasm `cg_array_builtin` lowering stores the length and rewinds the region cursor.
+For an ordinary well-formed growable array the cursor is the base plus the length times the
+element width. A shrink by `k` moves it back by exactly `k` elements. Clearing sets it to the base.
+There is no capacity change or element destructor in the permitted scalar layout. Both spellings
+resolve to array member builtins, which have priority over same-named functions in goosew.
+
+- `resize-zero` accepts the literal with no fill. Even a discarded fill expression could have effects.
+- `guarded-pop` needs a fresh proof from the first statement of a true branch, a preceding early
+  return on the opposite condition or an immediately preceding push of an ordinary scalar.
+  An intervening call invalidates the proof. Only the last operand of a conjunction can establish
+  a fresh bound. When the bound is unknown, the resize and pop traps may differ.
+- `drain-loop` changes `while` to `if` and `pop` to `clear`. It keeps the initial guard so an empty array
+  receives no write. Even a multiline replacement preserves every comment and line break.
+
+All three require the same checked receiver path. Indexed receivers, explicit length encodings,
+owning or linear elements and ambiguous specializations are excluded. Buffer builtins work in
+programs without an import of `std`. The same thread, unsafe-cast and embedded-source vetoes apply.
+
 ## Opt-in suggestions
 
 ### Work repeated inside loops
@@ -104,7 +127,6 @@ outside this model. Never apply edits to a stale document.
 | `front-removal` | `remove_at` at zero shifts remaining elements. Consider a head cursor or queue. |
 | `pop-loop` | A counted loop discards one pop each time. Consider `pop_n` for valid counts. |
 | `truncate-loop` | A loop tests length and discards individual pops down to a separate bound. Consider a guarded `pop_n` after validating the threshold. |
-| `drain-loop` | A length test and discarded pop repeat until empty. Consider `clear`. |
 
 The query rules accept a count, a half-open range with a parameter end, or by-value iteration over
 a constant byte slice. The only write must be a narrowly recognized update to a fresh scalar. A search result
@@ -128,7 +150,6 @@ The mutation rules require review of all intermediate states and failure points.
 | `packed-bytes` | Fixed shifts extract two to eight bytes from one scalar, including descending shifts in big-endian writers. Preserve shift order and conversions in a fixed append. |
 | `literal-appends` | Adjacent literal appends grow one destination separately. Consider combining literals. |
 | `contiguous-appends` | Adjacent slices touch at the same checked endpoint. Consider a single append. |
-| `resize-zero` | General resize checks are emitted for literal zero. Consider `clear`. |
 | `resize-tail` | A length minus a positive constant uses general resize code. Consider `pop_n`. |
 | `resize-push` | General resize and fill are used to add one scalar. Consider `push`. |
 | `resize-tail-copy` | A saved length and the same increment identify an entire newly filled tail overwritten by `copy_from`. Consider appending only a slice already available before growth. |

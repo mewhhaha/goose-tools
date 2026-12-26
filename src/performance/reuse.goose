@@ -430,6 +430,31 @@ fn perf_replacement(
     out: u8[>..]&
 ) {
     let name = token_text(p, row.reuse);
+    if row.rule == "resize-zero" {
+        out.append("clear()");
+        return;
+    }
+    if row.rule == "guarded-pop" {
+        format(
+            out,
+            "pop_n(",
+            name,
+            ")"
+        );
+        return;
+    }
+    if row.rule == "drain-loop" {
+        let start = p.tokens[p.nodes[row.expression].token].end;
+        let end = p.tokens[row.reuse].start;
+        format(
+            out,
+            "if",
+            p.text[start..end],
+            "clear",
+            p.text[p.tokens[row.reuse].end..p.tokens[row.reuse + 4].end]
+        );
+        return;
+    }
     if row.rule == "first-byte-test" {
         let test = p.nodes[row.expression];
         let first = p.nodes[p.nodes[test.left].first];

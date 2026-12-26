@@ -1,5 +1,5 @@
 // Match only scalar operations that cg_bulk_loop cannot turn into a
-// bulk memory operation. All size and capacity changes are review-only.
+// bulk memory operation. Shrink-only edits live in performance.shrink.
 import performance.flow;
 
 // A fixed literal or an explicit sequence of shift distances. Restrict
@@ -291,16 +291,6 @@ fn perf_resize(
         return;
     }
     let x = p.nodes[count];
-    if perf_number(p, count, 0) && x.next < 0 {
-        perf_note(
-            p,
-            rows,
-            n.token,
-            "resize-zero",
-            "The pinned Wasm resize emits general size and growth checks even for literal zero. Consider clear to reset length directly if storage and view lifetimes permit."
-        );
-        return;
-    }
     if x.kind != N_BINARY ||
         x.right < 0 ||
         !perf_builtin(p, x.left, 21) ||

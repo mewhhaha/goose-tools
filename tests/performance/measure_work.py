@@ -127,9 +127,13 @@ def main():
                 a, before = probe(root, original, opt)
                 b, changed = probe(root, after, opt)
                 assert a == b, (name, opt, a, b)
-                # All automatic edits eliminate byte reads on these exact
-                # fixtures. Manual alternatives can increase other costs.
-                if rule not in CASES:
+                # Check the resource targeted by each edit on this
+                # particular fixture. Manual alternatives can trade costs.
+                if rule == "drain-loop":
+                    assert changed["loop"] < before["loop"], (name, opt, before, changed)
+                elif rule in ("resize-zero", "guarded-pop"):
+                    assert changed["branches"] < before["branches"], (name, opt, before, changed)
+                elif rule not in CASES:
                     assert changed["load8"] < before["load8"], (name, opt, before, changed)
                 assert any(changed[k] < before[k] for k in COUNTERS), (name, opt, before, changed)
                 print(json.dumps(dict(name=name, rule=rule, opt=opt, before=before, after=changed)),

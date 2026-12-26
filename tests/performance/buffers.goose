@@ -73,7 +73,7 @@ fn main() {
     var out: u8[>..] = [];
     run(
         out,
-        "abc",
+        "abcdef",
         0,
         2,
         2,

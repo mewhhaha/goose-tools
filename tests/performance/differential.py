@@ -51,7 +51,6 @@ CASES = {
     "multiple-fills": ("for i in n { values.push(q); dst.push(0); } print(values);",
                        "values.resize(values.len + n,q); dst.resize(n,0); print(values);"),
     "resize-tail": ("values.resize(values.len - 1); print(values);", "values.pop_n(1); print(values);"),
-    "resize-zero": ("values.resize(0); print(values);", "values.clear(); print(values);"),
     "indexed-conversion": ("var a: u16[>..] = []; for i in 1..s.len { a.push(s[i]); } print(a);",
                            "var a: u16[>..] = []; a.resize(s.len - 1,0); "
                            "for i in 1..s.len { a[i-1] = s[i]; } print(a);"),
@@ -135,7 +134,6 @@ CASES = {
         values.resize(base + n,0);
         values[base..base+n].copy_from(values[..n]);
         print(values);""", "values.append(values[..n]); print(values);"),
-    "drain-loop": ("while values.len > 0 { values.pop(); } print(values);", "values.clear(); print(values);"),
     "indexed-append": ("for i in s.len { dst.push(s[i]); }", "dst.append(s);"),
     "push-loop": ("for x in s { dst.push(x); }", "dst.append(s);"),
     "fill-loop": ("for i in n { dst.push(1); }", "dst.resize(n,1);"),

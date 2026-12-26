@@ -215,7 +215,8 @@ fn perf_children(
                 id: at,
                 parent: step.id,
                 repeated: step.repeated,
-                previous: prev
+                previous: prev,
+                enclosing: step.parent
             });
             if perf_stops(p, c, at) { return; }
             prev = at;

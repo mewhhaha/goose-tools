@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_performance import COSTS, edit
 
 
-EDITS = {"costs": 3, "queries": 8, "relations": 4, "searches": 12}
+EDITS = {"costs": 3, "queries": 8, "relations": 4, "searches": 12,
+         "buffers": 1, "builders": 1, "shrink": 5}
 
 
 def fix_rows(path):
