@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (29, 90, 29, 85))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (29, 90, 29, 88))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -503,6 +503,15 @@ class Performance(unittest.TestCase):
     def test_shrink_read_must_still_prove_the_lower_bound(self):
         for body in [
             "let x=a[0]; a.resize(a.len-2); print(x);",
+            "a[0]=1; a.resize(a.len-2);",
+            "a[a.len-1]=1; a.resize(a.len-2);",
+            "a[0]=other(b); a.resize(a.len-1);",
+            "let x=a[0]; b[x]=1; a.resize(a.len-2);",
+            "let x=a[0]; b[other(a)]=x; a.resize(a.len-1);",
+            "let x=a[0]; b[x]=other(a); a.resize(a.len-1);",
+            "let x=b[0]; b[x]=1; a.resize(a.len-1);",
+            "let x=a[0]; b[x]+=1; a.resize(a.len-1);",
+            "let x=a[0]; a.clear(); b[x]=1; a.resize(a.len-1);",
             "let x=a[a.len-1]; a.resize(a.len-2); print(x);",
             "let x=b[b.len-1]; a.resize(a.len-1); print(x);",
             "let x=a[b.len-1]; a.resize(a.len-1); print(x);",
@@ -547,7 +556,8 @@ class Performance(unittest.TestCase):
         tails = [r["evidence"] for r in self.rows(shrink, 1) if r["rule"] == "guarded-pop"]
         self.assertEqual([e["fact"] for e in tails],
                          ["length test"] * 2 + ["preceding push", "early return on a short buffer"] +
-                         ["successful indexed read"] * 4)
+                         ["successful indexed read"] * 4 + ["successful indexed read before an independent store"] +
+                         ["successful indexed store"] * 2)
         self.assertTrue(all(e["receiver"] == "b.data" for e in tails))
         data = COSTS.read_bytes()
         for row, name in zip(self.rows(COSTS, 1)[:3], (b"first", b"last", b"byte")):
@@ -558,7 +568,7 @@ class Performance(unittest.TestCase):
         def pops(*counts):
             return [("guarded-pop", f"resize(b.data.len - {n})", f"pop_n({n})") for n in counts]
         self.catalogue("shrink", pops(1, 2, 1, 3) + [("resize-zero", "resize(0)", "clear()")] +
-                       pops(1, 3, 1, 1))
+                       pops(1, 3, 1, 1, 1, 3, 1))
         # Include both truth directions, a final fresh test after a call
         # and a loop where the test is re-evaluated at the top.
         cases = [

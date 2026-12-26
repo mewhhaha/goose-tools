@@ -37,6 +37,19 @@ fn stack(b: Owner&) {
     print(b.data.len, b.seen[0]);
 }
 
+fn write(b: Owner&) {
+    b.data.resize(10, 4);
+    b.seen.resize(10, 42);
+    let x = b.data[b.data.len - 1];
+    b.seen[x] = 0;
+    b.data.resize(b.data.len - 1);
+    b.data[2] = 9;
+    b.data.resize(b.data.len - 3);
+    b.data[b.data.len - 1] = 18;
+    b.data.resize(b.data.len - 1);
+    print(b.data, b.seen);
+}
+
 fn main() {
     var b = Owner {};
     reduce(b, 0);
@@ -44,4 +57,5 @@ fn main() {
     reduce(b, 4);
     reduce(b, 8);
     stack(b);
+    write(b);
 }

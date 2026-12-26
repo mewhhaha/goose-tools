@@ -128,6 +128,62 @@ fn perf_read_test(
     return PerfEvidence {};
 }
 
+// Only an ordinary scalar store. Keep the original bounds check and the
+// write, including any failure. A successful store proves its own index
+// was in bounds. A store to a distinct owner cannot invalidate a preceding
+// read if neither evaluating the index nor the value can run user code.
+fn perf_store_bound(
+    p: const Program&,
+    step: PerfStep,
+    root: i64,
+    count: i64
+) -> PerfEvidence {
+    let none = PerfEvidence {};
+    let op = p.nodes[step.previous];
+    if op.kind != N_ASSIGN ||
+        op.integer != T_ASSIGN ||
+        op.left < 0 ||
+        op.right < 0 ||
+        op.first >= 0 ||
+        p.nodes[op.right].next >= 0 ||
+        (op.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != (F_CHECKED | F_REACHABLE) ||
+        !perf_scalar(p, op.right) { return none; }
+    let dst = p.nodes[op.left];
+    if dst.kind != N_INDEX ||
+        dst.left < 0 ||
+        dst.right < 0 ||
+        (dst.flags & (F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE | F_FROM_END)) != 0 ||
+        dst.type_id != p.nodes[op.right].type_id ||
+        !perf_plain_buffer(p, dst.left) { return none; }
+    if perf_read_bound(
+        p,
+        op.left,
+        root,
+        count
+    ) {
+        return PerfEvidence {
+            token: dst.token,
+            fact: "successful indexed store"
+        };
+    }
+    if step.prior < 0 ||
+        !perf_scalar(p, dst.right) ||
+        !perf_independent(p, root, dst.left) { return none; }
+    let prior = p.nodes[step.prior];
+    if perf_let(p, prior) && perf_read_bound(
+        p,
+        prior.right,
+        root,
+        count
+    ) {
+        return PerfEvidence {
+            token: p.nodes[prior.right].token,
+            fact: "successful indexed read before an independent store"
+        };
+    }
+    return none;
+}
+
 fn perf_has_tail(
     p: const Program&,
     step: PerfStep,
@@ -137,6 +193,14 @@ fn perf_has_tail(
     let no = PerfEvidence {};
     if step.previous >= 0 {
         let prev = p.nodes[step.previous];
+        if prev.kind == N_ASSIGN {
+            return perf_store_bound(
+                p,
+                step,
+                root,
+                count
+            );
+        }
         if perf_builtin(p, step.previous, 24) {
             let item = perf_second(p, step.previous);
             if count == 1 &&

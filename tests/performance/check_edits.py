@@ -12,7 +12,7 @@ from test_performance import COSTS, edit
 
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
+         "buffers": 1, "builders": 1, "shrink": 12, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
          "cursor": 5, "tails": 1, "shifts": 7, "heads": 7, "words": 6, "counted": 5}
 
 
@@ -179,6 +179,21 @@ fn main(){
     trial(a[..],%s);
 }
 """ % k).encode(), 1, b"array index out of bounds")
+        # The store may fail, and the original failure must precede the edit.
+        for mode,body in [
+            ("self", "a[2]=9; a.resize(a.len-3);"),
+            ("sibling", "let x=a[0]; b[x]=9; a.resize(a.len-1);"),
+        ]:
+            check(path, "failed-store-" + mode, ("""
+fn main(){
+    var a:i64[>..] = [];
+    var b:i64[>..] = [];
+    a.push(9);
+    b.push(5);
+    %s
+    print(a,b);
+}
+""" % body).encode(), 1, b"array index out of bounds")
         # Keep line observability and outer bindings intact on both forms.
         check(path, "hoist-scope", b"""
 import std;

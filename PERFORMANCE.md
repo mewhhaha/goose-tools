@@ -150,7 +150,10 @@ resolve to array member builtins, which have priority over same-named functions 
   A completed read of `a[j]` proves at least `j+1` elements for a nonnegative literal index.
   A completed read of `a[a.len-k]` proves at least `k`. The read stays in place, including its
   bounds trap. This fact can also come from the final comparison in a guard, or an indexed
-  value pushed into an independently owned sibling buffer.
+  value pushed into an independently owned sibling buffer. A checked store at the same
+  index proves the same bound when the value is a plain scalar. A single scalar store
+  to a distinct owner with a side-effect-free index and value also preserves the prior
+  read's bound. The store, including any index failure, stays in place.
   A successful indexed read may cross one read-only branch test, or a single checked
   left shift that cannot change length. This includes a tested first element followed
   by a shift and one removal. No fact crosses an opaque call, an arbitrary loop or a back edge.
