@@ -50,6 +50,15 @@ fi
 
 ./frontend.sh
 
+# Performance contracts are specific to this std.goose. Embed the exact
+# reference bytes so a --stdlib override cannot inherit them by name.
+stdlib="$(dirname "$(readlink -f "$goosew_bin")")/stdlib"
+if echo "3681a0a87091843dd275ba72d368cc54db2926075b57c52fbd8ac9c0fc27fb87  $stdlib/std.goose" | sha256sum --check --status; then
+    cp "$stdlib/std.goose" build/lint-std.txt
+else
+    : >build/lint-std.txt
+fi
+
 # The front end's tables outgrow the default 64 MiB a stack on programs of
 # about 100,000 lines. This is address space, not memory.
 "$goosew_bin" src/main.goose --target wasm-direct --wasm-bundled-host \
@@ -57,7 +66,7 @@ fi
 "$wtime_bin" "$stage/goose-tools.wasm" --backend x64 -o "$stage/goose-tools.elf"
 
 # The language server checks programs with the library of the same release.
-cp -r "$(dirname "$(readlink -f "$goosew_bin")")/stdlib" "$stage/stdlib"
+cp -r "$stdlib" "$stage/stdlib"
 rm -rf build/stdlib
 mv "$stage/stdlib" build/stdlib
 mv "$stage/goose-tools.elf" build/goose-tools.elf

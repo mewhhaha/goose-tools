@@ -11,10 +11,12 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
     let name = if lint { "goose-tools lint: " } else { "goose-tools lsp: " };
     var entry: u8[>..] = [];
     var machine = false;
+    var advice = false;
     var i = 0;
     while i < arguments.len {
         let a = arguments[i];
         i++;
+        if lint && a == "--advice" { advice = true; continue; }
         if lint && a == "--json" { machine = true; continue; }
         if !lint && a == "--stdio" { continue; }
         if a == "--help" || a == "-h" { write_stdout(if lint { LINT_USAGE } else { LSP_USAGE }); return 0; }
@@ -95,7 +97,7 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
         cache_probe_text:    cache_probe_text_a,
         coro:                coro_a,
     };
-    if lint { return lint_program(a, entry, machine); }
+    if lint { return lint_program(a, entry, machine, advice); }
     var text_b:                u8[>..]                = [];
     var messages_b:            u8[>..]                = [];
     var sources_b:             Source[>..]            = [];
