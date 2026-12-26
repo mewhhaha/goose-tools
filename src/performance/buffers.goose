@@ -33,6 +33,29 @@ fn perf_literal_bytes(
     return at < 0;
 }
 
+// A by-value binding from an outer loop is stable for the inner pack
+// loop. Neither the inner loop's value nor its optional ordinal qualifies.
+fn perf_pack_input(
+    p: const Program&,
+    n: Node,
+    id: i64
+) -> bool {
+    if perf_scalar(p, id) { return true; }
+    if id < 0 { return false; }
+    let x = p.nodes[id];
+    if x.kind != N_NAME ||
+        x.symbol < 0 ||
+        x.symbol == p.nodes[n.first].symbol ||
+        (p.nodes[n.first].next >= 0 &&
+                x.symbol == p.nodes[p.nodes[n.first].next].symbol) { return false; }
+    let s = p.symbols[x.symbol];
+    return s.flags == 0 &&
+        s.node >= 0 &&
+        s.type_id == x.type_id &&
+        p.nodes[s.node].kind == N_BINDING &&
+        (p.nodes[s.node].flags & (F_VAR | F_REFERENCE)) == 0;
+}
+
 fn perf_pack(
     p: const Program&,
     loop_id: i64,
@@ -70,7 +93,7 @@ fn perf_pack(
     let shift = if masked { x.left } else { expr };
     if shift < 0 { return; }
     let op = p.nodes[shift];
-    if op.kind != N_BINARY || op.integer != T_SHR || !perf_scalar(p, op.left) ||
+    if op.kind != N_BINARY || op.integer != T_SHR || !perf_pack_input(p, n, op.left) ||
         op.type_id < TYPE_I8 ||
         op.type_id > TYPE_U64 ||
         op.right < 0 { return; }

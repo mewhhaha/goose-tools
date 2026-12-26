@@ -204,6 +204,8 @@ fn perf_query(
             if a.type_id != TYPE_U8 { return ""; }
         } else if t.kind != TY_SLICE ||
             t.element != TYPE_U8 ||
+            t.storage != 0 ||
+            t.holds_linear ||
             t.flags != TF_CONST { return ""; }
         arg = a.next;
     }
@@ -385,6 +387,71 @@ fn perf_pair(
     );
 }
 
+// The only allowed store targets the fresh scalar immediately preceding
+// the loop. Never infer stability of an unknown callback or an array write.
+fn perf_update(
+    p: const Program&,
+    decl: Node,
+    add: Node
+) -> bool {
+    return add.next < 0 &&
+        add.kind == N_ASSIGN &&
+        add.left >= 0 &&
+        add.right >= 0 &&
+        (add.integer == T_PLUSEQ ||
+                add.integer == T_XOREQ) &&
+        (add.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_DIVERGES)) == (F_CHECKED | F_REACHABLE) &&
+        perf_binding(p, add.left, decl.symbol) && p.nodes[add.right].type_id == decl.type_id;
+}
+
+fn perf_guarded_update(
+    p: const Program&,
+    scopes: const Scopes&,
+    lib: i64,
+    owner: i64,
+    decl: Node,
+    branch: Node,
+    counter: i64,
+    rows: LintRow[>..]&
+) {
+    if branch.next >= 0 ||
+        branch.third >= 0 ||
+        branch.right < 0 ||
+        branch.left < 0 { return; }
+    let body = p.nodes[branch.right];
+    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return; }
+    let add = p.nodes[body.first];
+    if !perf_update(p, decl, add) || (!perf_binding(p, add.right, counter) && !perf_scalar(
+        p,
+        add.right
+    )) { return; }
+    let name = perf_query(
+        p,
+        scopes,
+        lib,
+        branch.left,
+        owner
+    );
+    let at = p.nodes[branch.left].token;
+    if name == "contains" {
+        perf_note(
+            p,
+            rows,
+            at,
+            "loop-membership",
+            "Every iteration searches the same byte parameter for the same needle. Only a fresh scalar can change. Consider caching the presence test on first use, preserving zero trips and the updates."
+        );
+    } else if name == "starts_with" || name == "ends_with" {
+        perf_note(
+            p,
+            rows,
+            at,
+            "loop-boundary",
+            "Every iteration tests the same byte boundary on unchanged parameters. Only a fresh scalar can change. Consider caching the test on first use, preserving zero trips and the updates."
+        );
+    }
+}
+
 // Preserve zero trips, trapping searches, and update order. This family
 // deliberately never rewrites an entire loop.
 fn perf_accumulate(
@@ -402,32 +469,80 @@ fn perf_accumulate(
         p.symbols[decl.symbol].flags != S_MUTABLE ||
         (decl.flags & (F_REFERENCE | F_REUSABLE)) != 0 { return; }
     let n = p.nodes[decl.next];
-    if n.kind != N_FOR || n.left < 0 || n.right < 0 { return; }
+    if n.kind != N_FOR ||
+        n.first < 0 ||
+        n.left < 0 ||
+        n.right < 0 ||
+        (n.flags & (F_REFERENCE | F_CHECKED | F_REACHABLE | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) {
+        return;
+    }
     let seq = p.nodes[n.left];
-    if seq.kind != N_NAME ||
-        seq.type_id != TYPE_I64 ||
-        seq.symbol < 0 ||
-        p.symbols[seq.symbol].flags != S_PARAMETER { return; }
+    let by_parameter = seq.kind == N_NAME &&
+        seq.symbol >= 0 &&
+        p.symbols[seq.symbol].flags == S_PARAMETER;
+    let by_literal = seq.kind == N_INTEGER && seq.integer >= 2;
+    if seq.type_id != TYPE_I64 || !by_parameter && !by_literal { return; }
+    let counter = p.nodes[n.first].symbol;
     let body = p.nodes[n.right];
-    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return; }
-    let add = p.nodes[body.first];
-    if add.next >= 0 ||
-        add.kind != N_ASSIGN ||
-        add.left < 0 ||
-        add.right < 0 ||
-        (add.integer != T_PLUSEQ &&
-                add.integer != T_XOREQ) ||
-        p.nodes[add.left].kind != N_NAME ||
-        p.nodes[add.left].symbol != decl.symbol ||
-        p.nodes[add.right].type_id != decl.type_id { return; }
+    if body.kind != N_BLOCK ||
+        body.first < 0 ||
+        body.right >= 0 ||
+        (body.flags & F_DIVERGES) != 0 { return; }
+    let first = p.nodes[body.first];
+    if first.kind == N_IF {
+        perf_guarded_update(
+            p,
+            scopes,
+            lib,
+            owner,
+            decl,
+            first,
+            counter,
+            rows
+        );
+        return;
+    }
+    let saved = first.kind == N_VARIABLE;
+    if saved &&
+        (first.next < 0 ||
+                first.symbol < 0 ||
+                first.first >= 0 ||
+                first.left >= 0 ||
+                first.right < 0 ||
+                p.symbols[first.symbol].flags != 0 ||
+                (first.flags & (F_VAR | F_CONST | F_REFERENCE | F_SYNTHETIC | F_REUSABLE)) != 0) {
+        return;
+    }
+    let add = if saved { p.nodes[first.next] } else { first };
+    if !perf_update(p, decl, add) { return; }
+    var part = add.right;
+    let expression = p.nodes[part];
+    if expression.kind == N_BINARY &&
+        (expression.integer == T_PLUS ||
+                expression.integer == T_MINUS ||
+                expression.integer == T_XOR) &&
+        (expression.flags & (F_DISPATCH | F_SYNTHETIC)) == 0 {
+        if perf_binding(p, expression.left, counter) {
+            part = expression.right;
+        }
+        else if perf_binding(p, expression.right, counter) {
+            part = expression.left;
+        }
+        else { return; }
+    }
+    if saved {
+        if !perf_binding(p, part, first.symbol) { return; }
+        part = first.right;
+    }
+    if part < 0 || p.nodes[part].type_id != decl.type_id { return; }
     let name = perf_query(
         p,
         scopes,
         lib,
-        add.right,
+        part,
         owner
     );
-    let at = p.nodes[add.right].token;
+    let at = p.nodes[part].token;
     if name == "hash" {
         perf_note(
             p,

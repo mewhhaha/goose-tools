@@ -17,6 +17,51 @@ ENV = dict(os.environ, GOOSEW_DAEMON="0")
 # Isolate the same growable-buffer sizes and work in each pair. The generated
 # harnesses are local, stand-alone programs. Never execute a corpus entry.
 PAIRS = {
+    "loop-membership": ("""
+import std;
+fn tally(s: const u8[:], q: u8, n: i64) -> i64 {
+    var total = 0;
+    for i in n { if contains(s,q) { total += i; } }
+    return total;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,1);
+    data[262143] = 2;
+    print(tally(data,2,64),tally(data,3,64),tally(data,2,0));
+}
+""", "for i in n { if contains(s,q) { total += i; } }",
+         "if n > 0 && contains(s,q) { for i in n { total += i; } }"),
+    "packed-bytes": ("""
+fn main() {
+    var dst: u8[>..] = [];
+    for n in 1048576 {
+        for i in 4 { dst.push((n >> (8*i)) as! u8); }
+    }
+    var total = 0;
+    for c in dst { total += c; }
+    print(total);
+}
+""", "for i in 4 { dst.push((n >> (8*i)) as! u8); }",
+         "dst.append([n as! u8,(n>>8) as! u8,(n>>16) as! u8,(n>>24) as! u8]);"),
+    "duplicate-scan": ("""
+import std;
+fn scan(s: const u8[:], t: const u8[:]) -> i64 {
+    let first = find(s,t);
+    let same = find(s,t);
+    return first + same;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    var total = 0;
+    for i in 48 {
+        data[i] = 98;
+        total += scan(data,"no");
+    }
+    print(total);
+}
+""", "let same = find(s,t);", "let same = first;"),
     "sort-extremum": ("""
 import std;
 fn highest(src: u32[>..]&) -> u32 {

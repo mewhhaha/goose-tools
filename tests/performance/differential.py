@@ -23,6 +23,12 @@ fn main() {
 }
 """
 CASES = {
+    "loop-membership": (
+        "var k = 0; for i in n { if contains(s,q) { k += i; } } print(k);",
+        "var k = 0; if n > 0 && contains(s,q) { for i in n { k += i; } } print(k);"),
+    "loop-boundary": (
+        "var k = 0; for i in n { if starts_with(s,t) { k += i; } } print(k);",
+        "var k = 0; if n > 0 && starts_with(s,t) { for i in n { k += i; } } print(k);"),
     "map-length": ("print((map(s) { it ^ 1 }).len);", "print(s.len);"),
     "map-index": ("print((map(s) { it ^ 1 })[1]);", "print(s[1] ^ 1);"),
     "map-reduction": ("print(sum(map(s) { it & 15 }));",

@@ -277,6 +277,15 @@ class Performance(unittest.TestCase):
             ("copy-length", "copy"), ("append-concat", "concat"),
         ])
 
+    def test_pack_input_must_be_invariant(self):
+        for value in ("outer", "inner", "ordinal"):
+            with self.subTest(value=value):
+                self.entry.write_text("fn main(){var x: u8[>..] = []; for outer in 10 { "
+                                      "for inner,ordinal in 4 { x.push((" + value +
+                                      " >> (8 * inner)) as! u8); } } print(x); }")
+                rows = self.rows(self.entry, 0, "--advice")
+                self.assertEqual([r["rule"] for r in rows], ["packed-bytes"] if value == "outer" else [])
+
     def test_buffers(self):
         self.catalogue("buffers", [
             ("packed-bytes", "push"), ("packed-bytes", "push"), ("literal-byte-loop", "push"),
@@ -330,6 +339,13 @@ class Performance(unittest.TestCase):
                                       expr + '); } fn main() { f("a b","",32); }')
                 row, = self.rows(self.entry, 0, "--advice")
                 self.assertEqual(row["rule"], expected)
+
+    def test_invariant_queries(self):
+        self.catalogue("invariants", [
+            ("loop-membership", "contains"), ("loop-boundary", "starts_with"),
+            ("loop-boundary", "ends_with"), ("loop-scan", "find"),
+            ("loop-scan", "rfind"), ("loop-scan", "compare"),
+        ])
 
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
