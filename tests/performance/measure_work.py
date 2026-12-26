@@ -132,10 +132,15 @@ def main():
                 # particular fixture. Manual alternatives can trade costs.
                 if rule in ("drain-loop", "bounded-truncate", "counted-pop"):
                     assert changed["loop"] < before["loop"], (name, opt, before, changed)
-                elif rule in ("resize-zero", "guarded-pop", "bounded-fill", "bounded-append", "shift-left"):
-                    if rule in ("bounded-append", "shift-left"):
+                elif rule in ("resize-zero", "guarded-pop", "bounded-fill", "bounded-append", "shift-left", "shift-right"):
+                    if rule in ("bounded-append", "shift-left", "shift-right"):
                         assert changed["loop"] < before["loop"], (name, opt, before, changed)
-                        assert changed["copyBytes"] > before["copyBytes"], (name, opt, before, changed)
+                        if rule == "shift-right" and evidence["elementBytes"] == 10:
+                            # The packed record already used memory.copy per element.
+                            assert changed["copy"] < before["copy"], (name, opt, before, changed)
+                            assert changed["copyBytes"] == before["copyBytes"], (name, opt, before, changed)
+                        else:
+                            assert changed["copyBytes"] > before["copyBytes"], (name, opt, before, changed)
                     assert changed["branches"] < before["branches"], (name, opt, before, changed)
                 elif rule in ("remove-once", "remove-loop"):
                     assert changed["i64Multiplies"] < before["i64Multiplies"], (name, opt, before, changed)

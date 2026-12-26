@@ -4,6 +4,7 @@ import performance.shrink;
 import performance.bounded;
 import performance.counted;
 import performance.shifts;
+import performance.right;
 import performance.words;
 import performance.builders;
 import performance.materials;
@@ -187,8 +188,7 @@ fn performance_checks(
                 !p.sources[p.tokens[n.token].source].library &&
                 perf_word_candidate(p, n) {
                 possible = true;
-            } else if n.kind == N_FOR &&
-                perf_shift_candidate(p, n) &&
+            } else if (perf_right_candidate(p, n) || perf_shift_candidate(p, n)) &&
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library {
                 possible = true;
@@ -364,7 +364,7 @@ fn performance_checks(
                             );
                     }
                     if n.kind == N_WHILE {
-                        reduced = perf_drain(p, step, rows);
+                        reduced = perf_drain(p, step, rows) || perf_shift_right(p, c, step, rows);
                     }
                 }
                 if !reduced &&

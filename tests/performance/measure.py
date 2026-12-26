@@ -16,7 +16,57 @@ ENV = dict(os.environ, GOOSEW_DAEMON="0")
 
 # Isolate the same growable-buffer sizes and work in each pair. The generated
 # harnesses are local, stand-alone programs. Never execute a corpus entry.
+def right_shift(size, count, low):
+    """Use exactly the CLI edit, including the fallback for a negative limit."""
+    return ("""
+fn shift(a:u8[>..]&, low:i64) -> i64 {
+    var i = a.len - 1;
+    while i > low { a[i] = a[i-1]; i -= 1; }
+    return i;
+}
+fn main(){
+    var data:u8[>..] = [];
+    data.resize(SIZE, 7);
+    var total=0;
+    for n in REPEATS {
+        let start = START;
+        data[start] = n as! u8;
+        total += shift(data, start);
+        total += data[start+1];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""".replace("SIZE", str(size)).replace("REPEATS", str(count)).replace("START", low),
+            "while i > low { a[i] = a[i-1]; i -= 1; }",
+            "while i > low { a[i] = a[i-1]; if low >= 0 { a[low + 1..i].move_from(a[low..i - 1]); i = low; } else { i -= 1; } }")
+
+
 PAIRS = {
+    "shift-right": right_shift(131072, 64, "n * 3"),
+    "shift-right/short": right_shift(33, 262144, "31 - n%4"),
+    "shift-right/records": ("""
+struct Record { a:i64, b:i64, c:i64, d:i64, e:i64, f:i64 }
+fn shift(items:Record[>..]&, low:i64) -> i64 {
+    var i = items.len - 1;
+    while i > low { items[i] = items[i-1]; i -= 1; }
+    return i;
+}
+fn main(){
+    var data:Record[>..] = [];
+    data.resize(2048, Record {1,2,3,4,5,6});
+    var total=0;
+    for n in 1024 {
+        let start=n%32;
+        data[start].a=n;
+        total += shift(data, start);
+        total += data[start+1].a;
+    }
+    for x in data { total += x.a+x.b+x.c+x.d+x.e+x.f; }
+    print(total);
+}
+""", "while i > low { items[i] = items[i-1]; i -= 1; }",
+        "while i > low { items[i] = items[i-1]; if low >= 0 { items[low + 1..i].move_from(items[low..i - 1]); i = low; } else { i -= 1; } }"),
     "counted-pop": ("""
 fn tail(a:u8[>..]&) {
     for k in 4..a.len {a.pop();}

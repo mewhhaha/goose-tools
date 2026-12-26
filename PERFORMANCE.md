@@ -13,7 +13,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 29 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 30 warnings below affect the exit
 status. The 90 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -54,6 +54,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
 | `wide-byte-load` | Separate raw byte reads assemble a little-endian word using disjoint arithmetic lanes. | Use shift and OR to expose a single wide load to direct Wasm. |
 | `shift-left` | A forward loop copies an integer sequence to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
+| `shift-right` | A descending unit-step loop copies the preceding element to the same array. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
 | `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
 | `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
@@ -285,6 +286,48 @@ edit keeps line breaks in place. Run `fmt` separately for the layout above.
 
 The opposite loop `a[i] = a[i - 1]` propagates earlier writes. Different receivers may
 alias and a mismatched shift can trap. Neither case gets a replacement.
+
+### Overlap-safe right shifts
+
+For a descending copy like this one, a later read is always below the last write.
+
+```goose
+while i > start {
+    a[i] = a[i - 1];
+    i -= 1;
+}
+```
+
+For a saved length or a nonnegative literal the checked replacement is equivalent to
+
+```goose
+if i > start {
+    a[i] = a[i - 1];
+    a[start + 1..i].move_from(a[start..i - 1]);
+    i = start;
+}
+```
+
+- Keep the first assignment, on its original line. A bad upper index still fails before any
+  new operation. After success, `1 <= i < a.len`. For `0 <= start < i`, both views have
+  `i - start - 1` elements. They may be empty. Neither endpoint overflows. The old loop
+  writes exactly those destinations and ends with `i == start`.
+- If the lower bound is a signed scalar with unknown sign, retain `while` and test
+  `start >= 0` **after** the checked assignment. A negative bound still takes the original
+  unit decrement, including every successful write before an eventual bounds failure.
+  There is no new evaluation on a zero-trip path.
+- Require distinct, direct i64 values, a mutable local counter, one stable owner or fixed
+  array and the exact two statements above. The only elements admitted are plain integers
+  and packed records of integer and boolean fields whose checked offsets cover every byte.
+  References, padding, conditional scans, overloaded operations and extra updates prevent
+  a rewrite. A descending loop that propagates earlier writes also fails the test.
+- Suppress known negative limits, impossible fixed-array starts and shifts known to
+  move at most one element. These exclusions use the checker’s constant evaluator
+  and immediately preceding initializers. The replacement relies on no such estimate.
+
+The direct Wasm builtin uses overlapping `memory.copy`. For records, this can combine many
+small copies of exactly the same total byte count. The slice checks can cost more on short
+shifts. The actual edit preserves line breaks. Run `fmt` separately for the layout above.
 
 ### Little-endian byte assembly
 

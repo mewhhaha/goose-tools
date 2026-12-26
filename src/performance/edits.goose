@@ -3,6 +3,7 @@
 import performance.bounded;
 import performance.invariants;
 import performance.shifts;
+import performance.right;
 import performance.words;
 import performance.counted;
 
@@ -17,6 +18,10 @@ fn perf_replacement(
     }
     if row.rule == "wide-byte-load" {
         perf_word_replacement(p, row, out);
+        return;
+    }
+    if row.rule == "shift-right" {
+        perf_right_replacement(p, row, out);
         return;
     }
     if row.rule == "shift-left" {

@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads", "words", "counted"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads", "words", "counted", "right"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (29, 90, 29, 88))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 92))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -1075,6 +1075,53 @@ class Performance(unittest.TestCase):
         row, = self.rows(self.entry, 1)
         self.assertEqual(row["rule"], "bounded-truncate")
         self.assertEqual(row["fix"]["newText"], "if a.len>2 {a.resize(2);}")
+
+    def test_descending_moves(self):
+        path = COSTS.with_name("right.goose")
+        rows = self.rows(path, 1)
+        self.assertEqual([r["rule"] for r in rows], ["shift-right"] * 4)
+        self.assertEqual([r["evidence"]["elementBytes"] for r in rows], [1, 1, 10, 8])
+        self.assertEqual([r["evidence"]["receiver"] for r in rows],
+                         ["codes", "a", "data.entries", "data.levels"])
+        for r in rows:
+            self.assertEqual(r["fix"]["range"], r["range"])
+        fixed, saved, signed, local = [r["fix"]["newText"] for r in rows]
+        self.assertIn("codes[1..i].move_from(codes[0..i - 1]); i = 0;", fixed)
+        self.assertIn("a[start + 1..k].move_from(a[start..k - 1]); k = start;", saved)
+        for text in (fixed, saved):
+            self.assertTrue(text.startswith("if "))
+        for text, low, high in ((signed, "low", "m"), (local, "start", "j")):
+            self.assertTrue(text.startswith("while "))
+            self.assertIn(f"if {low} >= 0 ", text)
+            self.assertIn(f"{high} = {low}; }} else {{ {high} -= 1; }}", text)
+        self.entry.write_bytes(edit(path.read_bytes(), [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
+        src = b"fn main(){var q:u8[16]=[3;16];var i=15;\r\nwhile i>0 { // shift\r\nq[i]=q[i-1];\r\ni-=1;\r\n}print(q,i,src_line());}"
+        self.entry.write_bytes(src)
+        row, = self.rows(self.entry, 1)
+        patched = edit(src, [row["fix"]])
+        self.assertIn(b"// shift\r\nq[i]=q[i-1];\r\n", patched)
+        self.assertEqual(src.count(b"\r\n"), patched.count(b"\r\n"))
+        for bad in [src.replace(b"i=15", b"i=1"), src.replace(b"i>0", b"i>14"),
+                    src.replace(b"i-=1", b"i-=/* keep */1"), src.replace(b"i-=1",b"i-=2"),
+                    src.replace(b"i-1", b"i-2"), src.replace(b"i>0", b"i>i")]:
+            with self.subTest(bad):
+                self.entry.write_bytes(bad)
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+        for setup, lo in [
+            ("let lo = -1; var i = 15;", "lo"),
+            ("var lo = -1; var i = 15;", "lo"),
+            ("let lo = 7 * 2; var i = 15;", "lo"),
+            ("let lo = 12; var i = 6 + 7;", "lo"),
+            ("let lo = q.len; var i = lo;", "lo"),
+            ("var i = 3 - 4;", "0"),
+            ("var i = 8 * 2;", "0"),
+        ]:
+            with self.subTest(setup):
+                self.entry.write_bytes(src.replace(b"var i=15;", setup.encode())
+                                       .replace(b"i>0", b"i>" + lo.encode()))
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
     def test_truncate_proofs(self):
         path = COSTS.with_name("cursor.goose")

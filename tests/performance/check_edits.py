@@ -13,7 +13,7 @@ from test_performance import COSTS, edit
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
          "buffers": 1, "builders": 1, "shrink": 12, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
-         "cursor": 5, "tails": 1, "shifts": 7, "heads": 7, "words": 6, "counted": 5}
+         "cursor": 5, "tails": 1, "shifts": 7, "heads": 7, "words": 6, "counted": 5, "right": 4}
 
 
 def fix_rows(path):
@@ -179,6 +179,47 @@ fn main(){
     trial(a[..],%s);
 }
 """ % k).encode(), 1, b"array index out of bounds")
+        # Every legal pair of initial and final indices through length 48.
+        # Compare the entire array, both boundary values and the final counter.
+        backward = b"""
+fn move_from(dst:i64[:],src:i64[:]) {print("wrong overload",dst.len,src.len);}
+fn trial(a:i64[>..]&, high:i64, low:i64) {
+    var i=high;
+    while i>low {
+        a[i]=a[i-1];
+        i-=1;
+    }
+    print(a,i,low,src_line());
+}
+"""
+        check(path, "shift-right-indices", backward + b"""
+fn main(){
+    var a:i64[>..]=[];
+    for n in 49 {
+        for high in n+1 {
+            for low in n+1 {
+                a.clear();
+                for j in n { a.push(j*13+1); }
+                trial(a,high-1,low);
+            }
+        }
+    }
+    trial(a,-1,-1);
+    trial(a,9223372036854775807,9223372036854775807);
+}
+""", 1, False)
+        # Negative limits must retain all original stores leading up to
+        # the failed read. A bad initial destination must still trap first.
+        for high,low in [("7","-1"), ("7","-9223372036854775807-1"), ("8","1"),
+                         ("9223372036854775807","0"), ("-1","-2")]:
+            check(path, "right-trap-" + high + "-" + low, backward + ("""
+fn main(){
+    var a:i64[>..]=[];
+    for j in 8 { a.push(j+100); }
+    print(a,src_line());
+    trial(a,%s,%s);
+}
+""" % (high,low)).encode(), 1, b"array index out of bounds")
         # The store may fail, and the original failure must precede the edit.
         for mode,body in [
             ("self", "a[2]=9; a.resize(a.len-3);"),
