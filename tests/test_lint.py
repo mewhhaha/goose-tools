@@ -49,8 +49,8 @@ class Lint(unittest.TestCase):
     def test_rules_and_quick_fixes(self):
         before = WARNINGS.read_bytes()
         rows = self.report(WARNINGS, 1)
-        expected = [("constant-comparison", 0, 35, 36), ("redundant-reference", 4, 27, 28),
-                    ("redundant-cast", 6, 19, 21)]
+        expected = [("constant-comparison", 1, 13, 14), ("redundant-reference", 10, 27, 28),
+                    ("redundant-cast", 12, 19, 21)]
         self.assertEqual([r["rule"] for r in rows], [e[0] for e in expected])
         text = ""
         for row, (rule, line, start, end) in zip(rows, expected):

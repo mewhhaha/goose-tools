@@ -12,14 +12,14 @@ import syntax.tokens;
 import syntax.lexer;
 
 // Roles of a token (Tok.roles).
-const R_ANGLE_OPEN:   u16 = 1;   // `<` opening a generic list.
-const R_ANGLE_CLOSE:  u16 = 2;   // `>` closing one; twice for a `>>` closing two.
-const R_GLUE:         u16 = 4;   // `>`, `..` and `<` inside `[>..<]`.
-const R_TYPE_POSTFIX: u16 = 8;   // `&`, `?` and `..` after a type.
-const R_UNARY:        u16 = 16;  // A prefix operator, `yield` among them.
-const R_GLUE_LEFT:    u16 = 32;  // The `!` of `as!`.
-const R_LIST:         u16 = 64;  // A bracket whose list may end in a comma.
-const R_FUNVAL:       u16 = 128; // The `{` of a trailing block.
+const R_ANGLE_OPEN: u16 = 1; // `<` opening a generic list.
+const R_ANGLE_CLOSE: u16 = 2; // `>` closing one; twice for a `>>` closing two.
+const R_GLUE: u16 = 4; // `>`, `..` and `<` inside `[>..<]`.
+const R_TYPE_POSTFIX: u16 = 8; // `&`, `?` and `..` after a type.
+const R_UNARY: u16 = 16; // A prefix operator, `yield` among them.
+const R_GLUE_LEFT: u16 = 32; // The `!` of `as!`.
+const R_LIST: u16 = 64; // A bracket whose list may end in a comma.
+const R_FUNVAL: u16 = 128; // The `{` of a trailing block.
 
 // Layout boundaries are recorded by the parser, including during tentative
 // parses. Backtracking discards them along with the other roles.
@@ -30,22 +30,32 @@ const R_FIELDS: u16 = 2048;
 const R_PARAMS: u16 = 4096;
 const R_BRANCH: u16 = 8192;
 
-const D_FUNCTION:  u8 = 0;
-const D_STRUCT:    u8 = 1;
-const D_ENUM:      u8 = 2;
-const D_ALIAS:     u8 = 3;
-const D_GLOBAL:    u8 = 4;
+const D_FUNCTION: u8 = 0;
+const D_STRUCT: u8 = 1;
+const D_ENUM: u8 = 2;
+const D_ALIAS: u8 = 3;
+const D_GLOBAL: u8 = 4;
 const D_NAMESPACE: u8 = 5;
-const D_FIELD:     u8 = 6;
-const D_VARIANT:   u8 = 7;
-const D_IMPORT:    u8 = 8;
+const D_FIELD: u8 = 6;
+const D_VARIANT: u8 = 7;
+const D_IMPORT: u8 = 8;
 
 // A declaration, by its tokens: its name, its first and last, and the last
 // of its header (what comes before a body or an initializer). `parent` is the
 // declaration it is a member of, or -1.
-struct Decl { kind: u8, name: i32, first: i32, last: i32, header: i32, parent: i32 }
+struct Decl {
+    kind: u8,
+    name: i32,
+    first: i32,
+    last: i32,
+    header: i32,
+    parent: i32
+}
 
-struct Role { tok: i32, role: u16 }
+struct Role {
+    tok: i32,
+    role: u16
+}
 
 root struct Tree {
     roles: Role[>..] = [],
@@ -53,60 +63,83 @@ root struct Tree {
 }
 
 struct Parser {
-    l:         Lexed&,
-    src:       const u8[:],
-    t:         Tree&,
-    at:        i64  = 0,
-    half:      bool = false,        // The first `>` of the current `>>` is taken.
-    failed:    bool = false,
-    errat:     i64  = 0,            // The token the error is at.
-    tentative: i64  = 0,            // Errors backtrack and are not reported.
-    ended:     bool = false,        // Recovery reached the end of the file.
+    l: Lexed&,
+    src: const u8[:],
+    t: Tree&,
+    at: i64 = 0,
+    half: bool = false, // The first `>` of the current `>>` is taken.
+    failed: bool = false,
+    errat: i64 = 0, // The token the error is at.
+    tentative: i64 = 0, // Errors backtrack and are not reported.
+    ended: bool = false, // Recovery reached the end of the file.
     // No struct literal or trailing block here: a condition's `{` is a body.
-    nostruct:   bool = false,
-    constcond:  bool = false,       // In a `const if` or `const assert` condition.
-    onspine:    bool = false,       // On the spine of a statement's expression,
-    blockend:   bool = false,       // which a construct ending in a block ends.
-    coro:       bool = false,       // In the body of a `coro fn`.
-    yieldvalue: bool = false,       // In a `yield`'s value, where `as` is its own.
-    forbind:    bool = false,       // In a `for` binding's type, where `in` is the loop's.
-    parent:     i32  = -1,
-    depth:      i64  = 0,           // Of the calls that `deeper` counts.
+    nostruct: bool = false,
+    constcond: bool = false, // In a `const if` or `const assert` condition.
+    onspine: bool = false, // On the spine of a statement's expression,
+    blockend: bool = false, // which a construct ending in a block ends.
+    coro: bool = false, // In the body of a `coro fn`.
+    yieldvalue: bool = false, // In a `yield`'s value, where `as` is its own.
+    forbind: bool = false, // In a `for` binding's type, where `in` is the loop's.
+    parent: i32 = -1,
+    depth: i64 = 0, // Of the calls that `deeper` counts.
 }
 
 // What an expression was, for the few rules that ask.
 const E_PLAIN: i64 = 0;
-const E_NAME:  i64 = 1;      // A name alone.
-const E_OPEN:  i64 = 2;      // Ends in a `return` or `break` that would take a comma's value.
+const E_NAME: i64 = 1; // A name alone.
+const E_OPEN: i64 = 2; // Ends in a `return` or `break` that would take a comma's value.
 
 inline fn tok(p: const Parser&) -> i64 {
     if p.failed { return T_EOF; }
     if p.half { return T_GT; }
     return p.l.toks[p.at].kind;
 }
+
 inline fn ahead(p: const Parser&, n: i64) -> i64 {
     if p.failed || p.at + n >= p.l.toks.len { return T_EOF; }
     return p.l.toks[p.at + n].kind;
 }
+
 fn text_at(p: const Parser&, i: i64) -> const u8[:] {
     if i >= p.l.toks.len { return ""; }
     let t = p.l.toks[i];
     return p.src[t.start..t.end];
 }
+
 fn at_word(p: const Parser&, word: const u8[:]) -> bool {
     return tok(p) == T_IDENT && text_at(p, p.at) == word;
 }
+
 inline fn advance(p: Parser&) {
     if p.failed { return; }
     p.half = false;
-    if p.at + 1 < p.l.toks.len { p.at++; }
+    if p.at + 1 < p.l.toks.len {
+        p.at++;
+    }
 }
+
 fn role(p: Parser&, r: u16) {
-    if !p.failed { p.t.roles.push(Role { tok: p.at as i32, role: r }); }
+    if !p.failed {
+        p.t.roles.push(Role {
+            tok: p.at as i32,
+            role: r
+        });
+    }
 }
-fn role_at(p: Parser&, i: i64, r: u16) {
-    if !p.failed { p.t.roles.push(Role { tok: i as i32, role: r }); }
+
+fn role_at(
+    p: Parser&,
+    i: i64,
+    r: u16
+) {
+    if !p.failed {
+        p.t.roles.push(Role {
+            tok: i as i32,
+            role: r
+        });
+    }
 }
+
 fn fail(p: Parser&, message: const u8[:]) {
     if p.failed { return; }
     p.failed = true;
@@ -114,9 +147,19 @@ fn fail(p: Parser&, message: const u8[:]) {
     // The lexer reported the text it rejected.
     if p.tentative > 0 || p.l.toks[p.at].kind == T_BAD { return; }
     let t = p.l.toks[p.at];
-    report(p.l, t.start, t.end, message);
+    report(
+        p.l,
+        t.start,
+        t.end,
+        message
+    );
 }
-fn expected(p: Parser&, what: const u8[:], context: const u8[:]) {
+
+fn expected(
+    p: Parser&,
+    what: const u8[:],
+    context: const u8[:]
+) {
     if p.failed { return; }
     var m: u8[>..] = [];
     m.append("expected ");
@@ -138,12 +181,18 @@ fn expected(p: Parser&, what: const u8[:], context: const u8[:]) {
     }
     fail(p, m);
 }
+
 fn accept(p: Parser&, kind: i64) -> bool {
     if tok(p) != kind || p.failed { return false; }
     advance(p);
     return true;
 }
-fn expect(p: Parser&, kind: i64, context: const u8[:]) {
+
+fn expect(
+    p: Parser&,
+    kind: i64,
+    context: const u8[:]
+) {
     if p.failed { return; }
     if tok(p) != kind {
         var quoted: u8[>..] = [];
@@ -155,58 +204,123 @@ fn expect(p: Parser&, kind: i64, context: const u8[:]) {
     }
     advance(p);
 }
+
 fn name(p: Parser&, context: const u8[:]) {
-    if tok(p) != T_IDENT { expected(p, "a name", context); return; }
+    if tok(p) != T_IDENT {
+        expected(p, "a name", context);
+        return;
+    }
     advance(p);
 }
+
 // A bracket of a list that may end in a comma.
-fn open_list(p: Parser&, kind: i64, context: const u8[:]) {
-    if tok(p) == kind { role(p, R_LIST); }
+fn open_list(
+    p: Parser&,
+    kind: i64,
+    context: const u8[:]
+) {
+    if tok(p) == kind {
+        role(p, R_LIST);
+    }
     expect(p, kind, context);
 }
+
 fn open_angle(p: Parser&, context: const u8[:]) {
-    if tok(p) == T_LT { role(p, R_ANGLE_OPEN); }
+    if tok(p) == T_LT {
+        role(p, R_ANGLE_OPEN);
+    }
     expect(p, T_LT, context);
 }
-fn at_close_angle(p: const Parser&) -> bool { return tok(p) == T_GT || tok(p) == T_SHR; }
+
+fn at_close_angle(p: const Parser&) -> bool {
+    return tok(p) == T_GT || tok(p) == T_SHR;
+}
+
 fn close_angle(p: Parser&, context: const u8[:]) {
-    if at_close_angle(p) { role(p, R_ANGLE_CLOSE); }
-    if tok(p) == T_SHR { p.half = true; return; }
+    if at_close_angle(p) {
+        role(p, R_ANGLE_CLOSE);
+    }
+    if tok(p) == T_SHR {
+        p.half = true;
+        return;
+    }
     expect(p, T_GT, context);
 }
 
 // Where to return to from a tentative parse.
-struct Mark { at: i64, half: bool, roles: i64, decls: i64, failed: bool }
-fn mark(p: const Parser&) -> Mark {
-    return Mark { at: p.at, half: p.half, roles: p.t.roles.len, decls: p.t.decls.len, failed: p.failed };
+struct Mark {
+    at: i64,
+    half: bool,
+    roles: i64,
+    decls: i64,
+    failed: bool
 }
+
+fn mark(p: const Parser&) -> Mark {
+    return Mark {
+        at: p.at,
+        half: p.half,
+        roles: p.t.roles.len,
+        decls: p.t.decls.len,
+        failed: p.failed
+    };
+}
+
 fn backtrack(p: Parser&, m: Mark) {
     p.at = m.at;
     p.half = m.half;
     p.failed = m.failed;
-    p.t.roles.resize(m.roles, Role { tok: 0, role: 0 });
-    p.t.decls.resize(m.decls, Decl { kind: 0, name: 0, first: 0, last: 0, header: 0, parent: 0 });
+    p.t.roles.resize(
+        m.roles,
+        Role {
+            tok: 0,
+            role: 0
+        }
+    );
+    p.t.decls.resize(
+        m.decls,
+        Decl {
+            kind: 0,
+            name: 0,
+            first: 0,
+            last: 0,
+            header: 0,
+            parent: 0
+        }
+    );
 }
 
 // The state of an expression's surroundings. Operands, arguments and
 // bracketed positions leave a statement's spine.
-struct Context { nostruct: bool, onspine: bool, blockend: bool, yieldvalue: bool, constcond: bool }
+struct Context {
+    nostruct: bool,
+    onspine: bool,
+    blockend: bool,
+    yieldvalue: bool,
+    constcond: bool
+}
+
 fn enter(p: Parser&, nostruct: bool) -> Context {
     let c = Context {
-        nostruct:   p.nostruct, onspine: p.onspine, blockend: p.blockend,
-        yieldvalue: p.yieldvalue, constcond: p.constcond,
+        nostruct: p.nostruct,
+        onspine: p.onspine,
+        blockend: p.blockend,
+        yieldvalue: p.yieldvalue,
+        constcond: p.constcond,
     };
     p.nostruct = nostruct;
     p.onspine = false;
     p.blockend = false;
     return c;
 }
+
 // As enter, inside a bracket.
 fn enter_bracket(p: Parser&) -> Context {
     let c = enter(p, false);
     p.yieldvalue = false;
     return c;
 }
+
 fn leave(p: Parser&, c: Context) {
     p.nostruct = c.nostruct;
     p.onspine = c.onspine;
@@ -218,69 +332,136 @@ fn leave(p: Parser&, c: Context) {
 // How deep the calls below may nest. It keeps their stack use, at most 700
 // bytes a level, well inside the usual 8 MB.
 const DEPTH_LIMIT: i64 = 4000;
+
 fn deeper(p: Parser&) -> bool {
-    if p.depth >= DEPTH_LIMIT { fail(p, "nested too deeply"); return false; }
+    if p.depth >= DEPTH_LIMIT {
+        fail(p, "nested too deeply");
+        return false;
+    }
     p.depth++;
     return true;
 }
 
 // ---- Declarations found ----
 
-fn add_decl(p: Parser&, kind: u8, first: i64, named: i64) -> i64 {
+fn add_decl(
+    p: Parser&,
+    kind: u8,
+    first: i64,
+    named: i64
+) -> i64 {
     if p.failed { return -1; }
     p.t.decls.push(Decl {
-        kind:   kind, name: named as i32, first: first as i32, last: named as i32,
-        header: named as i32, parent: p.parent,
+        kind: kind,
+        name: named as i32,
+        first: first as i32,
+        last: named as i32,
+        header: named as i32,
+        parent: p.parent,
     });
     return p.t.decls.len - 1;
 }
+
 // The last token parsed.
 fn last_token(p: const Parser&) -> i64 {
     let at = if p.failed { p.errat } else { p.at };
     return max(at - 1, 0);
 }
-fn end_header(p: Parser&, d: i64) { if d >= 0 { p.t.decls[d].header = last_token(p) as i32; } }
-fn end_decl(p: Parser&, d: i64) { if d >= 0 { p.t.decls[d].last = max(last_token(p), p.t.decls[d].name) as i32; } }
+
+fn end_header(p: Parser&, d: i64) {
+    if d >= 0 {
+        p.t.decls[d].header = last_token(p) as i32;
+    }
+}
+
+fn end_decl(p: Parser&, d: i64) {
+    if d >= 0 {
+        p.t.decls[d].last = max(last_token(p), p.t.decls[d].name) as i32;
+    }
+}
 
 // ---- Contextual keywords ----
 
 fn starts_fn(kind: i64) -> bool {
-    return kind == T_FN || kind == T_RECURSIVE || kind == T_THREAD_FN || kind == T_SIMD ||
-           kind == T_EXTERN || kind == T_EXPORT || kind == T_IDENT;
+    return kind == T_FN ||
+        kind == T_RECURSIVE ||
+        kind == T_THREAD_FN ||
+        kind == T_SIMD ||
+        kind == T_EXTERN ||
+        kind == T_EXPORT ||
+        kind == T_IDENT;
 }
+
 fn starts_type(kind: i64) -> bool {
-    return kind == T_IDENT || kind == T_CONST || kind == T_COLONCOLON || is_prim(kind);
+    return kind == T_IDENT ||
+        kind == T_CONST ||
+        kind == T_COLONCOLON ||
+        is_prim(kind);
 }
+
 fn at_inline(p: const Parser&) -> bool {
     if !at_word(p, "inline") { return false; }
     let next = ahead(p, 1);
-    return next == T_FN || next == T_RECURSIVE || next == T_THREAD_FN || next == T_IDENT;
+    return next == T_FN ||
+        next == T_RECURSIVE ||
+        next == T_THREAD_FN ||
+        next == T_IDENT;
 }
-fn at_checkfree(p: const Parser&) -> bool { return at_word(p, "checkfree") && starts_fn(ahead(p, 1)); }
-fn at_trusted(p: const Parser&) -> bool { return at_word(p, "trusted") && starts_fn(ahead(p, 1)); }
-fn at_coro(p: const Parser&) -> bool { return at_word(p, "coro") && ahead(p, 1) == T_FN; }
-fn at_pure(p: const Parser&) -> bool { return at_word(p, "pure") && ahead(p, 1) == T_FN; }
+
+fn at_checkfree(p: const Parser&) -> bool {
+    return at_word(p, "checkfree") && starts_fn(ahead(p, 1));
+}
+
+fn at_trusted(p: const Parser&) -> bool {
+    return at_word(p, "trusted") && starts_fn(ahead(p, 1));
+}
+
+fn at_coro(p: const Parser&) -> bool {
+    return at_word(p, "coro") && ahead(p, 1) == T_FN;
+}
+
+fn at_pure(p: const Parser&) -> bool {
+    return at_word(p, "pure") && ahead(p, 1) == T_FN;
+}
+
 fn at_deprecated(p: const Parser&) -> bool {
     if !at_word(p, "deprecated") { return false; }
     let i = if ahead(p, 1) == T_STR { 2 } else { 1 };
     let kind = ahead(p, i);
-    if kind != T_IDENT { return starts_fn(kind); }
+    if kind != T_IDENT {
+        return starts_fn(kind);
+    }
     let word = text_at(p, p.at + i);
-    return word == "inline" || word == "checkfree" || word == "trusted" || word == "coro";
+    return word == "inline" ||
+        word == "checkfree" ||
+        word == "trusted" ||
+        word == "coro";
 }
+
 fn at_modifier(p: const Parser&) -> bool {
     if tok(p) != T_IDENT { return false; }
-    return at_inline(p) || at_checkfree(p) || at_deprecated(p) || at_trusted(p) || at_coro(p) || at_pure(p);
+    return at_inline(p) ||
+        at_checkfree(p) ||
+        at_deprecated(p) ||
+        at_trusted(p) ||
+        at_coro(p) ||
+        at_pure(p);
 }
+
 fn at_par(p: const Parser&) -> bool {
     return at_word(p, "par") && (ahead(p, 1) == T_FOR || ahead(p, 1) == T_SIMD);
 }
+
 fn at_reduce(p: const Parser&) -> bool {
     if !at_word(p, "reduce") { return false; }
     let next = ahead(p, 1);
     return next == T_VAR || next == T_LET || next == T_CONST;
 }
-fn at_yield(p: const Parser&) -> bool { return p.coro && at_word(p, "yield"); }
+
+fn at_yield(p: const Parser&) -> bool {
+    return p.coro && at_word(p, "yield");
+}
+
 fn at_return_from(p: const Parser&) -> bool {
     return at_word(p, "from") && (ahead(p, 1) == T_IDENT || ahead(p, 1) == T_COLONCOLON);
 }
@@ -301,7 +482,11 @@ fn starts_next(p: const Parser&, declaration: bool) -> bool {
 
 // Skips the rest of the statement or declaration that began at token `first`
 // and failed. Returns whether the block around it ended too.
-fn resync(p: Parser&, declaration: bool, first: i64) -> bool {
+fn resync(
+    p: Parser&,
+    declaration: bool,
+    first: i64
+) -> bool {
     p.failed = false;
     p.half = false;
     p.at = p.errat;
@@ -309,14 +494,26 @@ fn resync(p: Parser&, declaration: bool, first: i64) -> bool {
     var depth = 0;
     for i in first..p.at {
         let k = p.l.toks[i].kind;
-        if k == T_LCURLY { depth++; }
-        if k == T_RCURLY && depth > 0 { depth--; }
+        if k == T_LCURLY {
+            depth++;
+        }
+        if k == T_RCURLY && depth > 0 {
+            depth--;
+        }
     }
     loop {
         let k = tok(p);
-        if k == T_EOF { p.ended = true; return true; }
-        if k == T_SEMI && depth == 0 { advance(p); return false; }
-        if k == T_LCURLY { depth++; }
+        if k == T_EOF {
+            p.ended = true;
+            return true;
+        }
+        if k == T_SEMI && depth == 0 {
+            advance(p);
+            return false;
+        }
+        if k == T_LCURLY {
+            depth++;
+        }
         if k == T_RCURLY {
             if depth == 0 {
                 advance(p);
@@ -324,7 +521,10 @@ fn resync(p: Parser&, declaration: bool, first: i64) -> bool {
                 continue;
             }
             depth--;
-            if depth == 0 { advance(p); return false; }
+            if depth == 0 {
+                advance(p);
+                return false;
+            }
         }
         if depth == 0 && p.at != first && starts_next(p, declaration) { return false; }
         advance(p);
@@ -334,14 +534,23 @@ fn resync(p: Parser&, declaration: bool, first: i64) -> bool {
 // ---- Names and types ----
 
 fn qualified_name(p: Parser&, context: const u8[:]) {
-    if accept(p, T_COLONCOLON) { name(p, context); return; }
+    if accept(p, T_COLONCOLON) {
+        name(p, context);
+        return;
+    }
     name(p, context);
-    if accept(p, T_COLONCOLON) { name(p, context); }
+    if accept(p, T_COLONCOLON) {
+        name(p, context);
+    }
 }
+
 fn storage_name(p: Parser&, context: const u8[:]) {
     qualified_name(p, context);
-    while accept(p, T_DOT) { name(p, context); }
+    while accept(p, T_DOT) {
+        name(p, context);
+    }
 }
+
 // A declaration's name, which may place it in a namespace. Returns the token
 // of the name itself.
 fn decl_name(p: Parser&, context: const u8[:]) -> i64 {
@@ -361,8 +570,11 @@ recursive fn parse_type(p: Parser&) {
     type_inner(p);
     p.depth--;
 }
+
 recursive fn type_inner(p: Parser&) {
-    if at_word(p, "linear") && (starts_type(ahead(p, 1)) || ahead(p, 1) == T_LPAREN) { advance(p); }
+    if at_word(p, "linear") && (starts_type(ahead(p, 1)) || ahead(p, 1) == T_LPAREN) {
+        advance(p);
+    }
     accept(p, T_CONST);
     // Only a named type has a variable mode; `x as i64..n` is a range.
     var named = tok(p) == T_IDENT || tok(p) == T_COLONCOLON;
@@ -373,16 +585,25 @@ recursive fn type_inner(p: Parser&) {
         match tok(p) {
             T_LBRACKET => {
                 advance(p);
-                if accept(p, T_COLON) { expect(p, T_RBRACKET, "slice type"); continue; }
+                if accept(p, T_COLON) {
+                    expect(p, T_RBRACKET, "slice type");
+                    continue;
+                }
                 if accept(p, T_RBRACKET) { continue; }
                 if accept(p, T_DOTDOT) {
-                    if tok(p) != T_RBRACKET { type_size(p); }
+                    if tok(p) != T_RBRACKET {
+                        type_size(p);
+                    }
                 } else if tok(p) == T_GT {
                     role(p, R_GLUE);
                     advance(p);
-                    if tok(p) == T_DOTDOT { role(p, R_GLUE); }
+                    if tok(p) == T_DOTDOT {
+                        role(p, R_GLUE);
+                    }
                     expect(p, T_DOTDOT, "resizable array type");
-                    if tok(p) == T_LT { role(p, R_GLUE); }
+                    if tok(p) == T_LT {
+                        role(p, R_GLUE);
+                    }
                     accept(p, T_LT);
                 } else if is_prim(tok(p)) {
                     length_storage(p, "array length type");
@@ -397,7 +618,9 @@ recursive fn type_inner(p: Parser&) {
                 if tok(p) == T_LT {
                     open_angle(p, "relative reference width");
                     length_storage(p, "relative reference width");
-                    if accept(p, T_IN) { storage_name(p, "relative reference pool"); }
+                    if accept(p, T_IN) {
+                        storage_name(p, "relative reference pool");
+                    }
                     close_angle(p, "relative reference width");
                 }
             },
@@ -409,7 +632,9 @@ recursive fn type_inner(p: Parser&) {
                 advance(p);
                 name(p, "variant type");
             },
-            _ => { return; },
+            _ => {
+                return;
+            },
         }
     }
 }
@@ -425,11 +650,19 @@ recursive fn type_primary(p: Parser&) {
     if is_prim(kind) {
         advance(p);
         let upto = at_word(p, "upto");
-        if kind >= T_I8 && kind <= T_U64 && !p.forbind && (tok(p) == T_IN || upto) {
+        if kind >= T_I8 &&
+            kind <= T_U64 &&
+            !p.forbind &&
+            (tok(p) == T_IN ||
+                    upto) {
             advance(p);
             storage_name(p, if upto { "bound type" } else { "index type" });
             let next = tok(p);
-            if next == T_LBRACKET || next == T_BITAND || next == T_QUESTION || next == T_DOTDOT || next == T_DOT {
+            if next == T_LBRACKET ||
+                next == T_BITAND ||
+                next == T_QUESTION ||
+                next == T_DOTDOT ||
+                next == T_DOT {
                 fail(p, "an index type takes no postfix: put it in parentheses");
             }
         }
@@ -452,8 +685,12 @@ recursive fn type_primary(p: Parser&) {
             if tok(p) != T_LPAREN { return; }
             type_list(p, "function type");
             if accept(p, T_ARROW) {
-                if tok(p) == T_LPAREN { type_list(p, "function type return list"); }
-                else { parse_type(p); }
+                if tok(p) == T_LPAREN {
+                    type_list(p, "function type return list");
+                }
+                else {
+                    parse_type(p);
+                }
             }
         },
         T_LPAREN => {
@@ -485,14 +722,25 @@ recursive fn parse_expr(p: Parser&) -> i64 {
     p.depth--;
     return result;
 }
+
 recursive fn expr_inner(p: Parser&) -> i64 {
-    if at_yield(p) { parse_yield(p); return E_PLAIN; }
+    if at_yield(p) {
+        parse_yield(p);
+        return E_PLAIN;
+    }
     if at_par(p) || (tok(p) == T_SIMD && ahead(p, 1) == T_FOR) {
-        if at_par(p) { advance(p); }
+        if at_par(p) {
+            advance(p);
+        }
         accept(p, T_SIMD);
-        if tok(p) != T_FOR { expected(p, "'for'", "a simd loop"); return E_PLAIN; }
+        if tok(p) != T_FOR {
+            expected(p, "'for'", "a simd loop");
+            return E_PLAIN;
+        }
         parse_for(p);
-        if p.onspine { p.blockend = true; }
+        if p.onspine {
+            p.blockend = true;
+        }
         return E_PLAIN;
     }
     match tok(p) {
@@ -513,8 +761,15 @@ recursive fn expr_inner(p: Parser&) -> i64 {
             parse_block(p, "loop body");
         },
         T_FOR => parse_for(p),
-        T_GUARD => { fail(p, "guard is a statement: it guards the rest of the block it is in"); },
-        T_DEFER => { fail(p, "defer is a statement: it runs its body when the block it is in ends"); },
+        T_GUARD => {
+            fail(p, "guard is a statement: it guards the rest of the block it is in");
+        },
+        T_DEFER => {
+            fail(
+                p,
+                "defer is a statement: it runs its body when the block it is in ends"
+            );
+        },
         T_RETURN => {
             advance(p);
             let c = enter(p, p.nostruct);
@@ -536,7 +791,9 @@ recursive fn expr_inner(p: Parser&) -> i64 {
         T_BREAK => {
             advance(p);
             let c = enter(p, p.nostruct);
-            let kind = if tok(p) != T_SEMI && tok(p) != T_RCURLY { parse_expr(p) } else { E_OPEN };
+            let kind = if tok(p) != T_SEMI && tok(p) != T_RCURLY { parse_expr(p) } else {
+                E_OPEN
+            };
             leave(p, c);
             return kind & E_OPEN;
         },
@@ -544,9 +801,13 @@ recursive fn expr_inner(p: Parser&) -> i64 {
             advance(p);
             return E_PLAIN;
         },
-        _ => { return parse_binary(p, 1); },
+        _ => {
+            return parse_binary(p, 1);
+        },
     }
-    if p.onspine { p.blockend = true; }
+    if p.onspine {
+        p.blockend = true;
+    }
     return E_PLAIN;
 }
 
@@ -592,6 +853,7 @@ recursive fn parse_if(p: Parser&) {
     if_inner(p);
     p.depth--;
 }
+
 recursive fn if_inner(p: Parser&) {
     loop {
         advance(p);
@@ -607,21 +869,29 @@ recursive fn if_inner(p: Parser&) {
 
 recursive fn parse_for(p: Parser&) {
     advance(p);
-    if tok(p) == T_BITAND { role(p, R_UNARY); }
+    if tok(p) == T_BITAND {
+        role(p, R_UNARY);
+    }
     accept(p, T_BITAND);
     name(p, "for binding");
     let was = p.forbind;
     p.forbind = true;
-    if accept(p, T_COLON) { parse_type(p); }
+    if accept(p, T_COLON) {
+        parse_type(p);
+    }
     if accept(p, T_COMMA) {
         name(p, "for index binding");
-        if accept(p, T_COLON) { parse_type(p); }
+        if accept(p, T_COLON) {
+            parse_type(p);
+        }
     }
     p.forbind = was;
     expect(p, T_IN, "for statement");
     let c = enter(p, true);
     parse_expr(p);
-    if accept(p, T_DOTDOT) { parse_expr(p); }
+    if accept(p, T_DOTDOT) {
+        parse_expr(p);
+    }
     leave(p, c);
     parse_block(p, "for body");
 }
@@ -644,8 +914,12 @@ recursive fn arm_list(p: Parser&, context: const u8[:]) {
     while tok(p) != T_RCURLY && !p.failed {
         role(p, R_ARM);
         last = E_PLAIN;
-        if tok(p) == T_CONST && ahead(p, 1) == T_FOR { const_for(p, 2); }
-        else if tok(p) == T_CONST && ahead(p, 1) == T_IF { const_if(p, 2); }
+        if tok(p) == T_CONST && ahead(p, 1) == T_FOR {
+            const_for(p, 2);
+        }
+        else if tok(p) == T_CONST && ahead(p, 1) == T_IF {
+            const_if(p, 2);
+        }
         else {
             pattern(p);
             expect(p, T_FATARROW, "match arm");
@@ -654,20 +928,32 @@ recursive fn arm_list(p: Parser&, context: const u8[:]) {
         if !accept(p, T_COMMA) { break; }
     }
     leave(p, c);
-    if last != E_OPEN { role_at(p, open, R_LIST); }
+    if last != E_OPEN {
+        role_at(p, open, R_LIST);
+    }
     expect(p, T_RCURLY, context);
 }
 
 fn pattern(p: Parser&) {
-    if at_word(p, "_") { advance(p); return; }
+    if at_word(p, "_") {
+        advance(p);
+        return;
+    }
     loop {
         let first = p.at;
         pattern_bound(p);
         var range = false;
-        if accept(p, T_DOTDOT) { range = true; pattern_bound(p); }
-        let single = !range && p.at == first + 1 && p.l.toks[first].kind == T_IDENT;
+        if accept(p, T_DOTDOT) {
+            range = true;
+            pattern_bound(p);
+        }
+        let single = !range &&
+            p.at == first + 1 &&
+            p.l.toks[first].kind == T_IDENT;
         if single && (tok(p) == T_BITAND || tok(p) == T_IDENT) {
-            if tok(p) == T_BITAND { role(p, R_UNARY); }
+            if tok(p) == T_BITAND {
+                role(p, R_UNARY);
+            }
             accept(p, T_BITAND);
             name(p, "match binding");
             return;
@@ -675,11 +961,20 @@ fn pattern(p: Parser&) {
         if !accept(p, T_COMMA) { return; }
     }
 }
+
 fn pattern_bound(p: Parser&) {
-    if tok(p) == T_MINUS { role(p, R_UNARY); }
+    if tok(p) == T_MINUS {
+        role(p, R_UNARY);
+    }
     accept(p, T_MINUS);
-    if tok(p) == T_IDENT || tok(p) == T_COLONCOLON { qualified_name(p, "match pattern"); return; }
-    if tok(p) != T_INT { expected(p, "an integer constant", "match pattern"); return; }
+    if tok(p) == T_IDENT || tok(p) == T_COLONCOLON {
+        qualified_name(p, "match pattern");
+        return;
+    }
+    if tok(p) != T_INT {
+        expected(p, "an integer constant", "match pattern");
+        return;
+    }
     advance(p);
 }
 
@@ -720,6 +1015,7 @@ recursive fn parse_unary(p: Parser&) -> i64 {
     p.depth--;
     return result;
 }
+
 recursive fn unary_inner(p: Parser&) -> i64 {
     match tok(p) {
         T_MINUS, T_NOT, T_BITNOT, T_BITAND => {
@@ -730,7 +1026,9 @@ recursive fn unary_inner(p: Parser&) -> i64 {
             leave(p, c);
             return E_PLAIN;
         },
-        _ => { return parse_postfix(p); },
+        _ => {
+            return parse_postfix(p);
+        },
     }
 }
 
@@ -755,16 +1053,22 @@ recursive fn parse_postfix(p: Parser&) -> i64 {
                         backtrack(p, m);
                     }
                 }
-                if tok(p) == T_LCURLY && !p.nostruct && kind == E_NAME { init_list(p); }
+                if tok(p) == T_LCURLY && !p.nostruct && kind == E_NAME {
+                    init_list(p);
+                }
             },
             T_AS => {
                 if p.yieldvalue { return kind; }
                 advance(p);
-                if tok(p) == T_NOT { role(p, R_GLUE_LEFT); }
+                if tok(p) == T_NOT {
+                    role(p, R_GLUE_LEFT);
+                }
                 accept(p, T_NOT);
                 parse_type(p);
             },
-            _ => { return kind; },
+            _ => {
+                return kind;
+            },
         }
         kind = E_PLAIN;
     }
@@ -782,7 +1086,9 @@ recursive fn call_rest(p: Parser&) {
     leave(p, c);
     if tok(p) == T_LCURLY && !p.nostruct {
         function_value(p);
-        if p.onspine { p.blockend = true; }
+        if p.onspine {
+            p.blockend = true;
+        }
     }
 }
 
@@ -791,13 +1097,17 @@ recursive fn index_or_slice(p: Parser&) {
     let c = enter_bracket(p);
     var fromend = false;
     if tok(p) != T_DOTDOT {
-        if tok(p) == T_XOR { role(p, R_UNARY); }
+        if tok(p) == T_XOR {
+            role(p, R_UNARY);
+        }
         fromend = accept(p, T_XOR);
         parse_expr(p);
     }
     if accept(p, T_DOTDOT) {
         if tok(p) != T_RBRACKET {
-            if tok(p) == T_XOR { role(p, R_UNARY); }
+            if tok(p) == T_XOR {
+                role(p, R_UNARY);
+            }
             accept(p, T_XOR);
             parse_expr(p);
         }
@@ -833,18 +1143,24 @@ recursive fn parse_primary(p: Parser&) -> i64 {
         },
     }
     if p.constcond && ahead(p, 1) == T_LT &&
-       (at_word(p, "has_default") || at_word(p, "same") || at_word(p, "holds_linear")) {
+        (at_word(p, "has_default") || at_word(p, "same") || at_word(p, "holds_linear")) {
         const_query(p);
         return E_PLAIN;
     }
     if at_yield(p) {
-        fail(p, "a yield inside a larger expression is written in parentheses: (yield ...)");
+        fail(
+            p,
+            "a yield inside a larger expression is written in parentheses: (yield ...)"
+        );
         return E_PLAIN;
     }
     qualified_name(p, "expression");
     // f<T>(...), Name<T> { ... }, Name<T>.Variant, or a comparison.
     if tok(p) == T_LT && type_arguments(p) {
-        if tok(p) == T_LPAREN { call_rest(p); return E_PLAIN; }
+        if tok(p) == T_LPAREN {
+            call_rest(p);
+            return E_PLAIN;
+        }
         if accept(p, T_DOT) {
             name(p, "variant literal");
             if tok(p) != T_LCURLY || p.nostruct { return E_PLAIN; }
@@ -852,7 +1168,10 @@ recursive fn parse_primary(p: Parser&) -> i64 {
         init_list(p);
         return E_PLAIN;
     }
-    if tok(p) == T_LCURLY && !p.nostruct { init_list(p); return E_PLAIN; }
+    if tok(p) == T_LCURLY && !p.nostruct {
+        init_list(p);
+        return E_PLAIN;
+    }
     return E_NAME;
 }
 
@@ -870,8 +1189,12 @@ recursive fn type_arguments(p: Parser&) -> bool {
     close_angle(p, "type arguments");
     p.tentative--;
     let next = tok(p);
-    if !p.failed && (next == T_LPAREN || (next == T_LCURLY && !p.nostruct) ||
-                     (next == T_DOT && ahead(p, 1) == T_IDENT)) {
+    if !p.failed &&
+        (next == T_LPAREN ||
+                (next == T_LCURLY &&
+                        !p.nostruct) ||
+                (next == T_DOT &&
+                        ahead(p, 1) == T_IDENT)) {
         return true;
     }
     backtrack(p, m);
@@ -890,7 +1213,9 @@ recursive fn array_literal(p: Parser&) {
             parse_expr(p);
         } else {
             role_at(p, open, R_LIST);
-            while accept(p, T_COMMA) && tok(p) != T_RBRACKET { parse_expr(p); }
+            while accept(p, T_COMMA) && tok(p) != T_RBRACKET {
+                parse_expr(p);
+            }
         }
     }
     expect(p, T_RBRACKET, "array literal");
@@ -903,10 +1228,17 @@ recursive fn init_list(p: Parser&) {
     let c = enter_bracket(p);
     while tok(p) != T_RCURLY && !p.failed {
         if accept(p, T_DOTDOT) { break; }
-        if tok(p) == T_CONST && ahead(p, 1) == T_FOR { const_for(p, 1); }
-        else if tok(p) == T_CONST && ahead(p, 1) == T_IF { const_if(p, 1); }
+        if tok(p) == T_CONST && ahead(p, 1) == T_FOR {
+            const_for(p, 1);
+        }
+        else if tok(p) == T_CONST && ahead(p, 1) == T_IF {
+            const_if(p, 1);
+        }
         else {
-            if tok(p) == T_IDENT && ahead(p, 1) == T_COLON { advance(p); advance(p); }
+            if tok(p) == T_IDENT && ahead(p, 1) == T_COLON {
+                advance(p);
+                advance(p);
+            }
             parse_expr(p);
         }
         if !accept(p, T_COMMA) { break; }
@@ -917,10 +1249,20 @@ recursive fn init_list(p: Parser&) {
 
 // The body of a `const for` or `const if`, by where it stands: 0 among
 // statements, 1 among initializers, 2 among match arms.
-recursive fn const_body(p: Parser&, place: i64, context: const u8[:]) {
-    if place == 1 { init_list(p); }
-    else if place == 2 { arm_list(p, context); }
-    else { parse_block(p, context); }
+recursive fn const_body(
+    p: Parser&,
+    place: i64,
+    context: const u8[:]
+) {
+    if place == 1 {
+        init_list(p);
+    }
+    else if place == 2 {
+        arm_list(p, context);
+    }
+    else {
+        parse_block(p, context);
+    }
 }
 
 recursive fn const_for(p: Parser&, place: i64) {
@@ -944,7 +1286,10 @@ recursive fn const_for(p: Parser&, place: i64) {
         expect(p, T_RBRACKET, "const for constant list");
     } else {
         if !at_word(p, "fields") && !at_word(p, "types") && !at_word(p, "variants") {
-            fail(p, "const for source must be fields<T>, variants<E>, types<...>, or [constants]");
+            fail(
+                p,
+                "const for source must be fields<T>, variants<E>, types<...>, or [constants]"
+            );
         }
         advance(p);
         open_angle(p, "const for source");
@@ -968,7 +1313,10 @@ recursive fn const_if(p: Parser&, place: i64) {
         const_body(p, place, "const if body");
         if !accept(p, T_ELSE) { return; }
         if tok(p) == T_IF {
-            fail(p, "else if after const if: write else const if for a compile-time condition, or else { if ... } for a runtime one");
+            fail(
+                p,
+                "else if after const if: write else const if for a compile-time condition, or else { if ... } for a runtime one"
+            );
         }
         if !accept(p, T_CONST) { break; }
     }
@@ -980,7 +1328,11 @@ recursive fn const_query(p: Parser&) {
     let named = at_word(p, "has_default");
     advance(p);
     open_angle(p, "const if query");
-    if named { name(p, "has_default"); } else { parse_type(p); }
+    if named {
+        name(p, "has_default");
+    } else {
+        parse_type(p);
+    }
     if pair {
         expect(p, T_COMMA, "same, which takes two types");
         parse_type(p);
@@ -990,10 +1342,16 @@ recursive fn const_query(p: Parser&) {
 
 // `const assert c, "message";`, unless it declares a constant `assert`.
 fn at_const_assert(p: const Parser&) -> bool {
-    if tok(p) != T_CONST || ahead(p, 1) != T_IDENT || text_at(p, p.at + 1) != "assert" { return false; }
+    if tok(p) != T_CONST || ahead(p, 1) != T_IDENT || text_at(p, p.at + 1) != "assert" {
+        return false;
+    }
     let after = ahead(p, 2);
-    return after != T_ASSIGN && after != T_DOTASSIGN && after != T_COLON && after != T_COMMA;
+    return after != T_ASSIGN &&
+        after != T_DOTASSIGN &&
+        after != T_COLON &&
+        after != T_COMMA;
 }
+
 recursive fn const_assert(p: Parser&) {
     advance(p);
     advance(p);
@@ -1016,12 +1374,16 @@ recursive fn function_value(p: Parser&) {
         loop {
             accept(p, T_VAR);
             name(p, "parameter list");
-            if accept(p, T_COLON) { parse_type(p); }
+            if accept(p, T_COLON) {
+                parse_type(p);
+            }
             if !accept(p, T_COMMA) { break; }
         }
         expect(p, T_FATARROW, "function value");
         p.tentative--;
-        if p.failed { backtrack(p, m); }
+        if p.failed {
+            backtrack(p, m);
+        }
     }
     block_body(p);
 }
@@ -1030,7 +1392,9 @@ recursive fn function_value(p: Parser&) {
 
 recursive fn parse_block(p: Parser&, context: const u8[:]) {
     expect(p, T_LCURLY, context);
-    if !p.failed { block_body(p); }
+    if !p.failed {
+        block_body(p);
+    }
 }
 
 // The statements of a block whose `{` is taken, through its `}`.
@@ -1039,6 +1403,7 @@ recursive fn block_body(p: Parser&) {
     block_body_inner(p);
     p.depth--;
 }
+
 recursive fn block_body_inner(p: Parser&) {
     let c = enter_bracket(p);
     p.constcond = false;
@@ -1063,7 +1428,10 @@ recursive fn block_body_inner(p: Parser&) {
 
 // One statement; false where it was the block's value, whose `}` it took.
 recursive fn statement(p: Parser&) -> bool {
-    if at_modifier(p) { parse_fn(p, true, false); return true; }
+    if at_modifier(p) {
+        parse_fn(p, true, false);
+        return true;
+    }
     if at_reduce(p) {
         parse_var(p, false);
         expect(p, T_SEMI, "variable declaration");
@@ -1071,15 +1439,27 @@ recursive fn statement(p: Parser&) -> bool {
     }
     match tok(p) {
         T_LET, T_VAR, T_CONST, T_REUSABLE => {
-            if tok(p) == T_CONST && ahead(p, 1) == T_FOR { const_for(p, 0); return true; }
-            if tok(p) == T_CONST && ahead(p, 1) == T_IF { const_if(p, 0); return true; }
-            if at_const_assert(p) { const_assert(p); return true; }
+            if tok(p) == T_CONST && ahead(p, 1) == T_FOR {
+                const_for(p, 0);
+                return true;
+            }
+            if tok(p) == T_CONST && ahead(p, 1) == T_IF {
+                const_if(p, 0);
+                return true;
+            }
+            if at_const_assert(p) {
+                const_assert(p);
+                return true;
+            }
             parse_var(p, false);
             expect(p, T_SEMI, "variable declaration");
             return true;
         },
         T_SIMD => {
-            if ahead(p, 1) != T_FOR { parse_fn(p, true, false); return true; }
+            if ahead(p, 1) != T_FOR {
+                parse_fn(p, true, false);
+                return true;
+            }
         },
         T_RECURSIVE, T_FN, T_THREAD_FN, T_EXTERN, T_EXPORT => {
             parse_fn(p, true, false);
@@ -1139,7 +1519,9 @@ recursive fn expr_statement(p: Parser&, tail: bool) -> bool {
             return true;
         }
         if tok(p) == T_COMMA {
-            while accept(p, T_COMMA) { parse_expr(p); }
+            while accept(p, T_COMMA) {
+                parse_expr(p);
+            }
             expect(p, T_ASSIGN, "assignment to several targets");
             parse_expr(p);
             expect(p, T_SEMI, "assignment statement");
@@ -1157,8 +1539,12 @@ recursive fn expr_statement(p: Parser&, tail: bool) -> bool {
 
 recursive fn parse_var(p: Parser&, global: bool) {
     let first = p.at;
-    if accept(p, T_REUSABLE) && accept(p, T_LBRACKET) { expect(p, T_RBRACKET, "reusable[]"); }
-    if at_reduce(p) { advance(p); }
+    if accept(p, T_REUSABLE) && accept(p, T_LBRACKET) {
+        expect(p, T_RBRACKET, "reusable[]");
+    }
+    if at_reduce(p) {
+        advance(p);
+    }
     match tok(p) {
         T_VAR, T_LET, T_CONST => advance(p),
         _ => expected(p, "let, var or const", "a declaration"),
@@ -1166,15 +1552,24 @@ recursive fn parse_var(p: Parser&, global: bool) {
     var d = -1;
     if global {
         let named = decl_name(p, "global declaration");
-        d = add_decl(p, D_GLOBAL, first, named);
-        if tok(p) == T_COMMA { fail(p, "global declarations declare a single name"); }
+        d = add_decl(
+            p,
+            D_GLOBAL,
+            first,
+            named
+        );
+        if tok(p) == T_COMMA {
+            fail(p, "global declarations declare a single name");
+        }
     } else {
         loop {
             name(p, "variable declaration");
             if !accept(p, T_COMMA) { break; }
         }
     }
-    if accept(p, T_COLON) { parse_type(p); }
+    if accept(p, T_COLON) {
+        parse_type(p);
+    }
     end_header(p, d);
     if accept(p, T_DOTASSIGN) || accept(p, T_ASSIGN) {
         loop {
@@ -1191,7 +1586,9 @@ recursive fn generics(p: Parser&) {
     loop {
         accept(p, T_I64);
         name(p, "generic parameter list");
-        if accept(p, T_COLON) { parse_type(p); }
+        if accept(p, T_COLON) {
+            parse_type(p);
+        }
         if !accept(p, T_COMMA) || at_close_angle(p) { break; }
     }
     close_angle(p, "generic parameter list");
@@ -1203,13 +1600,22 @@ recursive fn field_list(p: Parser&, context: const u8[:]) {
         if accept(p, T_PAD) {
             accept(p, T_INT);
         } else {
-            if !accept(p, T_CONST) { accept(p, T_LET); }
+            if !accept(p, T_CONST) {
+                accept(p, T_LET);
+            }
             name(p, context);
-            let d = add_decl(p, D_FIELD, first, last_token(p));
+            let d = add_decl(
+                p,
+                D_FIELD,
+                first,
+                last_token(p)
+            );
             expect(p, T_COLON, context);
             parse_type(p);
             end_header(p, d);
-            if accept(p, T_ASSIGN) { parse_expr(p); }
+            if accept(p, T_ASSIGN) {
+                parse_expr(p);
+            }
             end_decl(p, d);
         }
         if !accept(p, T_COMMA) { break; }
@@ -1218,10 +1624,17 @@ recursive fn field_list(p: Parser&, context: const u8[:]) {
 
 recursive fn parse_struct(p: Parser&) {
     let first = p.at;
-    if at_word(p, "root") { advance(p); }
+    if at_word(p, "root") {
+        advance(p);
+    }
     expect(p, T_STRUCT, "struct declaration");
     let named = decl_name(p, "struct declaration");
-    let d = add_decl(p, D_STRUCT, first, named);
+    let d = add_decl(
+        p,
+        D_STRUCT,
+        first,
+        named
+    );
     generics(p);
     end_header(p, d);
     role(p, R_FIELDS);
@@ -1237,7 +1650,12 @@ recursive fn parse_enum(p: Parser&) {
     let first = p.at;
     advance(p);
     let named = decl_name(p, "enum declaration");
-    let d = add_decl(p, D_ENUM, first, named);
+    let d = add_decl(
+        p,
+        D_ENUM,
+        first,
+        named
+    );
     generics(p);
     end_header(p, d);
     role(p, R_FIELDS);
@@ -1246,7 +1664,12 @@ recursive fn parse_enum(p: Parser&) {
         p.parent = d as i32;
         let vfirst = p.at;
         name(p, "enum variant");
-        let v = add_decl(p, D_VARIANT, vfirst, vfirst);
+        let v = add_decl(
+            p,
+            D_VARIANT,
+            vfirst,
+            vfirst
+        );
         if tok(p) == T_LCURLY {
             open_list(p, T_LCURLY, "enum variant");
             p.parent = v as i32;
@@ -1263,29 +1686,55 @@ recursive fn parse_enum(p: Parser&) {
 }
 
 // A function. `isextern` where its `extern` is an enclosing block's.
-recursive fn parse_fn(p: Parser&, nested: bool, isextern: bool) {
+recursive fn parse_fn(
+    p: Parser&,
+    nested: bool,
+    isextern: bool
+) {
     let first = p.at;
     var external = isextern;
     if at_deprecated(p) {
         advance(p);
         accept(p, T_STR);
     }
-    while at_checkfree(p) || at_trusted(p) { advance(p); }
-    if accept(p, T_EXPORT) { accept(p, T_STR); }
+    while at_checkfree(p) || at_trusted(p) {
+        advance(p);
+    }
+    if accept(p, T_EXPORT) {
+        accept(p, T_STR);
+    }
     if accept(p, T_EXTERN) {
         external = true;
         accept(p, T_STR);
     }
-    while at_checkfree(p) || at_trusted(p) { advance(p); }
+    while at_checkfree(p) || at_trusted(p) {
+        advance(p);
+    }
     accept(p, T_SIMD);
-    if at_inline(p) { advance(p); }
+    if at_inline(p) {
+        advance(p);
+    }
     accept(p, T_RECURSIVE);
     let iscoro = at_coro(p);
-    if iscoro || at_pure(p) { advance(p); }
-    if !accept(p, T_THREAD_FN) { expect(p, T_FN, "function declaration"); }
-    let named = if nested { name(p, "function declaration"); last_token(p) }
-                else { decl_name(p, "function declaration") };
-    let d = add_decl(p, D_FUNCTION, first, named);
+    if iscoro || at_pure(p) {
+        advance(p);
+    }
+    if !accept(p, T_THREAD_FN) {
+        expect(p, T_FN, "function declaration");
+    }
+    let named = if nested {
+        name(p, "function declaration");
+        last_token(p)
+    }
+    else {
+        decl_name(p, "function declaration")
+    };
+    let d = add_decl(
+        p,
+        D_FUNCTION,
+        first,
+        named
+    );
     let parent = p.parent;
     p.parent = d as i32;
     generics(p);
@@ -1295,10 +1744,14 @@ recursive fn parse_fn(p: Parser&, nested: bool, isextern: bool) {
         accept(p, T_VAR);
         name(p, "parameter list");
         if accept(p, T_COLON) {
-            if at_word(p, "distinct") && starts_type(ahead(p, 1)) { advance(p); }
+            if at_word(p, "distinct") && starts_type(ahead(p, 1)) {
+                advance(p);
+            }
             parse_type(p);
         }
-        if accept(p, T_ASSIGN) { parse_expr(p); }
+        if accept(p, T_ASSIGN) {
+            parse_expr(p);
+        }
         if !accept(p, T_COMMA) { break; }
     }
     expect(p, T_RPAREN, "function declaration");
@@ -1309,12 +1762,20 @@ recursive fn parse_fn(p: Parser&, nested: bool, isextern: bool) {
         }
     }
     if iscoro {
-        if at_word(p, "yield") { advance(p); parse_type(p); }
-        if at_word(p, "resume") { advance(p); parse_type(p); }
+        if at_word(p, "yield") {
+            advance(p);
+            parse_type(p);
+        }
+        if at_word(p, "resume") {
+            advance(p);
+            parse_type(p);
+        }
     }
     end_header(p, d);
     if external {
-        if accept(p, T_ASSIGN) { expect(p, T_STR, "an extern fn's symbol"); }
+        if accept(p, T_ASSIGN) {
+            expect(p, T_STR, "an extern fn's symbol");
+        }
         expect(p, T_SEMI, "extern declaration");
     } else {
         // A function nested in a `coro fn` counts as part of it.
@@ -1329,15 +1790,30 @@ recursive fn parse_fn(p: Parser&, nested: bool, isextern: bool) {
 
 fn declaration(p: Parser&) {
     let first = p.at;
-    if at_word(p, "root") && ahead(p, 1) == T_STRUCT { parse_struct(p); return; }
-    if at_modifier(p) { parse_fn(p, false, false); return; }
+    if at_word(p, "root") && ahead(p, 1) == T_STRUCT {
+        parse_struct(p);
+        return;
+    }
+    if at_modifier(p) {
+        parse_fn(p, false, false);
+        return;
+    }
     match tok(p) {
         T_NAMESPACE => {
             advance(p);
             name(p, "namespace declaration");
             let named = last_token(p);
-            if accept(p, T_ASSIGN) { name(p, "namespace alias"); }
-            else { add_decl(p, D_NAMESPACE, first, named); }
+            if accept(p, T_ASSIGN) {
+                name(p, "namespace alias");
+            }
+            else {
+                add_decl(
+                    p,
+                    D_NAMESPACE,
+                    first,
+                    named
+                );
+            }
             expect(p, T_SEMI, "namespace declaration");
         },
         T_IMPORT => {
@@ -1345,8 +1821,15 @@ fn declaration(p: Parser&) {
             accept(p, T_DOT);
             let named = p.at;
             name(p, "import");
-            while accept(p, T_DOT) { name(p, "import"); }
-            let d = add_decl(p, D_IMPORT, first, named);
+            while accept(p, T_DOT) {
+                name(p, "import");
+            }
+            let d = add_decl(
+                p,
+                D_IMPORT,
+                first,
+                named
+            );
             end_header(p, d);
             if at_word(p, "from") {
                 advance(p);
@@ -1360,7 +1843,12 @@ fn declaration(p: Parser&) {
         T_TYPE => {
             advance(p);
             let named = decl_name(p, "type alias");
-            let d = add_decl(p, D_ALIAS, first, named);
+            let d = add_decl(
+                p,
+                D_ALIAS,
+                first,
+                named
+            );
             expect(p, T_ASSIGN, "type alias");
             parse_type(p);
             end_header(p, d);
@@ -1369,9 +1857,16 @@ fn declaration(p: Parser&) {
         },
         T_EXTERN => {
             let i = if ahead(p, 1) == T_STR { 2 } else { 1 };
-            if ahead(p, i) != T_LCURLY { parse_fn(p, false, false); return; }
-            for _i in 0..i + 1 { advance(p); }
-            while tok(p) != T_RCURLY && !p.failed { parse_fn(p, false, true); }
+            if ahead(p, i) != T_LCURLY {
+                parse_fn(p, false, false);
+                return;
+            }
+            for _i in 0..i + 1 {
+                advance(p);
+            }
+            while tok(p) != T_RCURLY && !p.failed {
+                parse_fn(p, false, true);
+            }
             expect(p, T_RCURLY, "extern block");
         },
         T_RECURSIVE, T_FN, T_THREAD_FN, T_EXPORT, T_SIMD => parse_fn(p, false, false),
@@ -1385,10 +1880,18 @@ fn declaration(p: Parser&) {
 
 // Parses the lexed text: fills `t`, sets the tokens' roles, and adds what is
 // wrong to the diagnostics.
-fn parse(src: const u8[:], l: Lexed&, t: Tree&) {
+fn parse(
+    src: const u8[:],
+    l: Lexed&,
+    t: Tree&
+) {
     t.roles.clear();
     t.decls.clear();
-    var p = Parser { l: l, src: src, t: t };
+    var p = Parser {
+        l: l,
+        src: src,
+        t: t
+    };
     while tok(p) != T_EOF && !p.ended {
         let first = p.at;
         p.parent = -1;
@@ -1400,10 +1903,14 @@ fn parse(src: const u8[:], l: Lexed&, t: Tree&) {
         p.onspine = false;
         p.blockend = false;
         declaration(p);
-        if p.failed { resync(p, true, first); }
+        if p.failed {
+            resync(p, true, first);
+        }
     }
     for r in t.roles {
         l.toks[r.tok].roles |= r.role;
-        if r.role == R_ANGLE_CLOSE { l.toks[r.tok].closes++; }
+        if r.role == R_ANGLE_CLOSE {
+            l.toks[r.tok].closes++;
+        }
     }
 }
