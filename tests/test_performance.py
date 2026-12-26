@@ -92,6 +92,55 @@ class Performance(unittest.TestCase):
                                   ' print(a,b); } fn main() { f("a","b"); }')
             self.assertEqual(self.rows(self.entry, 0, "--advice"), [], second)
 
+    def test_nested_positions(self):
+        for body in [
+            'if yes { for i in n { print(words(s).len); } }',
+            'if yes { print(n); } else { print(words(s).len); }',
+            'match n { 1 => print(words(s).len), _ => print(n) };',
+            'while yes { print(words(s).len); break; }',
+            'loop { print(words(s).len); break; }',
+            'let k = if yes { words(s).len } else { n }; print(k);',
+            'var k = n; k = 1 + words(s).len; print(k);',
+            'if yes && words(s).len > n { print(s); }',
+            'if words(s).len > n { print(s); }',
+            'for i in 1 { print(words(s).len); }',
+            'print(words(s).len);',
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text('import std; fn f(s: const u8[:], yes: bool, n: i64) { ' + body +
+                                      ' } fn main() { f("ab",true,1); f("cd",false,2); }')
+                row, = self.rows(self.entry, 0, "--advice")
+                self.assertEqual(row["rule"], "word-count")
+                self.assertEqual(row["range"]["start"]["character"], self.entry.read_text().index("words"))
+
+    def test_dead_control_flow(self):
+        for body in [
+            'if false { SITE }', 'if true { print(n); } else { SITE }',
+            'if !true { SITE }', 'if OFF { SITE }', 'let off = false; if off { SITE }',
+            'if 2 * 3 > 9 { SITE }', 'if yes && false { SITE }',
+            'if false && words(s).len > n { print(s); }',
+            'if true || words(s).len > n { print(s); }',
+            'if true { return; } SITE',
+            'while false { SITE }', 'for i in 0 { SITE }', 'for i in (4 - 4) { SITE }',
+            'for i in 1..1 { SITE }', 'for i in n..n { SITE }', 'for x in "" { SITE }',
+            'match 3 { 0 => print(words(s).len), _ => print(n) };',
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text('import std; const OFF = false; fn f(s: const u8[:], yes: bool, n: i64) { ' +
+                                      body.replace("SITE", "print(words(s).len);") +
+                                      ' } fn main() { f("ab",true,1); }')
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_nested_fix_stays_local(self):
+        self.entry.write_text('import std; fn f(s: const u8[:], t: const u8[:], n: i64) { '
+                              'for i in n { if i != 0 { let x = find(s,t); let y = find(s,t); print(x,y); } } '
+                              '} fn main() { f("abc","c",2); }')
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(row["rule"], "duplicate-scan")
+        self.assertEqual(row["fix"]["newText"], "x")
+        self.entry.write_bytes(edit(self.entry.read_bytes(), [row["fix"]]))
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

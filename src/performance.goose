@@ -1,94 +1,4 @@
-// Performance contracts for the pinned Wasm lowering. Work on checked
-// symbols, after lifetimes. These findings never enter the editor's rows.
-import std;
-import lsp.analysis;
-import lsp.lookup;
-
-const PERF_STD: const u8[:] = embed_file("../build/lint-std.txt");
-
-struct LintRow {
-    d: Diagnostic,
-    rule: const u8[:] = "",
-    detail: const u8[:] = "",
-    advice: bool = false,
-    reuse: i64 = -1,
-}
-
-fn perf_note(
-    p: const Program&,
-    rows: LintRow[>..]&,
-    at: i64,
-    rule: const u8[:],
-    detail: const u8[:],
-    advice: bool = true,
-    reuse: i64 = -1,
-    last: i64 = -1
-) {
-    let t = p.tokens[at];
-    let d = Diagnostic {
-        source: t.source,
-        start: t.start,
-        end: if last >= 0 { p.tokens[last].end } else { t.end },
-        severity: 0
-    };
-    rows.push(LintRow {
-        d: d,
-        rule: rule,
-        detail: detail,
-        advice: advice,
-        reuse: reuse
-    });
-}
-
-// Calls name their specialization. Reject indirect calls, dispatch, default
-// arguments with synthetic sites, and same-spelled user functions.
-fn perf_call(p: const Program&, id: i64) -> bool {
-    if id < 0 { return false; }
-    let n = p.nodes[id];
-    return n.kind == N_CALL &&
-        n.symbol >= 0 &&
-        n.token >= 0 &&
-        n.first >= 0 &&
-        n.third < 0 &&
-        (n.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) == (F_CHECKED | F_REACHABLE);
-}
-
-fn perf_builtin(
-    p: const Program&,
-    id: i64,
-    index: i64
-) -> bool {
-    if !perf_call(p, id) { return false; }
-    let s = p.symbols[p.nodes[id].symbol];
-    return (s.flags & S_BUILTIN) != 0 && s.index == index;
-}
-
-fn perf_std(
-    p: const Program&,
-    lib: i64,
-    id: i64
-) -> const u8[:] {
-    if lib < 0 || !perf_call(p, id) { return ""; }
-    let s = p.symbols[p.nodes[id].symbol];
-    if s.node < 0 ||
-        (s.flags & (S_BUILTIN | S_FUNCTION | S_EXTERN)) != S_FUNCTION { return ""; }
-    let fn_node = p.nodes[s.node];
-    if fn_node.kind != N_FUNCTION ||
-        fn_node.token < 0 ||
-        p.tokens[fn_node.token].source != lib { return ""; }
-    return token_text(p, fn_node.token);
-}
-
-fn perf_grow(p: const Program&, ty: i64) -> bool {
-    if ty < 0 { return false; }
-    let t = p.types[ty];
-    return t.kind == TY_ARRAY &&
-        t.array_kind == A_GROW &&
-        t.storage == 0 &&
-        !t.holds_linear &&
-        t.element >= TYPE_I8 &&
-        t.element <= TYPE_F64;
-}
+import performance.flow;
 
 // Exactly two direct parameters of this function. Byte slices are views,
 // never owned array copies. No effectful argument, callback, capture, global,
@@ -512,8 +422,12 @@ fn perf_expression(
     }
 }
 
+// A checked node may appear under a compile-time branch, a zero-trip
+// loop, or in a specialization sharing tokens with other instantiations.
+// Follow child roles, not arbitrary graph edges (especially not 'next'
+// on an expression). A bit per node also bounds reuse of shared subtrees.
 fn performance_checks(
-    p: const Program&,
+    p: Program&,
     scopes: const Scopes&,
     advice: bool,
     rows: LintRow[>..]&
@@ -525,9 +439,10 @@ fn performance_checks(
             break;
         }
     }
-    // Skip repeated instantiations: an edit affects every use of its tokens.
     var seen: u8[>..] = [];
     seen.resize(p.tokens.len, 0);
+    var walked: bool[>..] = [];
+    walked.resize(p.nodes.len, false);
     var single_thread = !p.has_unsafe_ref_cast;
     for n in p.nodes {
         if n.kind == N_FUNCTION &&
@@ -540,15 +455,15 @@ fn performance_checks(
                     n.kind == N_CALL ||
                     n.kind == N_FOR ||
                     n.kind == N_WHILE ||
-                    n.kind == N_BINARY) {
+                    n.kind == N_BINARY ||
+                    n.kind == N_INDEX) {
             if seen[n.token] < 2 {
                 seen[n.token]++;
             }
         }
     }
-    // F_REACHABLE on an expression alone is insufficient: even "if false"
-    // can contain checked calls. Stay at the top level of live bodies and
-    // follow only the explicit, unconditional expression positions below.
+    var c = Checker {};
+    var work: PerfStep[>..] = [];
     for sym, sid in p.symbols {
         let owner = sym.node;
         if (sym.flags & S_FUNCTION) == 0 || owner < 0 { continue; }
@@ -557,26 +472,42 @@ fn performance_checks(
             f.kind != N_FUNCTION ||
             f.right < 0 ||
             library_node(p, owner) ||
-            (f.flags & (F_CHECKED | F_REACHABLE | F_CORO | F_GENERIC | F_TRUSTED | F_CHECKFREE)) != (F_CHECKED | F_REACHABLE) {
+            (f.flags & (F_CHECKED | F_REACHABLE | F_CORO | F_GENERIC | F_TRUSTED | F_CHECKFREE | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) {
             continue;
         }
         let origin = node_origin(p, owner);
         if origin >= 0 && p.nodes[origin].third >= 0 { continue; }
-        var stmt = p.nodes[f.right].first;
-        while stmt >= 0 {
-            let n = p.nodes[stmt];
-            let id = stmt;
-            stmt = n.next;
-            if n.kind == N_RETURN {
-                stmt = -1;
-            }
-            if n.token < 0 ||
+        work.push(PerfStep {
+            id: f.right,
+            parent: owner,
+            repeated: false
+        });
+        while work.len > 0 {
+            let step = work.pop();
+            let id = step.id;
+            let n = p.nodes[id];
+            if walked[id] ||
+                n.token < 0 ||
                 n.scope < 0 ||
                 n.scope >= scopes.functions.len ||
                 scopes.functions[n.scope] != owner ||
-                (n.flags & (F_CHECKED | F_SYNTHETIC)) != F_CHECKED { continue; }
-            if n.kind == N_VARIABLE && seen[n.token] == 1 {
-                if single_thread {
+                (n.flags & (F_CHECKED | F_SYNTHETIC | F_LINEAR_MOVE | F_DISPATCH)) != F_CHECKED {
+                continue;
+            }
+            walked[id] = true;
+            if n.kind != N_VARIABLE &&
+                n.kind != N_RETURN &&
+                (n.flags & F_REACHABLE) == 0 { continue; }
+            if n.kind == N_VARIABLE && (n.flags & F_CONST) != 0 { continue; }
+            var visits = 2;
+            if n.kind == N_FOR {
+                visits = perf_trips(p, c, n.left);
+            }
+            if n.kind == N_WHILE && perf_truth(p, c, n.left) == 0 {
+                visits = 0;
+            }
+            if seen[n.token] == 1 {
+                if n.kind == N_VARIABLE && single_thread {
                     if n.next >= 0 &&
                         p.nodes[n.next].token >= 0 &&
                         seen[p.nodes[n.next].token] == 1 {
@@ -597,18 +528,17 @@ fn performance_checks(
                             rows
                         );
                     }
-                }
-                perf_expression(
-                    p,
-                    lib,
-                    owner,
-                    n.right,
-                    single_thread,
-                    advice,
-                    rows
-                );
-            } else if n.kind == N_CALL || n.kind == N_RETURN {
-                if n.kind == N_CALL {
+                } else if advice &&
+                    visits > 1 &&
+                    (n.kind == N_FOR ||
+                            n.kind == N_WHILE) {
+                    perf_loop(
+                        p,
+                        lib,
+                        id,
+                        rows
+                    );
+                } else if n.kind == N_CALL || n.kind == N_INDEX || n.kind == N_BINARY {
                     perf_expression(
                         p,
                         lib,
@@ -619,33 +549,14 @@ fn performance_checks(
                         rows
                     );
                 }
-                if n.kind == N_RETURN || perf_builtin(p, id, 0) {
-                    var arg = n.first;
-                    while arg >= 0 {
-                        perf_expression(
-                            p,
-                            lib,
-                            owner,
-                            arg,
-                            single_thread,
-                            advice,
-                            rows
-                        );
-                        arg = p.nodes[arg].next;
-                    }
-                }
-            } else if advice &&
-                (n.kind == N_FOR ||
-                        n.kind == N_WHILE) &&
-                seen[n.token] == 1 &&
-                (n.flags & F_REACHABLE) != 0 {
-                perf_loop(
-                    p,
-                    lib,
-                    id,
-                    rows
-                );
             }
+            perf_children(
+                p,
+                c,
+                step,
+                work,
+                visits
+            );
         }
     }
 }
