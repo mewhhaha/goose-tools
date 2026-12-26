@@ -48,6 +48,11 @@ else
     echo "$wtime_bin_sha  $wtime_bin" | sha256sum --check --status
 fi
 
+if [[ ${1-} == --debug ]]; then
+    GOOSEW="$goosew_bin" WTIME_AOT="$wtime_bin" bash debug/bootstrap.sh "$stage"
+    exit 0
+fi
+
 ./frontend.sh
 
 # The front end's tables outgrow the default 64 MiB a stack on programs of

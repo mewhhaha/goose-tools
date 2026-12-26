@@ -7,3 +7,9 @@
 - `src/frontend/`, which `frontend.sh` fetches and edits at build time, is the front end of
   [goose-to-wasm](https://github.com/mewhhaha/goose-to-wasm) v2026.6-29. MIT, in `licenses/goose-to-wasm-MIT`.
 - The build puts that release's standard library in `build/stdlib`.
+- The optional `./build.sh --debug` builds an additional compiler and standard library from
+  [goose-to-wasm](https://github.com/mewhhaha/goose-to-wasm/tree/ec8a43882434991e9ab712bbdcedae3c44c1c191).
+  MIT, in `licenses/goose-to-wasm-MIT`.
+- The optional debugger embeds the decoded interpreter and replay host from
+  [wtime](https://github.com/mewhhaha/wtime/tree/a0ab5141045260caccb9cebdc090f9558d11631d).
+  Used under MIT, in `licenses/wtime-MIT`. Both source revisions are pinned in `debug/bootstrap.sh`.

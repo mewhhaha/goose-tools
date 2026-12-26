@@ -1,3 +1,4 @@
 build/
 src/frontend/
 __pycache__/
+*.gtrace
