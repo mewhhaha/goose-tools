@@ -168,6 +168,18 @@ class Performance(unittest.TestCase):
             ("front-insertion", "insert_at"), ("front-removal", "remove_at"),
         ])
 
+    def test_materials(self):
+        self.catalogue("materials", [
+            ("append-copy", "copy"), ("copy-index", "copy"), ("copy-search", "copy"),
+            ("copy-iteration", "copy"), ("word-first", "words"), ("filter-count", "filter"),
+            ("count-existence", "count"), ("filter-iteration", "filter"), ("filter-first", "filter"),
+            ("nested-concat", "concat"), ("concat-index", "concat"), ("concat-iteration", "concat"),
+            ("concat-reduction", "concat"), ("copy-reduction", "copy"), ("append-str", "str"),
+            ("print-str", "str"), ("nested-format", "str"), ("copy-slice-length", "copy"),
+            ("count-all", "count"), ("filter-reduction", "filter"), ("concat-search", "concat"),
+            ("print-copy", "copy"), ("print-concat", "concat"), ("append-filter", "filter"),
+        ])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

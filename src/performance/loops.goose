@@ -71,33 +71,12 @@ fn perf_indexed_push(
 
 fn perf_loop(
     p: const Program&,
-    lib: i64,
     loop_id: i64,
     rows: LintRow[>..]&
 ) {
     let n = p.nodes[loop_id];
     if n.right < 0 || n.left < 0 { return; }
     let seq = p.nodes[n.left];
-    if n.kind == N_FOR {
-        let name = perf_std(p, lib, n.left);
-        if name == "split" {
-            perf_note(
-                p,
-                rows,
-                seq.token,
-                "split-iteration",
-                "split builds the entire array of views before iteration. Consider each_split if the body cannot change input, separator or control flow."
-            );
-        } else if name == "words" {
-            perf_note(
-                p,
-                rows,
-                seq.token,
-                "word-iteration",
-                "words stores all word views before iteration. Consider each_word if input stays stable and control flow permits streaming."
-            );
-        }
-    }
     let body = p.nodes[n.right];
     if body.kind != N_BLOCK ||
         body.first < 0 ||

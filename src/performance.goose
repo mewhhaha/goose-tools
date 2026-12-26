@@ -1,5 +1,6 @@
 import performance.loops;
 import performance.builders;
+import performance.materials;
 
 // Exactly two direct parameters of this function. Byte slices are views,
 // never owned array copies. No effectful argument, callback, capture, global,
@@ -148,52 +149,6 @@ fn perf_trim(
     );
 }
 
-fn perf_length(
-    p: const Program&,
-    lib: i64,
-    id: i64,
-    rows: LintRow[>..]&
-) {
-    if !perf_builtin(p, id, 21) { return; }
-    let child = p.nodes[id].first;
-    if !perf_call(p, child) { return; }
-    let n = p.nodes[child];
-    let name = perf_std(p, lib, child);
-    if name == "split" {
-        perf_note(
-            p,
-            rows,
-            n.token,
-            "split-count",
-            "split builds a growable array of views just to read its length. Consider counting with each_split, including empty fields."
-        );
-    } else if name == "words" {
-        perf_note(
-            p,
-            rows,
-            n.token,
-            "word-count",
-            "words builds a growable array of views just to read its length. Consider counting with each_word."
-        );
-    } else if name == "concat" && perf_grow(p, n.type_id) {
-        perf_note(
-            p,
-            rows,
-            n.token,
-            "concat-length",
-            "concat appends both inputs to a temporary array before len. Consider checked length addition if evaluation order, size limits and allocation failures permit."
-        );
-    } else if perf_builtin(p, child, 15) && perf_grow(p, n.type_id) {
-        perf_note(
-            p,
-            rows,
-            n.token,
-            "copy-length",
-            "copy constructs a separate growable array before len. Consider reading the original length if the copy and its possible failures are unnecessary."
-        );
-    }
-}
-
 fn perf_accumulate(
     p: const Program&,
     lib: i64,
@@ -241,73 +196,49 @@ fn perf_expression(
     p: const Program&,
     lib: i64,
     owner: i64,
-    id: i64,
+    step: PerfStep,
     single_thread: bool,
     advice: bool,
     rows: LintRow[>..]&
 ) {
-    if id < 0 { return; }
-    let n = p.nodes[id];
-    if (n.flags & (F_CHECKED | F_REACHABLE | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) {
-        return;
-    }
+    let n = p.nodes[step.id];
     if n.kind == N_CALL {
         if single_thread {
             perf_trim(
                 p,
                 lib,
-                id,
+                step.id,
                 rows
             );
         }
-        if !advice { return; }
-        perf_length(
-            p,
-            lib,
-            id,
-            rows
-        );
-        if perf_builtin(p, id, 25) {
-            let src = p.nodes[n.first].next;
-            if perf_std(p, lib, src) == "concat" && perf_grow(p, p.nodes[src].type_id) {
-                perf_note(
-                    p,
-                    rows,
-                    p.nodes[src].token,
-                    "append-concat",
-                    "concat builds a temporary array that append copies again. Consider two appends only if the destination cannot alias either input and evaluation and failure order permit."
-                );
-            }
-        }
-    } else if advice &&
-        n.right >= 0 &&
-        p.nodes[n.right].kind == N_INTEGER &&
-        p.nodes[n.right].integer == 0 {
-        if n.kind == N_BINARY &&
-            (n.integer == T_EQ ||
-                    n.integer == T_NEQ) &&
-            perf_std(p, lib, n.left) == "find" && perf_scan(
+        if advice {
+            perf_material(
                 p,
                 lib,
-                n.left,
-                owner
-            ) {
-            perf_note(
-                p,
-                rows,
-                p.nodes[n.left].token,
-                "prefix-search",
-                "find can search beyond offset zero but the comparison only tests zero. Consider starts_with (negated for !=) after checking overloads and input limits."
-            );
-        } else if n.kind == N_INDEX && perf_std(p, lib, n.left) == "split" {
-            perf_note(
-                p,
-                rows,
-                p.nodes[n.left].token,
-                "split-first",
-                "split materializes every field before selecting index zero. Consider the first result of split_once if view lifetimes and allocation failure behavior permit."
+                step,
+                rows
             );
         }
+    } else if advice &&
+        n.kind == N_BINARY &&
+        (n.integer == T_EQ ||
+                n.integer == T_NEQ) &&
+        n.right >= 0 &&
+        p.nodes[n.right].kind == N_INTEGER &&
+        p.nodes[n.right].integer == 0 &&
+        perf_std(p, lib, n.left) == "find" && perf_scan(
+            p,
+            lib,
+            n.left,
+            owner
+        ) {
+        perf_note(
+            p,
+            rows,
+            p.nodes[n.left].token,
+            "prefix-search",
+            "find can search beyond offset zero but the comparison only tests zero. Consider starts_with (negated for !=) after checking overloads and input limits."
+        );
     }
 }
 
@@ -436,16 +367,15 @@ fn performance_checks(
                             n.kind == N_WHILE) {
                     perf_loop(
                         p,
-                        lib,
                         id,
                         rows
                     );
-                } else if n.kind == N_CALL || n.kind == N_INDEX || n.kind == N_BINARY {
+                } else if n.kind == N_CALL || n.kind == N_BINARY {
                     perf_expression(
                         p,
                         lib,
                         owner,
-                        id,
+                        step,
                         single_thread,
                         advice,
                         rows
