@@ -2,12 +2,17 @@
 // Reuse and negate a scalar, splice original tokens or print a proven bulk operation.
 import performance.bounded;
 import performance.invariants;
+import performance.shifts;
 
 fn perf_replacement(
     p: const Program&,
     row: LintRow,
     out: u8[>..]&
 ) {
+    if row.rule == "shift-left" {
+        perf_shift_replacement(p, row, out);
+        return;
+    }
     if row.rule == "invariant-value" || row.rule == "invariant-guard" {
         perf_invariant_replacement(p, row, out);
         return;

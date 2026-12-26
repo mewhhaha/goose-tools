@@ -131,8 +131,8 @@ def main():
                 # particular fixture. Manual alternatives can trade costs.
                 if rule in ("drain-loop", "bounded-truncate"):
                     assert changed["loop"] < before["loop"], (name, opt, before, changed)
-                elif rule in ("resize-zero", "guarded-pop", "bounded-fill", "bounded-append"):
-                    if rule == "bounded-append":
+                elif rule in ("resize-zero", "guarded-pop", "bounded-fill", "bounded-append", "shift-left"):
+                    if rule in ("bounded-append", "shift-left"):
                         assert changed["loop"] < before["loop"], (name, opt, before, changed)
                         assert changed["copyBytes"] > before["copyBytes"], (name, opt, before, changed)
                     assert changed["branches"] < before["branches"], (name, opt, before, changed)

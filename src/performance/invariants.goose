@@ -2,11 +2,11 @@
 // the one scalar update. A literal positive count makes the first execution
 // unconditional. Moving that execution must not change its inputs or bind a
 // new name anywhere outside the replacement block.
-import performance.facts;
+import performance.flow;
 
 fn perf_fixed_trip(p: const Program&, loop_id: i64) -> bool {
     if loop_id < 0 { return false; }
-    let n = p.nodes[loop_id];
+    let n = p.nodes[perf_statement(p, loop_id)];
     if n.kind != N_FOR || n.left < 0 { return false; }
     let count = p.nodes[n.left];
     return count.kind == N_INTEGER &&

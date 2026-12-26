@@ -345,14 +345,15 @@ fn perf_guarded_update(
         (condition.integer == T_EQ || condition.integer == T_NEQ) &&
         perf_number(p, condition.right, 0) { return; }
     let at = p.nodes[call].token;
-    if fixed && perf_invariant(
-        p,
-        decl.next,
-        call,
-        name,
-        true,
-        rows
-    ) { return; }
+    if fixed &&
+        perf_invariant(
+            p,
+            perf_statement(p, decl.next),
+            call,
+            name,
+            true,
+            rows
+        ) { return; }
     if !advice { return; }
     if compared {
         perf_note(
@@ -432,7 +433,7 @@ fn perf_accumulate(
         p.nodes[decl.right].kind != N_INTEGER ||
         p.symbols[decl.symbol].flags != S_MUTABLE ||
         (decl.flags & (F_REFERENCE | F_REUSABLE)) != 0 { return; }
-    let n = p.nodes[decl.next];
+    let n = p.nodes[perf_statement(p, decl.next)];
     if n.kind != N_FOR ||
         n.first < 0 ||
         n.left < 0 ||
@@ -507,14 +508,15 @@ fn perf_accumulate(
         part,
         owner
     );
-    if fixed && perf_invariant(
-        p,
-        decl.next,
-        part,
-        name,
-        false,
-        rows
-    ) { return; }
+    if fixed &&
+        perf_invariant(
+            p,
+            perf_statement(p, decl.next),
+            part,
+            name,
+            false,
+            rows
+        ) { return; }
     if !advice { return; }
     let at = p.nodes[part].token;
     if name == "hash" {

@@ -99,6 +99,7 @@ recursive fn perf_cursor_path(
     var at = first;
     var room = available;
     while at != stop {
+        if stop >= 0 && perf_statement(p, at) == stop { return true; }
         if at < 0 || fuel <= 0 { return false; }
         fuel--;
         let n = p.nodes[at];

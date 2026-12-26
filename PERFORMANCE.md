@@ -11,8 +11,8 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 25 warnings below affect the exit
-status. The 89 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+A type or lifetime error suppresses the performance pass. The 26 warnings below affect the exit
+status. The 90 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -48,6 +48,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
 | `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
+| `shift-left` | A forward loop copies an integer sequence to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
 | `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
 | `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
@@ -225,6 +226,25 @@ alias, negative seed or exhausted analysis budget blocks the edit. The original 
 in place with its reads and traps. A possibly negative limit could make the old loop pop an
 empty buffer, so it remains ineligible.
 
+### Overlap-safe left shifts
+
+`for i in 1..a.len { a[i - 1] = a[i]; }` becomes
+`if a.len > 1 { a[..a.len - 1].move_from(a[1..]); }`. Both versions keep the length
+and final element unchanged. The guard avoids constructing slices on short inputs.
+
+For an original forward range from `s` to the length and displacement `d`, require
+`1 <= d <= s` and equal plain integer storage at the same checked receiver path. Earlier
+writes are strictly below every later read. The destination starts at `s - d` and ends at
+`a.len - d`. Both views have `a.len - s` elements. The other accepted form counts to
+`a.len - d` and reads `a[i + d]`. A nonpositive signed bound gives zero iterations.
+Only small positive integer literals up to 2,147,483,647 qualify. The pinned array member
+builtin takes priority over user functions and lowers to overlap-safe `memory.copy`. The
+compiler's `cg_bulk_loop` requires direct counter indices and misses these displaced indices.
+
+The opposite loop `a[i] = a[i - 1]` propagates earlier writes. Different receivers may
+alias, a variable starting offset can be negative and a mismatched shift can trap.
+None of these cases gets a replacement.
+
 ## Opt-in suggestions
 
 ### Work repeated inside loops
@@ -240,6 +260,7 @@ empty buffer, so it remains ineligible.
 | `front-insertion` | `insert_at` at zero can move the suffix each time. Consider a reversed batch. |
 | `front-removal` | `remove_at` at zero shifts remaining elements. Consider a head cursor or queue. |
 | `pop-loop` | A counted loop discards one pop each time. Consider `pop_n` for valid counts. |
+| `offset-shift` | A suffix shifts down starting at a variable offset. Check bounds and addition overflow before considering `move_from`. |
 | `truncate-loop` | A loop tests length and discards individual pops down to a separate bound. Consider a guarded `pop_n` after validating the threshold. |
 
 The query rules accept a count, a half-open range with a parameter end, or by-value iteration over
@@ -391,6 +412,8 @@ dead branches, short-circuited operands and empty loops. For a check-only progra
 uses the checker's reachable declarations. It cannot prove arbitrary reachability, alias disjointness
 or purity. It can miss indirect calls, closures, dispatch, generic specializations, other library
 versions, complicated control flow and user-defined equivalents. These are deliberate limits.
+The unsafe reference veto is program-wide. In this compiler even printing an i64 slice
+can enable it through a generated renderer, suppressing otherwise eligible edits.
 Unexpected or unverified library contents disable the corresponding library-specific checks.
 
 On Linux x86-64, run from the repository root.

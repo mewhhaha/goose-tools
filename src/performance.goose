@@ -2,6 +2,7 @@ import performance.loops;
 import performance.evidence;
 import performance.shrink;
 import performance.bounded;
+import performance.shifts;
 import performance.builders;
 import performance.materials;
 import performance.dictionaries;
@@ -170,6 +171,11 @@ fn performance_checks(
                 p.nodes[n.first].kind == N_CALL {
                 let name = perf_std(p, lib, id);
                 possible = name == "trim" || name == "trim_start" || name == "trim_end";
+            } else if n.kind == N_FOR &&
+                perf_shift_candidate(p, n) &&
+                n.token >= 0 &&
+                !p.sources[p.tokens[n.token].source].library {
+                possible = true;
             } else if n.kind == N_VARIABLE && lib >= 0 && perf_fixed_trip(p, n.next) {
                 possible = true;
             } else if n.kind == N_VARIABLE &&
@@ -320,7 +326,12 @@ fn performance_checks(
                         reduced = perf_shrink(p, step, rows);
                     }
                     if n.kind == N_FOR && visits > 1 {
-                        reduced = perf_bounded(p, step, rows);
+                        reduced = perf_bounded(p, step, rows) || perf_shift(
+                            p,
+                            id,
+                            advice,
+                            rows
+                        );
                     }
                     if n.kind == N_WHILE {
                         reduced = perf_drain(p, step, rows);

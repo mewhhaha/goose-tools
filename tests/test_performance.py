@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (25, 89, 25, 60))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (26, 90, 26, 66))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -843,6 +843,61 @@ class Performance(unittest.TestCase):
 
     def test_encoded_bytes(self):
         self.catalogue("encoding", [("byte-pushes", "push")] * 3)
+
+    def test_forward_moves(self):
+        path = COSTS.with_name("shifts.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual(self.rows(path, 1, "--no-fixes"), [{k:v for k,v in r.items() if k != "fix"} for r in rows])
+        self.assertEqual([r["rule"] for r in rows], ["shift-left"] * 6)
+        self.assertEqual([r["evidence"]["receiver"] for r in rows], ["a", "a", "a", "s", "b.units", "buf"])
+        self.assertEqual([r["evidence"]["elementBytes"] for r in rows], [1, 1, 1, 1, 2, 1])
+        self.assertEqual([before[slice(*span(before, r["evidence"]["range"]))] for r in rows],
+                         [b"1", b"3", b"2", b"2", b"1", b"2"])
+        self.assertEqual(rows[2]["fix"]["newText"], "if a.len > 4 {\n        a[2..a.len - 2].move_from(a[4..]);\n    }")
+        self.assertEqual(rows[3]["fix"]["newText"], "if s.len > 2 {\n        s[..s.len - 2].move_from(s[2..]);\n    }")
+        self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
+        suffix, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(suffix["rule"], "offset-shift")
+        self.assertNotIn("fix", suffix)
+
+    def test_shift_range_and_order(self):
+        for body in [
+            "for i in 1..a.len {a[i]=a[i-1];}",
+            "for i in 1..a.len {a[i-2]=a[i];}",
+            "for i in 0..a.len {a[i-1]=a[i];}",
+            "for i in a.len-1 {a[i]=a[i+2];}",
+            "for i in a.len-3 {a[i]=a[i+2];}",
+            "for i in 1..a.len {a[i-1]=a[i];break;}",
+            "for i in 1..a.len {a[i-1]=a[i]; // comment\n}",
+            "for i in 1..a.len {a[i-1]=a[i];print(i);}",
+            "for i in 1..a.len {a[i-1]=a[i-k];}",
+            "for i in 1..a.len {a[i-1]=a[i] as! i64;}",
+            "for i in k+2..a.len {a[i-1]=a[i];}",
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text("fn f(a:i64[:], k:i64){" + body + "}"
+                                      "fn main(){var x:i64[>..] = [];x.resize(20,1);f(x[..],1);print(x);}")
+                self.assertEqual(self.rows(self.entry, 0, "--advice", "--performance-only"), [])
+
+    def test_slice_rendering_veto(self):
+        # The pinned generic renderer can introduce an unsafe ref cast
+        # even when one isn't spelled in the application. Keep the veto.
+        program = ("fn left(a:i64[:]){for i in 1..a.len {a[i-1]=a[i];} OBSERVE }"
+                   "fn main(){var v:i64[>..] = []; v.resize(16, 8); left(v[..]);print(v.len);}")
+        self.entry.write_text(program.replace("OBSERVE", "for value in a { print(value); }"))
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(row["rule"], "shift-left")
+        self.entry.write_text(program.replace("OBSERVE", "print(a);"))
+        self.assertEqual(self.rows(self.entry, 0), [])
+
+    def test_tail_loop_statement_context(self):
+        self.entry.write_text("fn shrink(a:u8[>..]&){while a.len>2 {a.pop();}}"
+                              "fn main(){var a:u8[>..] = []; a.resize(10,1);shrink(a);print(a);}")
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(row["rule"], "bounded-truncate")
+        self.assertEqual(row["fix"]["newText"], "if a.len>2 {a.resize(2);}")
 
     def test_truncate_proofs(self):
         path = COSTS.with_name("cursor.goose")

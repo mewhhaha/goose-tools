@@ -13,7 +13,7 @@ from test_performance import COSTS, edit
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
          "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
-         "cursor": 5, "tails": 1}
+         "cursor": 5, "tails": 1, "shifts": 6}
 
 
 def fix_rows(path):
@@ -95,6 +95,28 @@ fn main() {
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+        # Observe both the overlapping view and its full owner, including
+        # the untouched prefix, suffix and short inputs. The slice builtin
+        # has to win over an ordinary function with the same spelling.
+        check(path, "shift-overlap", b"""
+fn move_from(dst:i64[:],src:i64[:]) {print("wrong overload",dst.len,src.len);}
+fn trial(a:i64[:]) {
+    for i in 3..a.len {a[i-2]=a[i];}
+    for v in a { print(v); }
+    for i in a.len-4 {a[i]=a[i+4];}
+    for v in a { print(v); }
+    print(src_line());
+}
+fn main(){
+    var a:i64[>..] = [];
+    for n in 65 {
+        a.clear();
+        for j in n+2 { a.push(j*17-9); }
+        trial(a[1..n+1]);
+        print(a);
+    }
+}
+""", 2, False)
         # Keep line observability and outer bindings intact on both forms.
         check(path, "hoist-scope", b"""
 import std;

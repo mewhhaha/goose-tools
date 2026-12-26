@@ -198,6 +198,27 @@ fn perf_child(
     }
 }
 
+// At the end of a function goosew moves a tail loop under an implicit
+// return with the same token. It is still a void statement at this site.
+// Never unwrap explicit returns, result expressions or unrelated tokens.
+fn perf_statement(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return id; }
+    let n = p.nodes[id];
+    if n.kind != N_RETURN ||
+        (n.flags & (F_IMPLICIT_RETURN | F_CHECKED)) != (F_IMPLICIT_RETURN | F_CHECKED) ||
+        n.first < 0 ||
+        n.first != n.last ||
+        n.next >= 0 { return id; }
+    let child = p.nodes[n.first];
+    if (child.kind == N_FOR || child.kind == N_WHILE) &&
+        child.next < 0 &&
+        child.token == n.token &&
+        child.type_id == TYPE_VOID {
+        return n.first;
+    }
+    return id;
+}
+
 fn perf_children(
     p: Program&,
     c: Checker&,
@@ -212,7 +233,7 @@ fn perf_children(
         var prev = -1;
         while at >= 0 {
             work.push(PerfStep {
-                id: at,
+                id: perf_statement(p, at),
                 parent: step.id,
                 repeated: step.repeated,
                 previous: prev,
