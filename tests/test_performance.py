@@ -80,7 +80,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 86, 14, 27))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 87, 14, 27))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings - edited, {"repeat-trim"})
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -265,9 +265,25 @@ class Performance(unittest.TestCase):
         self.catalogue("storage", [
             ("dictionary-reserve", "insert"), ("dictionary-get", "get"),
             ("dictionary-remove", "remove"), ("dictionary-insert-missing", "insert"),
-            ("dictionary-replace", "insert"), ("dictionary-get", "get"),
+            ("dictionary-replace", "insert"), ("dictionary-upsert", "contains"),
+            ("dictionary-insert-missing", "insert"), ("dictionary-get", "get"),
             ("resize-copy", "resize"), ("resize-fill", "resize"),
         ])
+
+    def test_dictionary_guards(self):
+        for condition, expected in [
+            ("n>0 && !d.contains(n)", ["dictionary-insert-missing"]),
+            ("n>0 && d.contains(n)", ["dictionary-replace"]),
+            ("n>0 || !d.contains(n)", []),
+            ("!d.contains(n) && n>0", []),
+            ("false && d.contains(n)", []),
+        ]:
+            with self.subTest(condition=condition):
+                self.entry.write_text("import std; import dictionary; fn f(n:i64){ "
+                                      "var d=dictionary<i64,i64>{}; d.insert(1,1); "
+                                      "if " + condition + " {d.insert(n,3);} } fn main(){f(2);}")
+                rows = self.rows(self.entry, 0, "--advice")
+                self.assertEqual([r["rule"] for r in rows], expected)
 
     def test_dictionary_contract(self):
         std = ROOT / "build/stdlib"

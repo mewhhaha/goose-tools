@@ -12,7 +12,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
 A type or lifetime error suppresses the performance pass. The 15 warnings below affect the exit
-status. The 86 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+status. The 87 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -224,9 +224,12 @@ Review any write observable through another view.
 | `dictionary-get` | `contains` and `get` call the same probe for the same integer key. Test the optional result once. |
 | `dictionary-remove` | A hit leads to a second identical probe. Consider using the removal result. |
 | `dictionary-insert-missing` | A miss is followed by a slot search. Consider `get_or_insert`. |
+| `dictionary-upsert` | A membership test precedes the same specialized slot lookup on either branch. The callback overwrites the value with the integer inserted on a miss. Consider one `insert`. |
 | `dictionary-replace` | A hit is followed by a room check and slot search. Consider assignment through `get`. |
 
-These rules require the pinned dictionary and standard library. Reservation requires a literal count
+These rules require the pinned dictionary and standard library. The true branch may rely on a
+final membership test in an `&&` chain. The two-branch check requires the membership test alone,
+one call per branch and a single checked assignment to the callback parameter. Reservation requires a literal count
 between 6 and 16,777,216, one index-keyed insertion per iteration and a simple scalar value.
 Review eager evaluation, growth on hits, memory use, iteration order and lifetimes of returned references.
 

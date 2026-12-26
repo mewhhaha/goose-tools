@@ -81,6 +81,10 @@ CASES = {
     "dictionary-insert-missing": (
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if !d.contains(n) { d.insert(n,3); } print(d.count,d.get(n));",
         "var d = dictionary<i64,i64>{}; d.insert(1,2); d.get_or_insert(n,3); print(d.count,d.get(n));"),
+    "dictionary-upsert": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.update(n,3) { it = 3; }; } "
+        "else { d.insert(n,3); } print(d.count,d.get(n));",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); d.insert(n,3); print(d.count,d.get(n));"),
     "dictionary-replace": (
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.insert(n,3); } print(d.get(n));",
         "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { p = 3; } print(d.get(n));"),

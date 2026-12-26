@@ -23,6 +23,17 @@ fn sample(
     if d.contains(n) {
         d.insert(n, v);
     }
+    let replacement = v;
+    if d.contains(n) {
+        d.update(n, replacement) {
+            it = replacement;
+        };
+    } else {
+        d.insert(n, replacement);
+    }
+    if v > 0 && !d.contains(n) {
+        d.insert(n, v);
+    }
     let has = d.contains(n);
     let entry = d.get(n);
     print(has, entry, d.count);

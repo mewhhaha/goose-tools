@@ -154,19 +154,165 @@ fn perf_reserve(
     );
 }
 
-fn perf_dictionary(
+// Both arms must reach the same specialized slot search after a room
+// check. Inspect the resolved bodies. A same-spelled overload is insufficient.
+fn perf_dict_slot(
     p: const Program&,
+    lib: i64,
+    dict: i64,
+    call: i64
+) -> i64 {
+    let callee = p.symbols[p.nodes[call].symbol].node;
+    if callee < 0 || p.nodes[callee].right < 0 { return -1; }
+    let room = p.nodes[p.nodes[callee].right].first;
+    if perf_std(p, dict, room) != "dict_room" { return -1; }
+    let hash = p.nodes[room].next;
+    if hash < 0 ||
+        p.nodes[hash].kind != N_VARIABLE ||
+        perf_std(p, lib, p.nodes[hash].right) != "hash" { return -1; }
+    let slot = p.nodes[hash].next;
+    if slot < 0 ||
+        p.nodes[slot].kind != N_VARIABLE ||
+        perf_std(p, dict, p.nodes[slot].right) != "dict_slot" { return -1; }
+    return slot;
+}
+
+// Resolve F in update<K,V,F> to the checked function value. Only a
+// single assignment to its mutable scalar parameter qualifies. In particular
+// a read-modify-write or a callback with a second statement does not.
+fn perf_dict_setter(
+    p: const Program&,
+    slot: i64,
+    value: i64
+) -> bool {
+    let check = p.nodes[slot].next;
+    if check < 0 || p.nodes[check].kind != N_IF { return false; }
+    let call = p.nodes[check].next;
+    if !perf_call(p, call) || p.nodes[call].next >= 0 { return false; }
+    let id = p.symbols[p.nodes[call].symbol].node;
+    if id < 0 { return false; }
+    let f = p.nodes[id];
+    if f.kind != N_FUNCTION_VALUE ||
+        f.first < 0 ||
+        f.right < 0 ||
+        p.nodes[f.first].next >= 0 ||
+        (f.flags & (F_CHECKED | F_REACHABLE | F_NONLOCAL | F_CORO | F_THREAD)) != (F_CHECKED | F_REACHABLE) {
+        return false;
+    }
+    let param = p.nodes[f.first];
+    if param.type_id < 0 || param.symbol < 0 { return false; }
+    let t = p.types[param.type_id];
+    if t.kind != TY_REF ||
+        t.element != p.nodes[value].type_id ||
+        (t.flags & (TF_CONST | TF_OPTIONAL | TF_LINEAR)) != 0 { return false; }
+    let body = p.nodes[f.right];
+    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return false; }
+    let op = p.nodes[body.first];
+    return op.kind == N_ASSIGN &&
+        op.integer == T_ASSIGN &&
+        op.first < 0 &&
+        op.next < 0 &&
+        (op.flags & (F_LINEAR_MOVE | F_DISPATCH)) == 0 &&
+        perf_binding(p, op.left, param.symbol) &&
+        perf_equal_value(p, op.right, value);
+}
+
+fn perf_upsert(
+    p: const Program&,
+    lib: i64,
+    dict: i64,
+    test: i64,
+    hit: Node,
+    alternate: i64,
+    rows: LintRow[>..]&
+) {
+    if alternate < 0 ||
+        hit.right >= 0 ||
+        p.nodes[hit.first].next >= 0 ||
+        perf_std(p, dict, test) != "contains" ||
+        perf_std(p, dict, hit.first) != "update" { return; }
+    let miss = p.nodes[alternate];
+    if miss.kind != N_BLOCK ||
+        miss.right >= 0 ||
+        miss.first < 0 ||
+        p.nodes[miss.first].next >= 0 ||
+        perf_std(p, dict, miss.first) != "insert" { return; }
+    let key = perf_second(p, test);
+    if key < 0 ||
+        p.nodes[key].type_id < TYPE_I8 ||
+        p.nodes[key].type_id > TYPE_U64 ||
+        perf_probe(p, dict, test) < 0 { return; }
+    let receiver = perf_borrowed_place(p, test);
+    var value = -1;
+    var slot = -1;
+    for call in [hit.first, miss.first] {
+        let k = perf_second(p, call);
+        if !perf_same_place(p, receiver, perf_borrowed_place(p, call)) ||
+            !perf_equal_value(p, key, k) { return; }
+        let v = p.nodes[k].next;
+        if v < 0 ||
+            p.nodes[v].next >= 0 ||
+            p.nodes[v].type_id < TYPE_I8 ||
+            p.nodes[v].type_id > TYPE_U64 { return; }
+        let found = perf_dict_slot(
+            p,
+            lib,
+            dict,
+            call
+        );
+        if found < 0 { return; }
+        if slot < 0 {
+            slot = found;
+            value = v;
+        } else if !perf_equal_value(p, value, v) ||
+            p.nodes[p.nodes[slot].right].symbol != p.nodes[p.nodes[found].right].symbol {
+            return;
+        }
+    }
+    if slot < 0 || !perf_dict_setter(p, slot, value) { return; }
+    perf_note(
+        p,
+        rows,
+        p.nodes[test].token,
+        "dictionary-upsert",
+        "contains probes the key before both branches search for its slot. The update callback only assigns the integer also passed to insert. Consider one insert, checking evaluation order, aliasing and growth."
+    );
+}
+
+fn perf_dictionary(
+    p: Program&,
+    c: Checker&,
+    lib: i64,
     dict: i64,
     id: i64,
     rows: LintRow[>..]&
 ) {
     let n = p.nodes[id];
     if n.kind == N_IF && n.left >= 0 && n.right >= 0 {
+        // The last operand of && is evaluated immediately before the
+        // true arm. No such fact holds for || or the false arm.
+        var last: i64 = n.left;
         let condition = p.nodes[n.left];
-        let missing = condition.kind == N_UNARY && condition.integer == T_NOT;
-        let test = if missing { condition.left } else { n.left };
+        if condition.kind == N_BINARY && condition.integer == T_ANDAND {
+            if condition.right < 0 || perf_truth(p, c, condition.left) == 0 { return; }
+            last = condition.right;
+        }
+        let check = p.nodes[last];
+        let missing = check.kind == N_UNARY && check.integer == T_NOT;
+        let test = if missing { check.left } else { last };
         let body = p.nodes[n.right];
         if body.kind == N_BLOCK && body.first >= 0 {
+            if !missing && last == n.left {
+                perf_upsert(
+                    p,
+                    lib,
+                    dict,
+                    test,
+                    body,
+                    n.third,
+                    rows
+                );
+            }
             perf_lookup_pair(
                 p,
                 dict,

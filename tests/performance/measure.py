@@ -45,6 +45,19 @@ fn main() {
 }
 """, "for k in 4 { dst.push(((v >> (24 - 8*k)) & 255) as! u8); }",
          "dst.append([(v>>24) as! u8,(v>>16) as! u8,(v>>8) as! u8,v as! u8]);"),
+    "dictionary-upsert": ("""
+import std;
+import dictionary;
+fn put(d: dictionary<i64,i64>&, key: i64, v: i64) {
+    if d.contains(key) { d.update(key,v) { it = v; }; } else { d.insert(key,v); }
+}
+fn main() {
+    var d = dictionary<i64,i64>{};
+    for i in 524288 { put(d,(i*17)%8192,i); }
+    print(d.count,d.get(0),d.get(1001));
+}
+""", "if d.contains(key) { d.update(key,v) { it = v; }; } else { d.insert(key,v); }",
+         "d.insert(key,v);"),
     "indexed-conversion": ("""
 fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
     for i in start..src.len { dst.push(src[i]); }

@@ -41,6 +41,65 @@ fn sample(
         print(n);
         d.remove(n);
     }
+    if d.contains(n) {
+        d.update(n, v) {
+            it += v;
+        };
+    } else {
+        d.insert(n, v);
+    }
+    if d.contains(n) {
+        d.update(n, v) {
+            it = v;
+            print(n);
+        };
+    } else {
+        d.insert(n, v);
+    }
+    if d.contains(n) {
+        d.update(n, v) {
+            it = v;
+        };
+    } else {
+        e.insert(n, v);
+    }
+    if d.contains(n) {
+        d.update(n, v) {
+            it = v;
+        };
+    } else {
+        d.insert(n, n);
+    }
+    if d.contains(n) {
+        d.update(v, v) {
+            it = v;
+        };
+    } else {
+        d.insert(n, v);
+    }
+    if d.contains(n) {
+        d.update(n, v) {
+            it = n;
+        };
+    } else {
+        d.insert(n, v);
+    }
+    if v > 0 && d.contains(n) {
+        d.update(n, v) {
+            it = v;
+        };
+    } else {
+        d.insert(n, v);
+    }
+    if !d.contains(n) && v > 0 {
+        d.insert(n, v);
+    }
+    if v > 0 || !d.contains(n) {
+        d.insert(n, v);
+    }
+    if false && !d.contains(n) {
+        d.insert(n, v);
+    }
     let has = d.contains(n);
     let entry = d.get(effect());
     print(has, entry, d.count);

@@ -275,6 +275,8 @@ fn performance_checks(
                         n.kind == N_VARIABLE) {
                     perf_dictionary(
                         p,
+                        c,
+                        lib,
                         dict,
                         id,
                         rows
