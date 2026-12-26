@@ -9,6 +9,9 @@ from measure import GOOSEW, WTIME, TOOL, WAT, run
 # paths and do not establish equivalence for arbitrary user programs.
 PRE = """import std;
 import dictionary;
+fn helper(d:const dictionary<i64,i64>&,k:i64,other:i64)->i64 {
+    let x=d.get(k); if x {return x;} return other;
+}
 fn sample(s: const u8[:], t: const u8[:], n: i64, q: u8) {
     var values: u8[>..] = [];
     values.append(s);
@@ -77,6 +80,18 @@ CASES = {
     "dictionary-get": (
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { let p = d.get(n); if p { print(p); } }",
         "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { print(p); }"),
+    "dictionary-seen": (
+        "var d=dictionary<i64,bool>{}; for i in 12 { let k=i%4; if d.contains(k) {continue;} "
+        "d.insert(k,true); print(k); } print(d.count);",
+        "var d=dictionary<i64,bool>{}; for i in 12 { let k=i%4; if !d.insert(k,true) {continue;} "
+        "print(k); } print(d.count);"),
+    "dictionary-helper": (
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) {let x=helper(d,n,0);print(x);}",
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); let x=d.get(n); if x {let y:i64=x;print(y);}"),
+    "dictionary-accumulate": (
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); var x=n; let prev=d.get(n); "
+        "if prev{x+=prev;} d.insert(n,x);print(d.count,d.get(n));",
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); d.update(n,0){it+=n;};print(d.count,d.get(n));"),
     "dictionary-remove": (
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.remove(n); print(n); } print(d.count);",
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.remove(n) { print(n); } print(d.count);"),

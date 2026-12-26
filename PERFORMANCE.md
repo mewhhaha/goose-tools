@@ -11,8 +11,8 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 19 warnings below affect the exit
-status. The 86 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+A type or lifetime error suppresses the performance pass. The 20 warnings below affect the exit
+status. The 89 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -42,6 +42,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `first-byte-test` | An inferred binding tests byte `position` for equality or inequality with zero | Guard the empty slice and compare one byte. |
 | `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. |
 | `remove-once` | The only operation after `contains(k)` removes the same integer key using the same read-only probe. | Drop the membership guard. |
+| `remove-loop` | Membership controls removal of the same integer key followed by a unit key step. | Break on a failed remove. |
 | `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
@@ -111,6 +112,10 @@ outside this model. Never apply edits to a stale document.
   block or an `else` arm keeps its braces. Additional work or a compound condition rules
   out the edit. Taking out a membership guard before `insert` would need a different proof,
   since that operation checks room and may grow the table before testing the key.
+- `remove-loop` requires a local integer key and exactly two statements. The pinned read-only
+  probe is shared. On a hit, the same removal still precedes the original increment or decrement.
+  On the terminating miss, `remove` returns false without modifying the table or evaluating the
+  step. The new `loop` preserves the line boundaries, including the line of a possible overflow.
 
 ### Buffer edits
 
@@ -268,6 +273,9 @@ Review any write observable through another view.
 
 | Rule | Evidence and alternative to measure |
 | --- | --- |
+| `dictionary-seen` | An early exit on membership is followed by insertion of a literal marker. Consider testing whether `insert` returned true only if replacing a hit and growth on hits are acceptable. |
+| `dictionary-helper` | A resolved helper starts with `get` on the same parameters just tested by `contains`. Both reach the same read-only probe definition. Consider passing the result through. |
+| `dictionary-accumulate` | A lookup conditionally adds to a scalar before insertion of the total under the same key. Consider `update` after checking the scalar’s later uses, arithmetic and growth order. |
 | `dictionary-reserve` | A fresh literal dictionary receives the consecutive loop indices. At least six distinct keys trigger growth beyond eight slots. Consider `reserve`. |
 | `dictionary-get` | `contains` and `get` call the same probe for the same integer key. Test the optional result once. |
 | `dictionary-remove` | A hit leads to a second identical probe. Consider using the removal result. |

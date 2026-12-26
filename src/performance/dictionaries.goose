@@ -1,7 +1,6 @@
 // dictionary.goose is a separate optional contract. A local module or a
 // --stdlib override with different probing or growth must not inherit it.
 import performance.flow;
-import performance.queries;
 
 const PERF_DICTIONARY: const u8[:] = embed_file("../../build/lint-dictionary.txt");
 
@@ -282,6 +281,7 @@ fn perf_upsert(
 
 fn perf_dictionary(
     p: Program&,
+    scopes: const Scopes&,
     c: Checker&,
     lib: i64,
     dict: i64,
@@ -304,6 +304,23 @@ fn perf_dictionary(
         let body = p.nodes[n.right];
         if body.kind == N_BLOCK && body.first >= 0 {
             if !missing && last == n.left {
+                perf_seen_key(
+                    p,
+                    lib,
+                    dict,
+                    n,
+                    body,
+                    rows
+                );
+                perf_probe_helper(
+                    p,
+                    scopes,
+                    lib,
+                    dict,
+                    test,
+                    body.first,
+                    rows
+                );
                 perf_upsert(
                     p,
                     lib,
@@ -324,7 +341,15 @@ fn perf_dictionary(
             );
         }
     } else if n.kind == N_VARIABLE && n.next >= 0 {
-        if p.nodes[n.next].kind == N_FOR {
+        if p.nodes[n.next].kind == N_IF {
+            perf_dict_accumulate(
+                p,
+                lib,
+                dict,
+                n,
+                rows
+            );
+        } else if p.nodes[n.next].kind == N_FOR {
             perf_reserve(
                 p,
                 dict,
@@ -345,122 +370,243 @@ fn perf_dictionary(
     }
 }
 
-// contains and remove on an integer key call the same read-only probe.
-// A miss returns false before remove writes anything. On a hit, removing
-// the duplicate probe leaves the backward-shift deletion exactly as written.
-// Preserve the block scope for an else arm, a binding, or a multiline body.
-fn perf_remove_once(
+// An early return or continue rejects existing keys. For a common set
+// idiom both arguments are inert, but an insert on a hit may still change
+// the payload, grow, or reorder the table. This remains advice.
+fn perf_seen_key(
+    p: const Program&,
+    lib: i64,
+    dict: i64,
+    n: Node,
+    body: Node,
+    rows: LintRow[>..]&
+) {
+    if n.third >= 0 ||
+        n.next < 0 ||
+        body.right >= 0 ||
+        perf_std(p, dict, n.left) != "contains" ||
+        perf_std(p, dict, n.next) != "insert" { return; }
+    let exit = p.nodes[body.first];
+    if exit.next >= 0 || (exit.kind != N_CONTINUE && exit.kind != N_RETURN) { return; }
+    if exit.kind == N_RETURN &&
+        exit.first >= 0 &&
+        (!perf_scalar(p, exit.first) || p.nodes[exit.first].next >= 0) { return; }
+    let k = perf_second(p, n.left);
+    let other = perf_second(p, n.next);
+    if k < 0 ||
+        other < 0 ||
+        p.nodes[k].type_id < TYPE_I8 ||
+        p.nodes[k].type_id > TYPE_U64 ||
+        !perf_equal_value(p, k, other) ||
+        !perf_same_place(
+            p,
+            perf_borrowed_place(p, n.left),
+            perf_borrowed_place(p, n.next)
+        ) ||
+        perf_probe(p, dict, n.left) < 0 ||
+        perf_dict_slot(
+            p,
+            lib,
+            dict,
+            n.next
+        ) < 0 { return; }
+    let value = p.nodes[other].next;
+    if value < 0 ||
+        (p.nodes[value].kind != N_INTEGER && p.nodes[value].kind != N_BOOL) { return; }
+    perf_note(
+        p,
+        rows,
+        p.nodes[n.next].token,
+        "dictionary-seen",
+        "On a miss in a nonempty dictionary, contains searches before insert looks for the same key. Consider testing the new-key result of insert if replacing a hit with this marker, growth on hits and iteration order are acceptable."
+    );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[n.left].token,
+        fact: "earlier membership test",
+        receiver: perf_borrowed_place(p, n.left),
+        input: k
+    };
+}
+
+// A get, an optional addition to a separate local, then insert of that
+// local. The checked slot search and the old probe both do key work.
+// A callback changes the relative order of growth and arithmetic.
+fn perf_dict_accumulate(
+    p: const Program&,
+    lib: i64,
+    dict: i64,
+    n: Node,
+    rows: LintRow[>..]&
+) {
+    if n.symbol < 0 ||
+        n.next < 0 ||
+        n.first >= 0 ||
+        perf_std(p, dict, n.right) != "get" { return; }
+    let branch = p.nodes[n.next];
+    if branch.kind != N_IF ||
+        !perf_binding(p, branch.left, n.symbol) ||
+        branch.third >= 0 ||
+        branch.right < 0 ||
+        perf_std(p, dict, branch.next) != "insert" { return; }
+    let arm = p.nodes[branch.right];
+    if arm.kind != N_BLOCK || arm.first < 0 || arm.right >= 0 { return; }
+    let op = p.nodes[arm.first];
+    if op.kind != N_ASSIGN ||
+        op.integer != T_PLUSEQ ||
+        op.next >= 0 ||
+        op.left < 0 ||
+        op.right < 0 ||
+        (op.flags & (F_DISPATCH | F_LINEAR_MOVE | F_SYNTHETIC)) != 0 ||
+        !perf_binding(p, perf_unwrap(p, op.right), n.symbol) { return; }
+    let local = p.nodes[op.left];
+    if local.kind != N_NAME ||
+        local.symbol < 0 ||
+        local.type_id < TYPE_I8 ||
+        local.type_id > TYPE_U64 ||
+        p.symbols[local.symbol].flags != S_MUTABLE ||
+        p.symbols[local.symbol].type_id != local.type_id { return; }
+    let key = perf_second(p, n.right);
+    let other = perf_second(p, branch.next);
+    if key < 0 ||
+        other < 0 ||
+        p.nodes[key].type_id < TYPE_I8 ||
+        p.nodes[key].type_id > TYPE_U64 ||
+        p.nodes[key].symbol == local.symbol ||
+        !perf_equal_value(p, key, other) ||
+        !perf_binding(p, p.nodes[other].next, local.symbol) ||
+        !perf_same_place(
+            p,
+            perf_borrowed_place(p, n.right),
+            perf_borrowed_place(p, branch.next)
+        ) ||
+        perf_probe(p, dict, n.right) < 0 ||
+        perf_dict_slot(
+            p,
+            lib,
+            dict,
+            branch.next
+        ) < 0 { return; }
+    perf_note(
+        p,
+        rows,
+        p.nodes[branch.next].token,
+        "dictionary-accumulate",
+        "The value read by get is added to a local before insert searches the same key again. Consider update with a zero initial value if the local is not needed later and overflow, growth order and callback borrowing permit."
+    );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[n.right].token,
+        fact: "earlier value lookup",
+        receiver: perf_borrowed_place(p, n.right),
+        input: key
+    };
+}
+
+// Follow one *resolved* helper edge. Its first statement must call get
+// with its own first two parameters. No effectful argument is permitted
+// between the membership test and the helper's first observation.
+fn perf_probe_helper(
     p: const Program&,
     scopes: const Scopes&,
     lib: i64,
     dict: i64,
-    step: PerfStep,
+    test: i64,
+    first: i64,
     rows: LintRow[>..]&
-) -> bool {
-    let n = p.nodes[step.id];
-    let parent = p.nodes[step.parent];
-    let alternate = parent.kind == N_IF && parent.third == step.id;
-    if n.kind != N_IF ||
-        n.third >= 0 ||
-        n.right < 0 ||
-        p.tokens[n.token].kind != T_IF ||
-        (!alternate && parent.kind != N_BLOCK) ||
-        perf_std(p, dict, n.left) != "contains" { return false; }
-    let body = p.nodes[n.right];
-    if body.kind != N_BLOCK ||
-        body.first < 0 ||
-        body.right >= 0 ||
-        p.nodes[body.first].next >= 0 { return false; }
-    let stmt = p.nodes[body.first];
-    let bound = stmt.kind == N_VARIABLE;
-    if bound &&
-        (stmt.symbol < 0 ||
-            stmt.first >= 0 ||
-            stmt.left >= 0 ||
-            stmt.type_id != TYPE_BOOL ||
-            stmt.right < 0 ||
-            p.nodes[stmt.right].next >= 0 ||
-            (stmt.flags & (F_VAR | F_CONST | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE | F_MULTI | F_SYNTHETIC)) != 0) {
-        return false;
+) {
+    if perf_std(p, dict, test) != "contains" || first < 0 { return; }
+    let stmt = p.nodes[first];
+    if stmt.kind != N_VARIABLE || !perf_call(p, stmt.right) { return; }
+    let call = p.nodes[stmt.right];
+    let sym = p.symbols[call.symbol];
+    if sym.node < 0 ||
+        (sym.flags & (S_BUILTIN | S_FUNCTION | S_EXTERN)) != S_FUNCTION { return; }
+    let f = p.nodes[sym.node];
+    if f.kind != N_FUNCTION ||
+        f.first < 0 ||
+        f.right < 0 ||
+        library_node(p, sym.node) ||
+        (f.flags & (F_CORO | F_THREAD | F_CAPTURE | F_NONLOCAL | F_SYNTHETIC)) != 0 {
+        return;
     }
-    let call = if bound { stmt.right } else { body.first };
-    if perf_std(p, dict, call) != "remove" { return false; }
-    let key = perf_second(p, n.left);
-    let other = perf_second(p, call);
-    if (!perf_scalar(p, key) && !perf_value_binding(p, key)) ||
-        (!perf_scalar(p, other) && !perf_value_binding(p, other)) ||
+    let key = perf_second(p, test);
+    let actual = perf_second(p, stmt.right);
+    if key < 0 ||
+        actual < 0 ||
         p.nodes[key].type_id < TYPE_I8 ||
         p.nodes[key].type_id > TYPE_U64 ||
-        !perf_equal_value(p, key, other) ||
+        !perf_equal_value(p, key, actual) ||
         !perf_same_place(
             p,
-            perf_borrowed_place(p, n.left),
-            perf_borrowed_place(p, call)
-        ) { return false; }
-    let probe = perf_probe(p, dict, n.left);
+            perf_borrowed_place(p, test),
+            perf_borrowed_place(p, stmt.right)
+        ) { return; }
+    var at = p.nodes[actual].next;
+    while at >= 0 {
+        let v = p.nodes[at];
+        if !perf_scalar(p, at) &&
+            !(v.kind == N_NAME &&
+                v.symbol >= 0 &&
+                p.symbols[v.symbol].flags == S_GLOBAL &&
+                p.symbols[v.symbol].type_id == v.type_id &&
+                v.type_id >= TYPE_I8 &&
+                v.type_id <= TYPE_U64) { return; }
+        at = v.next;
+    }
+    let body = p.nodes[f.right];
+    if body.kind != N_BLOCK ||
+        body.first < 0 ||
+        p.nodes[body.first].kind != N_VARIABLE { return; }
+    let get = p.nodes[body.first].right;
+    let a = p.nodes[f.first];
+    if a.next < 0 ||
+        perf_std(p, dict, get) != "get" ||
+        !perf_binding(p, perf_borrowed_place(p, get), a.symbol) ||
+        !perf_binding(p, perf_second(p, get), p.nodes[a.next].symbol) { return; }
+    let probe = perf_probe(p, dict, test);
+    let again = perf_probe(p, dict, get);
     if probe < 0 ||
-        perf_probe(p, dict, call) != probe ||
+        again < 0 ||
+        a.type_id < 0 ||
+        p.types[a.type_id].kind != TY_REF ||
+        p.nodes[a.next].type_id != p.nodes[key].type_id { return; }
+    // A const dictionary reference can have its own specialization. Both
+    // calls must still instantiate the same pinned generic and integer key.
+    let x = p.symbols[probe].node;
+    let y = p.symbols[again].node;
+    if x < 0 ||
+        y < 0 ||
+        p.nodes[x].token != p.nodes[y].token ||
         !perf_readonly(
             p,
             scopes,
             lib,
-            p.symbols[probe].node,
+            x,
             dict
-        ) { return false; }
-    // Require a direct member call on a named path, with a single
-    // literal or name for the key. Drop no comments or source lines.
-    let open = body.token;
-    let close = p.nodes[call].token + 5;
-    if open <= n.token ||
-        close <= open ||
-        close >= p.tokens.len ||
-        p.tokens[open].kind != T_LCURLY ||
-        p.tokens[close].kind != T_RCURLY ||
-        p.tokens[close].source != p.tokens[n.token].source ||
-        p.tokens[close].end <= p.tokens[open].start ||
-        p.nodes[n.left].token != open - 4 ||
-        p.nodes[key].token != open - 2 ||
-        p.nodes[other].token != close - 3 ||
-        !perf_flat_tokens(p, n.token, open) { return false; }
-    for end in [open, close - 1] {
-        if end < 5 ||
-            p.tokens[end - 5].kind != T_DOT ||
-            p.tokens[end - 3].kind != T_LPAREN ||
-            p.tokens[end - 1].kind != T_RPAREN ||
-            (p.tokens[end - 2].kind != T_IDENT && p.tokens[end - 2].kind != T_INTLIT) {
-            return false;
-        }
+        ) ||
+        !perf_readonly(
+            p,
+            scopes,
+            lib,
+            y,
+            dict
+        ) { return; }
+    for callee in [x, y] {
+        let d = p.nodes[callee].first;
+        if d < 0 ||
+            p.nodes[d].next < 0 ||
+            p.nodes[p.nodes[d].next].type_id != p.nodes[key].type_id { return; }
     }
-    if p.tokens[close - 1].kind != T_SEMI { return false; }
-    let let_prefix = bound &&
-        open + 3 < close &&
-        p.tokens[open + 1].kind == T_LET &&
-        p.tokens[open + 2].kind == T_IDENT &&
-        p.tokens[open + 3].kind == T_ASSIGN;
-    let flat = !alternate &&
-        (!bound || let_prefix) &&
-        (close + 1 >= p.tokens.len || p.tokens[close + 1].kind != T_SEMI) &&
-        perf_flat_tokens(p, open, close);
-    // Copy bytes from the original remove call instead of spelling a new
-    // lookup. Where needed the original braces retain the lexical scope.
     perf_note(
         p,
         rows,
-        n.token,
-        "remove-once",
-        "Both calls use the same read-only dictionary probe on one integer key. On a hit the pair probes twice. A single remove returns on a miss before writing.",
-        false,
-        if flat {
-            if bound { open + 4 } else { open + 1 }
-        } else { open },
-        close,
-        if flat { close - 1 } else { close }
+        call.token,
+        "dictionary-helper",
+        "The called helper starts with get on the integer key just tested by contains. Both reach the same read-only dict_probe definition. Consider passing the lookup result through if later effects and the reference lifetime permit."
     );
     rows[rows.len - 1].evidence = PerfEvidence {
-        token: p.nodes[call].token,
-        fact: "same integer-key probe",
-        receiver: perf_borrowed_place(p, call),
-        input: other
+        token: p.nodes[test].token,
+        fact: "earlier membership test",
+        receiver: perf_borrowed_place(p, test),
+        input: key
     };
-    return true;
 }

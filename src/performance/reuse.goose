@@ -437,6 +437,19 @@ fn perf_replacement(
     out: u8[>..]&
 ) {
     let name = token_text(p, row.reuse);
+    if row.rule == "remove-loop" {
+        let start = p.tokens[row.reuse].end;
+        let call = p.tokens[row.reuse + 1].start;
+        format(
+            out,
+            "loop {",
+            p.text[start..call],
+            "if !",
+            p.text[call..p.tokens[row.expression].start],
+            " { break; }"
+        );
+        return;
+    }
     if row.rule == "remove-once" {
         out.append(p.text[p.tokens[row.reuse].start..p.tokens[row.expression].end]);
         return;

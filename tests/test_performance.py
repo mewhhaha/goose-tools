@@ -67,7 +67,7 @@ class Performance(unittest.TestCase):
         forms = 0
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
-                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers", "builders", "shrink", "storage"))
+                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers", "builders", "shrink", "storage", "probes"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -87,7 +87,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (19, 86, 19, 40))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (20, 89, 20, 41))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -345,6 +345,23 @@ class Performance(unittest.TestCase):
                         self.assertNotIn("fix", row)
                     else:
                         self.assertEqual(self.rows(self.entry, 0), [])
+
+    def test_dictionary_probes(self):
+        self.catalogue("probes", [
+            ("remove-loop", "while d.contains(key) {\n        d.remove(key);",
+             "loop {\n        if !d.remove(key) { break; }"),
+            ("dictionary-seen", "insert"), ("dictionary-helper", "lookup"),
+            ("dictionary-accumulate", "insert"),
+        ])
+        for step in ("+=", "-="):
+            self.entry.write_text("import std; import dictionary; fn main(){ "
+                                  "var d=dictionary<i64,i64>{};d.insert(1,8); var k=1; "
+                                  "while d.contains(k){ /* keep */ d.remove(k); k" + step + "1; }print(k);}")
+            row, = self.rows(self.entry, 1, "--advice")
+            self.assertEqual(row["rule"], "remove-loop")
+            self.assertIn("/* keep */", row["fix"]["newText"])
+            self.entry.write_bytes(edit(self.entry.read_bytes(), [row["fix"]]))
+            self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
     def test_dictionary_guards(self):
         for condition, expected in [

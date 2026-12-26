@@ -4,6 +4,7 @@ import performance.shrink;
 import performance.builders;
 import performance.materials;
 import performance.dictionaries;
+import performance.removal;
 import performance.passes;
 import performance.queries;
 import performance.reuse;
@@ -316,7 +317,8 @@ fn performance_checks(
                         reduced = perf_drain(p, step, rows);
                     }
                 }
-                if n.kind == N_IF &&
+                if !reduced &&
+                    (n.kind == N_IF || n.kind == N_WHILE) &&
                     single_thread &&
                     lib >= 0 &&
                     dict >= 0 {
@@ -338,6 +340,7 @@ fn performance_checks(
                         n.kind == N_VARIABLE) {
                     perf_dictionary(
                         p,
+                        scopes,
                         c,
                         lib,
                         dict,
