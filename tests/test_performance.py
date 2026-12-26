@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads", "words"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (27, 90, 27, 73))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (28, 90, 28, 79))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -135,6 +135,38 @@ class Performance(unittest.TestCase):
         self.assertEqual([r["rule"] for r in rows], ["push-loop", "fill-loop", "copy-length"])
         self.entry.write_text("fn words(x: i64) -> i64[2] { return [x,x]; } fn main() { print(words(3).len); }")
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_wide_byte_load(self):
+        path = COSTS.with_name('words.goose')
+        rows = self.rows(path, 1, '--advice')
+        self.assertEqual([r['rule'] for r in rows], ['wide-byte-load'] * 6)
+        self.assertEqual([r['evidence']['operations'] for r in rows], [2, 4, 8, 2, 4, 2])
+        self.assertEqual(rows[0]['fix']['newText'], 'h[0] | ((h[1] as i64) << 8)')
+        self.assertEqual(rows[1]['evidence']['input'], 'packet')
+        self.assertEqual(rows[3]['fix']['newText'], 'b[0] | ((b[1] as u16) << 8)')
+        for data in [path.read_bytes(), path.read_bytes().replace(b'\n', b'\r\n')]:
+            self.entry.write_bytes(data)
+            fixes = [r['fix'] for r in self.rows(self.entry, 1)]
+            self.assertEqual(len(fixes), 6)
+            changed = edit(data, fixes)
+            self.assertEqual((changed.count(b'\r'), changed.count(b'\n')),
+                             (data.count(b'\r'), data.count(b'\n')))
+            self.entry.write_bytes(changed)
+            self.assertEqual(self.rows(self.entry, 0, '--advice'), [])
+
+    def test_wide_byte_guard_invalidation(self):
+        # The left clause of OR can be false and a later call can still
+        # empty the buffer, even if the whole condition is false.
+        for guard in ['if a.len < 2 || clear_it(a) { return; }',
+                      'if a.len < 2 && ok { return; }',
+                      'if a.len < 2 { print("short"); }',
+                      'if a.len < 2 { return; } a.clear();',
+                      'if a.len <= 0 { return; }']:
+            self.entry.write_text('fn clear_it(a:u8[>..]&)->bool {a.clear();return false;} '
+                                  'fn test(a:u8[>..]&,ok:bool){' + guard +
+                                  ' let size=a[0]+(a[1] as i64)*256; print(size);} '
+                                  'fn main(){var a:u8[>..]=[1,2];test(a,false);}')
+            self.assertEqual(self.rows(self.entry, 0, '--advice'), [], guard)
 
     def test_skip_unsafe_edits(self):
         for second in ["find(t,s)", "rfind(s,t)", "find(s, /* keep */ t)", "find(s, t[..])",

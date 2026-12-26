@@ -13,7 +13,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 27 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 28 warnings below affect the exit
 status. The 90 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -51,6 +51,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
 | `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
+| `wide-byte-load` | Separate raw byte reads assemble a little-endian word using disjoint arithmetic lanes. | Use shift and OR to expose a single wide load to direct Wasm. |
 | `shift-left` | A forward loop copies an integer sequence to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
 | `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
 | `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
@@ -255,6 +256,25 @@ The opposite loop `a[i] = a[i - 1]` propagates earlier writes. Different receive
 alias, a variable starting offset can be negative and a mismatched shift can trap.
 None of these cases gets a replacement.
 
+### Little-endian byte assembly
+
+With a guard that proves `b.len >= 2`, `b[0] + (b[1] as i64) * 256` becomes
+`b[0] | ((b[1] as i64) << 8)`. The original expression reads two bytes separately.
+The direct Wasm backend's `cg_try_wide_load` recognizes the second expression as a
+little-endian load in ordinary memory. Other backends and memory modes can differ.
+
+- The expression must assemble exactly two, four or eight bytes from the same raw,
+  named sequence, in order from index zero. Each byte occupies exactly one distinct
+  lane. Addition and XOR of those terms agree with OR. No product, shift or sum can
+  exceed the checked arithmetic width, including its sign bit on signed types.
+- A fixed array extent or an immediately dominating length check must prove every
+  index valid. A guard may reject short inputs with an early exit. A later operand
+  can invalidate that fact, so only simple read-only length tests may follow it.
+  The guard stays intact. A failing wide load might otherwise change the trap location.
+- Only a complete initializer, simple assignment or explicit return qualifies.
+  A partial expression, an intervening call, a different base, an interior comment,
+  dynamic offsets, reversed lanes and code already joined with OR are left alone.
+
 ## Opt-in suggestions
 
 ### Work repeated inside loops
@@ -452,7 +472,8 @@ The timing scripts report matched process timings, including startup. `measure_l
 counters to the already optimized Wasm. It checks that instrumentation preserves the original
 output and snapshots the counters before reporting. Each JSON line records a sample, rule,
 profile and both sets of counts. For automatic edits the script checks the corresponding work on these inputs.
-Search edits must reduce executed byte loads, dictionary edits must reduce hash multiplies,
+Search edits must reduce executed byte loads. Each byte-assembly example must trade exactly two, four
+or eight byte loads for a wider load. Dictionary edits must reduce hash multiplies,
 shrinks and bulk operations must reduce branches, and draining must reduce loop entries.
 Bulk append also has to replace iteration with additional bulk-copy bytes. For manual alternatives it requires a decrease in at least one tracked
 operation. Read the increases too. For example, growth checks may fall while initialization

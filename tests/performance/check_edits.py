@@ -13,7 +13,7 @@ from test_performance import COSTS, edit
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
          "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
-         "cursor": 5, "tails": 1, "shifts": 6, "heads": 7}
+         "cursor": 5, "tails": 1, "shifts": 6, "heads": 7, "words": 6}
 
 
 def fix_rows(path):
@@ -95,6 +95,34 @@ fn main() {
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+        # Exhaust the two-byte domain. Use the same values unaligned,
+        # at the ends of wider loads and on both sides of the top bit.
+        words = COSTS.with_name("words.goose").read_bytes().split(b"fn main()")[0]
+        check(path, "byte-words-65536", words + b"""
+fn main() {
+    var d = State {};
+    var b:u8[8]=[0;8];
+    var c:u8[5]=[0;5];
+    var total:u64=0;
+    for n in 65536 {
+        c[1] = n as! u8;
+        c[2] = (n>>8) as! u8;
+        c[3] = 255-c[1];
+        c[4] = 255-c[2];
+        let s=c[1..];
+        small(s[..2],true,d);
+        assert(d.size==n);
+        assert(pair(s)==n);
+        assert(word(s)==n+(65535-n)*65536);
+        assert(wide(s)==word(s));
+        for i in 4 {b[i]=s[i];b[i+4]=s[i];}
+        let x=wide(s) as u64;
+        assert(joined(b)==x+(x<<32));
+        total^=joined(b);
+    }
+    print(total,src_line());
+}
+""", EDITS["words"] - 1, False)
         # Observe both the overlapping view and its full owner, including
         # the untouched prefix, suffix and short inputs. The slice builtin
         # has to win over an ordinary function with the same spelling.

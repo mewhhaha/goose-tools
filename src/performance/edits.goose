@@ -3,12 +3,17 @@
 import performance.bounded;
 import performance.invariants;
 import performance.shifts;
+import performance.words;
 
 fn perf_replacement(
     p: const Program&,
     row: LintRow,
     out: u8[>..]&
 ) {
+    if row.rule == "wide-byte-load" {
+        perf_word_replacement(p, row, out);
+        return;
+    }
     if row.rule == "shift-left" {
         perf_shift_replacement(p, row, out);
         return;

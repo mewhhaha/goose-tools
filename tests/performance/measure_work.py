@@ -21,6 +21,7 @@ WAT2WASM = os.environ.get("WAT2WASM") or (
     Path(WASM2WAT).with_name("wat2wasm") if WASM2WAT else None)
 GROUPS = {
     "load8": ("i32.load8_s", "i32.load8_u", "i64.load8_s", "i64.load8_u"),
+    "load16": ("i32.load16_s", "i32.load16_u", "i64.load16_s", "i64.load16_u"),
     "store8": ("i32.store8", "i64.store8"),
     "wordStores": ("i32.store",),
     "i32Loads": ("i32.load",),
@@ -101,11 +102,11 @@ def samples(root):
         options = fix_rows(scratch)
         assert len(options) == count
         for i, row in enumerate(options, 1):
-            yield f"{name}-{i}", row["rule"], src, edit(src, [row["fix"]])
+            yield f"{name}-{i}", row["rule"], src, edit(src, [row["fix"]]), row.get("evidence", {})
     for name, (a, b) in CASES.items():
         # Fail the first predicate to exercise early exit.
         post = POST.replace('"ab cd"', r'"\0b cd"') if name in ("count-all", "filter-all") else POST
-        yield name, name, (PRE + a + post).encode(), (PRE + b + post).encode()
+        yield name, name, (PRE + a + post).encode(), (PRE + b + post).encode(), {}
 
 
 def main():
@@ -120,7 +121,7 @@ def main():
         missing = requested - {key for name, rule, *_ in cases for key in (name, rule)}
         if missing:
             sys.exit("Unknown rule or sample " + ", ".join(sorted(missing)))
-        for name, rule, original, after in cases:
+        for name, rule, original, after, evidence in cases:
             if requested and name not in requested and rule not in requested:
                 continue
             for opt in ("-O0", "-O2"):
@@ -141,6 +142,13 @@ def main():
                 elif rule in ("invariant-guard", "invariant-value"):
                     assert changed["loop"] < before["loop"], (name, opt, before, changed)
                     assert changed["load8"] < before["load8"], (name, opt, before, changed)
+                elif rule == "wide-byte-load":
+                    # The words fixture includes both plain views and an owner whose
+                    # metadata loads also change. The new data load must cover all lanes.
+                    width = evidence["operations"]
+                    wider = {2: "load16", 4: "i32Loads", 8: "i64Loads"}[width]
+                    assert (before["load8"] - changed["load8"] ==
+                            width * (changed[wider] - before[wider]) > 0), (name, opt, before, changed)
                 elif rule not in CASES:
                     assert changed["load8"] < before["load8"], (name, opt, before, changed)
                 assert any(changed[k] < before[k] for k in COUNTERS), (name, opt, before, changed)

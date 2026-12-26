@@ -17,6 +17,25 @@ ENV = dict(os.environ, GOOSEW_DAEMON="0")
 # Isolate the same growable-buffer sizes and work in each pair. The generated
 # harnesses are local, stand-alone programs. Never execute a corpus entry.
 PAIRS = {
+    "wide-byte-load": ("""
+fn word(b: const u8[:]) -> u32 {
+    if b.len < 4 { return 0; }
+    return b[0] + (b[1] as u32)*256 + (b[2] as u32)*65536 + (b[3] as u32)*16777216;
+}
+fn main() {
+    var data:u8[>..] = [];
+    data.resize(65539, 13);
+    var total:u32 = 0;
+    for k in 64 {
+        for i in 65536 {
+            data[i] = (i+k) as! u8;
+            total ^= word(data[i..]);
+        }
+    }
+    print(total);
+}
+""", "b[0] + (b[1] as u32)*256 + (b[2] as u32)*65536 + (b[3] as u32)*16777216",
+         "b[0] | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)"),
     "invariant-value": ("""
 import std;
 fn score(s: const u8[:], t: const u8[:]) -> i64 {

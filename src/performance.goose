@@ -3,6 +3,7 @@ import performance.evidence;
 import performance.shrink;
 import performance.bounded;
 import performance.shifts;
+import performance.words;
 import performance.builders;
 import performance.materials;
 import performance.dictionaries;
@@ -180,6 +181,11 @@ fn performance_checks(
                 p.nodes[n.first].kind == N_CALL {
                 let name = perf_std(p, lib, id);
                 possible = name == "trim" || name == "trim_start" || name == "trim_end";
+            } else if n.kind == N_BINARY &&
+                n.token >= 0 &&
+                !p.sources[p.tokens[n.token].source].library &&
+                perf_word_candidate(p, n) {
+                possible = true;
             } else if n.kind == N_FOR &&
                 perf_shift_candidate(p, n) &&
                 n.token >= 0 &&
@@ -326,6 +332,17 @@ fn performance_checks(
                     c,
                     seen,
                     past,
+                    rows
+                );
+            }
+            if report &&
+                single_thread &&
+                p.nodes[step.parent].kind == N_BLOCK &&
+                (n.kind == N_VARIABLE || n.kind == N_ASSIGN || n.kind == N_RETURN) {
+                perf_word(
+                    p,
+                    step,
+                    seen,
                     rows
                 );
             }
