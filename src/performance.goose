@@ -211,6 +211,15 @@ fn performance_checks(
                 if advice && n.kind == N_CALL {
                     if single_thread && p.nodes[step.parent].kind == N_BLOCK {
                         perf_resize(p, id, rows);
+                        if n.next >= 0 {
+                            perf_tail_copy(
+                                p,
+                                c,
+                                lib,
+                                step,
+                                rows
+                            );
+                        }
                         perf_pass(
                             p,
                             c,
@@ -270,6 +279,7 @@ fn performance_checks(
                             n.kind == N_WHILE) {
                     perf_loop(
                         p,
+                        c,
                         id,
                         rows
                     );

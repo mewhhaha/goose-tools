@@ -56,7 +56,7 @@ fn test(
     for i in n {
         print(b.right.pop());
     }
-    while b.left.len > 1 {
+    while b.left.len > b.right.len {
         b.left.pop();
     }
     while b.right.len > 0 {

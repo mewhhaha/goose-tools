@@ -119,6 +119,12 @@ CASES = {
     "literal-appends": ('dst.append("x"); dst.append("yz");', 'dst.append("xyz");'),
     "contiguous-appends": ("dst.append(s[..n]); dst.append(s[n..]);", "dst.append(s);"),
     "pop-loop": ("for i in n { values.pop(); } print(values);", "values.pop_n(n); print(values);"),
+    "truncate-loop": ("while values.len > n { values.pop(); } print(values);",
+                      "if values.len > n { values.pop_n(values.len - n); } print(values);"),
+    "resize-tail-copy": ("""let base = values.len;
+        values.resize(base + n,0);
+        values[base..base+n].copy_from(values[..n]);
+        print(values);""", "values.append(values[..n]); print(values);"),
     "drain-loop": ("while values.len > 0 { values.pop(); } print(values);", "values.clear(); print(values);"),
     "indexed-append": ("for i in s.len { dst.push(s[i]); }", "dst.append(s);"),
     "push-loop": ("for x in s { dst.push(x); }", "dst.append(s);"),

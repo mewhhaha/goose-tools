@@ -12,7 +12,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
 A type or lifetime error suppresses the performance pass. The 11 warnings below affect the exit
-status. The 83 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+status. The 85 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -86,6 +86,7 @@ outside this model. Never apply edits to a stale document.
 | `front-insertion` | `insert_at` at zero can move the suffix each time. Consider a reversed batch. |
 | `front-removal` | `remove_at` at zero shifts remaining elements. Consider a head cursor or queue. |
 | `pop-loop` | A counted loop discards one pop each time. Consider `pop_n` for valid counts. |
+| `truncate-loop` | A loop tests length and discards individual pops down to a separate bound. Consider a guarded `pop_n` after validating the threshold. |
 | `drain-loop` | A length test and discarded pop repeat until empty. Consider `clear`. |
 
 The query rules require a counted loop with only a narrowly recognized scalar update. A search result
@@ -111,6 +112,7 @@ The mutation rules require review of all intermediate states and failure points.
 | `resize-zero` | General resize checks are emitted for literal zero. Consider `clear`. |
 | `resize-tail` | A length minus a positive constant uses general resize code. Consider `pop_n`. |
 | `resize-push` | General resize and fill are used to add one scalar. Consider `push`. |
+| `resize-tail-copy` | A saved length and the same increment identify an entire newly filled tail overwritten by `copy_from`. Consider appending only a slice already available before growth. |
 | `resize-copy` | An empty buffer grows with fill before every slot is overwritten from a consecutive input. Consider appending that prefix. |
 | `resize-fill` | The same full overwrite uses one scalar. Consider supplying it directly as the resize fill. |
 

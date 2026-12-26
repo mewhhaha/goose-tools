@@ -82,7 +82,7 @@ Ten of them can supply a JSON `fix` with a source `range` and `newText`. They co
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order
 and recheck the result.
 
-`--advice` enables 83 more rules for loop work, buffers, materialization, repeated passes and
+`--advice` enables 85 more rules for loop work, buffers, materialization, repeated passes and
 dictionaries. These suggestions describe the cost at the site and an alternative to measure. They
 never carry edits or affect the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from

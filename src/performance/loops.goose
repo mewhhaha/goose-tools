@@ -2,6 +2,7 @@
 // deliberately absent. cg_bulk_loop can use memory.copy or memory.fill.
 import performance.flow;
 import performance.buffers;
+import performance.tails;
 
 fn perf_front(
     p: const Program&,
@@ -129,7 +130,8 @@ fn perf_indexed_push(
 }
 
 fn perf_loop(
-    p: const Program&,
+    p: Program&,
+    c: Checker&,
     loop_id: i64,
     rows: LintRow[>..]&
 ) {
@@ -185,20 +187,13 @@ fn perf_loop(
                 "pop-loop",
                 "Each discarded pop checks for emptiness and updates length. Consider pop_n only for a valid nonnegative count with no observable partial removals."
             );
-        } else if n.kind == N_WHILE &&
-            seq.kind == N_BINARY &&
-            seq.integer == T_GT &&
-            perf_builtin(p, seq.left, 21) &&
-            perf_same_place(p, call.first, p.nodes[seq.left].first) &&
-            seq.right >= 0 &&
-            p.nodes[seq.right].kind == N_INTEGER &&
-            p.nodes[seq.right].integer == 0 {
-            perf_note(
+        } else if n.kind == N_WHILE {
+            perf_truncate(
                 p,
-                rows,
-                call.token,
-                "drain-loop",
-                "The loop tests length and discards one pop until empty. Consider clear if capacity, live views and removal semantics permit."
+                c,
+                seq,
+                call,
+                rows
             );
         }
         return;

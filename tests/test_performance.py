@@ -80,7 +80,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (11, 83, 10, 15))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (11, 85, 10, 15))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings - edited, {"repeat-trim"})
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -426,6 +426,10 @@ class Performance(unittest.TestCase):
 
     def test_encoded_bytes(self):
         self.catalogue("encoding", [("byte-pushes", "push")] * 3)
+
+    def test_tail_operations(self):
+        self.catalogue("tails", [("resize-tail-copy", "resize")] * 2 +
+                       [("truncate-loop", "pop")] * 3)
 
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
