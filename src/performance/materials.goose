@@ -13,6 +13,7 @@ fn perf_producer(
     let name = perf_std(p, lib, id);
     if name == "split" || name == "words" || name == "count" { return name; }
     if !perf_grow(p, n.type_id) { return ""; }
+    if name == "map" && perf_map(p, id) { return name; }
     if name == "concat" || name == "filter" && perf_predicate(p, id) { return name; }
     if perf_builtin(p, id, 15) && perf_place(p, n.first) { return "copy"; }
     if perf_builtin(p, id, 1) && p.nodes[n.first].next < 0 && perf_scalar(p, n.first) {
@@ -27,6 +28,16 @@ fn perf_length(
     at: i64,
     rows: LintRow[>..]&
 ) {
+    if name == "map" {
+        perf_note(
+            p,
+            rows,
+            at,
+            "map-length",
+            "map builds one result per input just to read the length. The checked transform is a direct scalar read, comparison or bit operation. Consider the input length if allocation failures are immaterial."
+        );
+        return;
+    }
     if name == "split" {
         perf_note(
             p,
@@ -76,6 +87,16 @@ fn perf_iteration(
     at: i64,
     rows: LintRow[>..]&
 ) {
+    if name == "map" {
+        perf_note(
+            p,
+            rows,
+            at,
+            "map-iteration",
+            "map builds every transformed scalar before iteration. Consider applying the transform in the loop if the input stays stable and failure order permits."
+        );
+        return;
+    }
     if name == "split" {
         perf_note(
             p,
@@ -128,6 +149,16 @@ fn perf_index(
 ) {
     if (read.flags & (F_FROM_END | F_REFERENCE_CONTEXT | F_DISPATCH)) != 0 ||
         !perf_scalar(p, read.right) { return; }
+    if name == "map" {
+        perf_note(
+            p,
+            rows,
+            at,
+            "map-index",
+            "map transforms the entire input before one scalar read. Consider transforming the selected input element only, preserving index evaluation, bounds and failure behavior."
+        );
+        return;
+    }
     let pos = p.nodes[read.right];
     if name == "copy" {
         perf_note(
@@ -181,6 +212,16 @@ fn perf_append(
     dst: i64,
     rows: LintRow[>..]&
 ) {
+    if name == "map" && !perf_same_place(p, dst, n.first) {
+        perf_note(
+            p,
+            rows,
+            n.token,
+            "append-map",
+            "map collects transformed scalars in a temporary buffer before append copies it. Consider pushing transformed elements directly if overlap, lifetime and failure order permit."
+        );
+        return;
+    }
     if name == "concat" {
         if perf_same_place(p, dst, n.first) || perf_same_place(
             p,
@@ -274,6 +315,16 @@ fn perf_read(
     rows: LintRow[>..]&
 ) {
     if callee == "sum" {
+        if name == "map" {
+            perf_note(
+                p,
+                rows,
+                at,
+                "map-reduction",
+                "map builds the entire transformed array before sum. Consider applying the transform in one accumulation loop with identical element type, overflow and addition order."
+            );
+            return;
+        }
         if name == "filter" {
             perf_note(
                 p,
@@ -301,6 +352,16 @@ fn perf_read(
             );
         }
     } else if (callee == "position" || callee == "contains") && perf_scalar(p, arg) {
+        if name == "map" {
+            perf_note(
+                p,
+                rows,
+                at,
+                "map-search",
+                "map transforms every input before a scalar search. Consider find_index or any with the same transform and comparison if stopping early and skipping allocation are acceptable."
+            );
+            return;
+        }
         if name == "copy" {
             perf_note(
                 p,
@@ -365,6 +426,13 @@ fn perf_material(
     } else if parent.kind == N_CALL && perf_call(p, step.parent) {
         let callee = perf_std(p, lib, step.parent);
         if perf_builtin(p, step.parent, 21) {
+            if perf_length_test(
+                p,
+                step,
+                name,
+                n,
+                rows
+            ) { return; }
             perf_length(
                 p,
                 name,
@@ -434,4 +502,75 @@ fn perf_slice_length(
         "copy-slice-length",
         "copy duplicates the entire buffer before reading the length of a view. Consider slicing the original, retaining endpoint evaluation and bounds checks if allocation failures are immaterial."
     );
+}
+
+// Prefer an early-exit opportunity over the general count suggestion.
+// Only match a comparison whose left operand is the exact length read.
+fn perf_length_test(
+    p: const Program&,
+    step: PerfStep,
+    name: const u8[:],
+    n: Node,
+    rows: LintRow[>..]&
+) -> bool {
+    if step.enclosing < 0 { return false; }
+    let cmp = p.nodes[step.enclosing];
+    if cmp.kind != N_BINARY ||
+        cmp.left != step.parent ||
+        cmp.right < 0 ||
+        (cmp.flags & (F_SYNTHETIC | F_DISPATCH)) != 0 { return false; }
+    let op = cmp.integer;
+    if name == "filter" &&
+        (op == T_EQ ||
+                op == T_NEQ) &&
+        perf_builtin(p, cmp.right, 21) &&
+        perf_same_place(p, n.first, p.nodes[cmp.right].first) {
+        perf_note(
+            p,
+            rows,
+            n.token,
+            "filter-all",
+            "filter builds all matches to compare their count with the original length. Consider all with the same comparison and polarity, preserving input stability and failure behavior."
+        );
+        return true;
+    }
+    if op != T_EQ &&
+        op != T_NEQ &&
+        op != T_GT &&
+        op != T_LTEQ { return false; }
+    if name == "split" && perf_number(p, cmp.right, 1) &&
+        p.nodes[n.first].next >= 0 &&
+        p.nodes[p.nodes[n.first].next].type_id == TYPE_U8 &&
+        perf_scalar(p, p.nodes[n.first].next) {
+        perf_note(
+            p,
+            rows,
+            n.token,
+            "split-existence",
+            "The byte split builds every field just to test for more than one field. Consider contains on the separator, negated for == or <=, if early exit and failures permit."
+        );
+        return true;
+    }
+    if !perf_number(p, cmp.right, 0) { return false; }
+    if name == "filter" {
+        perf_note(
+            p,
+            rows,
+            n.token,
+            "filter-existence",
+            "filter builds every match for a zero-length test. Consider any with the same comparison, negated for == or <=, if early exit and allocation failures permit."
+        );
+        return true;
+    }
+    if name == "words" {
+        perf_note(
+            p,
+            rows,
+            n.token,
+            "word-existence",
+            "words builds all word views for a zero-length test. Consider searching for a byte outside is_space, negating the result for == or <=, if early exit and failures permit."
+        );
+        return true;
+    }
+    return false;
 }

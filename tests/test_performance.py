@@ -309,6 +309,28 @@ class Performance(unittest.TestCase):
             self.assertEqual(len(after), len(rows) - len(subset))
         self.assertEqual(self.rows(COSTS.with_name("relations_controls.goose"), 0, "--advice"), [])
 
+    def test_collection_queries(self):
+        self.catalogue("collections", [
+            ("map-length", "map"), ("map-length", "map"), ("map-index", "map"),
+            ("map-reduction", "map"), ("map-iteration", "map"), ("append-map", "map"),
+            ("map-search", "map"), ("filter-all", "filter"), ("map-length", "map"),
+            ("filter-existence", "filter"), ("word-existence", "words"), ("split-existence", "split"),
+        ])
+
+    def test_length_query_thresholds(self):
+        for expr, expected in [
+            ("(filter(s) { it > 0 }).len > 1", "filter-count"),
+            ("(filter(s) { it > 0 }).len == t.len", "filter-count"),
+            ("words(s).len == 1", "word-count"),
+            ("split(s, t).len > 1", "split-count"),
+            ("split(s, q).len == 2", "split-count"),
+        ]:
+            with self.subTest(expr=expr):
+                self.entry.write_text("import std; fn f(s: const u8[:], t: const u8[:], q: u8) { print(" +
+                                      expr + '); } fn main() { f("a b","",32); }')
+                row, = self.rows(self.entry, 0, "--advice")
+                self.assertEqual(row["rule"], expected)
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

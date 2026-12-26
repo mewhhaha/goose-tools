@@ -7,6 +7,7 @@ struct PerfStep {
     parent: i64,
     repeated: bool,
     previous: i64 = -1,
+    enclosing: i64 = -1,
 }
 
 // check_constant can resolve names in an unfinished program. Reuse its
@@ -170,7 +171,8 @@ fn perf_child(
         work.push(PerfStep {
             id: id,
             parent: step.id,
-            repeated: step.repeated
+            repeated: step.repeated,
+            enclosing: step.parent
         });
     }
 }

@@ -3,23 +3,31 @@
 // to the actual checked body. Never classify callbacks from source text.
 import performance.facts;
 
-fn perf_comparison(p: const Program&, fn_id: i64) -> bool {
-    if fn_id < 0 { return false; }
+fn perf_callback_result(p: const Program&, fn_id: i64) -> i64 {
+    if fn_id < 0 { return -1; }
     let f = p.nodes[fn_id];
     if f.kind != N_FUNCTION_VALUE ||
         f.first < 0 ||
         p.nodes[f.first].next >= 0 ||
         f.right < 0 ||
         (f.flags & (F_CHECKED | F_REACHABLE | F_NONLOCAL | F_CORO | F_CAPTURE)) != (F_CHECKED | F_REACHABLE) ||
-        node_captures(p, fn_id) >= 0 { return false; }
+        node_captures(p, fn_id) >= 0 { return -1; }
     let body = p.nodes[f.right];
-    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return false; }
+    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return -1; }
     let ret = p.nodes[body.first];
     if ret.kind != N_RETURN ||
         ret.next >= 0 ||
         ret.first < 0 ||
-        ret.symbol != f.symbol { return false; }
-    let cmp = p.nodes[ret.first];
+        ret.symbol != f.symbol { return -1; }
+    if p.nodes[ret.first].next >= 0 { return -1; }
+    return ret.first;
+}
+
+fn perf_comparison(p: const Program&, fn_id: i64) -> bool {
+    let result = perf_callback_result(p, fn_id);
+    if result < 0 { return false; }
+    let f = p.nodes[fn_id];
+    let cmp = p.nodes[result];
     if cmp.kind != N_BINARY ||
         cmp.type_id != TYPE_BOOL ||
         cmp.next >= 0 ||
@@ -153,4 +161,43 @@ recursive fn perf_read_loop(
         n.symbol >= 0 &&
         n.type_id >= TYPE_BOOL &&
         n.type_id <= TYPE_STRING;
+}
+
+// The standard map loop pushes exactly F(x). Accept only a single
+// capture-free scalar result without a user call or potentially trapping
+// arithmetic. Follow specialization symbols, including the implicit *it.
+fn perf_map(p: const Program&, call: i64) -> bool {
+    let source = p.symbols[p.nodes[call].symbol].node;
+    if source < 0 || p.nodes[source].right < 0 { return false; }
+    let init = p.nodes[p.nodes[source].right].first;
+    if init < 0 ||
+        p.nodes[init].kind != N_VARIABLE ||
+        p.nodes[init].next < 0 { return false; }
+    let loop_node = p.nodes[p.nodes[init].next];
+    if loop_node.kind != N_FOR || loop_node.right < 0 { return false; }
+    let push = p.nodes[loop_node.right].first;
+    if !perf_builtin(p, push, 24) { return false; }
+    let transform = perf_second(p, push);
+    if !perf_call(p, transform) { return false; }
+    let fn_id = p.symbols[p.nodes[transform].symbol].node;
+    let id = perf_callback_result(p, fn_id);
+    if id < 0 { return false; }
+    let n = p.nodes[id];
+    let sym = p.nodes[p.nodes[fn_id].first].symbol;
+    if n.type_id == TYPE_BOOL {
+        return perf_comparison(p, fn_id);
+    }
+    if n.type_id < TYPE_I8 || n.type_id > TYPE_U64 { return false; }
+    if perf_binding(p, perf_unwrap(p, id), sym) { return true; }
+    if n.kind != N_BINARY ||
+        n.left < 0 ||
+        n.right < 0 ||
+        (n.flags & (F_DISPATCH | F_SYNTHETIC | F_DIVERGES)) != 0 ||
+        (n.integer != T_XOR &&
+                n.integer != T_BITAND &&
+                n.integer != T_BITOR) { return false; }
+    return p.nodes[n.left].type_id == n.type_id &&
+        p.nodes[n.right].type_id == n.type_id &&
+        p.nodes[n.right].kind == N_INTEGER &&
+        perf_binding(p, perf_unwrap(p, n.left), sym);
 }

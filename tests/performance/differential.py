@@ -23,6 +23,17 @@ fn main() {
 }
 """
 CASES = {
+    "map-length": ("print((map(s) { it ^ 1 }).len);", "print(s.len);"),
+    "map-index": ("print((map(s) { it ^ 1 })[1]);", "print(s[1] ^ 1);"),
+    "map-reduction": ("print(sum(map(s) { it & 15 }));",
+                      "var acc: u8 = 0; for x in s { acc += x & 15; } print(acc);"),
+    "map-iteration": ("for x in (map(s) { it ^ 1 }) { print(x); }", "for x in s { print(x ^ 1); }"),
+    "map-search": ("print(position(map(s) { it | 1 },q));", "print((find_index(s) { (it | 1) == q }));"),
+    "append-map": ("dst.append(map(s) { it ^ 1 });", "for x in s { dst.push(x ^ 1); }"),
+    "filter-existence": ("print((filter(s) { it > 0 }).len > 0);", "print((any(s) { it > 0 }));"),
+    "filter-all": ("print((filter(s) { it > 0 }).len == s.len);", "print((all(s) { it > 0 }));"),
+    "word-existence": ("print(words(s).len == 0);", "print((all(s) { is_space(it) }));"),
+    "split-existence": ("print(split(s,q).len > 1);", "print(contains(s,q));"),
     "packed-bytes": ("for i in 4 { dst.push((n >> (8*i)) as! u8); }",
                      "dst.append([n as! u8,(n>>8) as! u8,(n>>16) as! u8,(n>>24) as! u8]);"),
     "literal-byte-loop": ("for c in [137,80,78,71,13,10,26,10] { dst.push(c as u8); }",
