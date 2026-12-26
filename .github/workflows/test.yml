@@ -21,6 +21,8 @@ jobs:
         with:
           persist-credentials: false
       - run: ./build.sh
+        env:
+          GOOSE_TEST_PERFORMANCE: ${{ matrix.opt == '-O2' && '1' || '0' }}
       - run: python3 tests/test_opinionated.py
       - run: python3 tests/test_format.py
       - run: python3 tests/test_lsp.py

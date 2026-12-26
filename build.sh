@@ -81,3 +81,12 @@ cp -r "$stdlib" "$stage/stdlib"
 rm -rf build/stdlib
 mv "$stage/stdlib" build/stdlib
 mv "$stage/goose-tools.elf" build/goose-tools.elf
+
+# Exercise both direct-Wasm profiles with the same verified release
+# executables before the temporary toolchain directory goes away.
+if [[ ${GOOSE_TEST_PERFORMANCE:-0} == 1 ]]; then
+    export GOOSEW="$(readlink -f "$goosew_bin")"
+    export WTIME_AOT="$(readlink -f "$wtime_bin")"
+    python3 -B tests/performance/check_edits.py
+    python3 -B tests/performance/differential.py
+fi
