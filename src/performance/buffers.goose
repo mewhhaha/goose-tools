@@ -41,6 +41,20 @@ fn perf_pack_input(
     id: i64
 ) -> bool {
     if perf_scalar(p, id) { return true; }
+    // A by-value slice descriptor has a stable length even if the body
+    // appends to a different buffer. Never use a growable array's length.
+    if perf_builtin(p, id, 21) {
+        let v = p.nodes[p.nodes[id].first];
+        if v.kind != N_NAME ||
+            v.symbol < 0 ||
+            v.type_id < 0 ||
+            p.symbols[v.symbol].flags != S_PARAMETER { return false; }
+        let t = p.types[v.type_id];
+        return t.kind == TY_SLICE &&
+            t.flags == TF_CONST &&
+            t.element == TYPE_U8 &&
+            t.storage == 0;
+    }
     if id < 0 { return false; }
     let x = p.nodes[id];
     if x.kind != N_NAME ||
@@ -54,6 +68,45 @@ fn perf_pack_input(
         s.type_id == x.type_id &&
         p.nodes[s.node].kind == N_BINDING &&
         (p.nodes[s.node].flags & (F_VAR | F_REFERENCE)) == 0;
+}
+
+// A fixed endian extraction needs precisely 0, 8, ..., (count-1)*8,
+// optionally in reverse order. No algebra over arbitrary user expressions.
+fn perf_scale_byte(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let n = p.nodes[id];
+    if n.kind != N_BINARY ||
+        n.integer != T_MUL ||
+        (n.flags & (F_DISPATCH | F_LINEAR_MOVE)) != 0 { return -1; }
+    if perf_number(p, n.left, 8) { return n.right; }
+    if perf_number(p, n.right, 8) { return n.left; }
+    return -1;
+}
+
+fn perf_pack_order(
+    p: const Program&,
+    id: i64,
+    sym: i64,
+    count: i64
+) -> bool {
+    let factor = perf_scale_byte(p, id);
+    if perf_binding(p, factor, sym) { return true; }
+    let minus = p.nodes[if factor >= 0 { factor } else { id }];
+    if minus.kind != N_BINARY ||
+        minus.integer != T_MINUS ||
+        (minus.flags & (F_DISPATCH | F_LINEAR_MOVE)) != 0 { return false; }
+    if factor >= 0 {
+        return perf_number(p, minus.left, count - 1) && perf_binding(
+            p,
+            minus.right,
+            sym
+        );
+    }
+    return perf_number(p, minus.left, 8 * (count - 1)) && perf_binding(
+        p,
+        perf_scale_byte(p, minus.right),
+        sym
+    );
 }
 
 fn perf_pack(
@@ -98,16 +151,16 @@ fn perf_pack(
         op.type_id > TYPE_U64 ||
         op.right < 0 { return; }
     let bits = p.types[op.type_id].count;
-    let amount = p.nodes[op.right];
     if seq.kind == N_INTEGER &&
         seq.integer >= 2 &&
         seq.integer <= 8 &&
         8 * seq.integer <= bits {
-        if amount.kind != N_BINARY || amount.integer != T_MUL ||
-            !(perf_number(p, amount.left, 8) && perf_binding(p, amount.right, sym) ||
-                    perf_number(p, amount.right, 8) && perf_binding(p, amount.left, sym)) {
-            return;
-        }
+        if !perf_pack_order(
+            p,
+            op.right,
+            sym,
+            seq.integer
+        ) { return; }
     } else if !perf_binding(p, op.right, sym) || !perf_literal_bytes(p, seq, bits) {
         return;
     }

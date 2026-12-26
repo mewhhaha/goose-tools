@@ -32,6 +32,40 @@ fn main() {
 }
 """, "for i in n { if contains(s,q) { total += i; } }",
          "if n > 0 && contains(s,q) { for i in n { total += i; } }"),
+    "packed-bytes/big-endian": ("""
+fn encode(dst: u8[>..]&, v: i64) {
+    for k in 4 { dst.push(((v >> (24 - 8*k)) & 255) as! u8); }
+}
+fn main() {
+    var dst: u8[>..] = [];
+    for n in 1048576 { encode(dst, n * 4097); }
+    var total = 0;
+    for c, i in dst { total += c * (i % 5 + 1); }
+    print(total);
+}
+""", "for k in 4 { dst.push(((v >> (24 - 8*k)) & 255) as! u8); }",
+         "dst.append([(v>>24) as! u8,(v>>16) as! u8,(v>>8) as! u8,v as! u8]);"),
+    "indexed-conversion": ("""
+fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
+    for i in start..src.len { dst.push(src[i]); }
+}
+fn main() {
+    var dst: u16[>..] = [];
+    var src: u8[>..] = [];
+    src.resize(131072, 97);
+    var total = 0;
+    for n in 48 {
+        dst.clear();
+        dst.push(7);
+        src[n] = (n + 1) as! u8;
+        widen(dst,src,1);
+        for b in dst { total += b; }
+    }
+    print(total);
+}
+""", "for i in start..src.len { dst.push(src[i]); }",
+         "let base = dst.len; dst.resize(base + src.len - start, 0); "
+         "for i in start..src.len { dst[base + i - start] = src[i]; }"),
     "packed-bytes": ("""
 fn main() {
     var dst: u8[>..] = [];
@@ -188,7 +222,7 @@ def run(args, ok=(0,)):
     return r.stdout, r.stderr
 
 
-def compile_one(path, source, opt, rule):
+def compile_one(path, source, opt, rule, expected=None):
     src = path.with_suffix(".goose")
     wasm = path.with_suffix(".wasm")
     elf = path.with_suffix(".elf")
@@ -196,6 +230,14 @@ def compile_one(path, source, opt, rule):
     raw, errors = run([TOOL, "lint", "--advice", "--json", src], (0, 1))
     rows = json.loads(raw)
     assert not errors and [r["rule"] for r in rows] == ([rule] if rule else []), rows
+    if rows and "fix" in rows[0]:
+        change = rows[0]["fix"]
+        lo, hi = change["range"]["start"], change["range"]["end"]
+        lines = source.splitlines(keepends=True)
+        assert lo["line"] == hi["line"]
+        line = lines[lo["line"]]
+        lines[lo["line"]] = line[:lo["character"]] + change["newText"].encode() + line[hi["character"]:]
+        assert b"".join(lines) == expected, (rule, "measured rewrite differs from the CLI")
     run([GOOSEW, src, "--target", "wasm-direct", "--wasm-bundled-host",
          "--wasm-names", opt, "-o", wasm])
     run([WTIME, wasm, "--backend", "x64", "-o", elf])
@@ -226,12 +268,14 @@ def compare(pair):
 def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         root = Path(directory).resolve()
-        for rule, (source, old, new) in PAIRS.items():
+        for label, (source, old, new) in PAIRS.items():
+            rule = label.partition("/")[0]
             assert source.count(old) == 1
             for opt in ("-O0", "-O2"):
-                print(rule, opt, flush=True)
-                compare([compile_one(root / "before", source.encode(), opt, rule),
-                         compile_one(root / "after", source.replace(old, new).encode(), opt, None)])
+                print(label, opt, flush=True)
+                replacement = source.replace(old, new).encode()
+                compare([compile_one(root / "before", source.encode(), opt, rule, replacement),
+                         compile_one(root / "after", replacement, opt, None)])
 
 
 if __name__ == "__main__":

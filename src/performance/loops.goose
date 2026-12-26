@@ -81,6 +81,27 @@ fn perf_offset(
     return perf_base(p, base, sym);
 }
 
+// A widening unsigned conversion or an explicit wrapping integer cast.
+// Ordinary narrowing may trap. Leave those loops and custom conversions alone.
+fn perf_index_conversion(
+    p: const Program&,
+    value: Node,
+    src: i64,
+    dst: i64
+) -> bool {
+    if src < TYPE_I8 ||
+        src > TYPE_U64 ||
+        dst < TYPE_I8 ||
+        dst > TYPE_U64 ||
+        dst == src ||
+        (value.flags & (F_LINEAR_MOVE | F_DISPATCH)) != 0 { return false; }
+    if value.kind == N_CAST {
+        if value.type_id != dst { return false; }
+        if (value.flags & F_UNSIGNED) != 0 { return true; }
+    }
+    return src >= TYPE_U8 && dst > src;
+}
+
 fn perf_indexed_push(
     p: const Program&,
     loop_id: i64,
@@ -110,6 +131,24 @@ fn perf_indexed_push(
         if !perf_same_place(p, p.nodes[end].first, x.left) { return; }
     } else if !perf_scalar(p, end) && !perf_place(p, end) { return; }
     let sym = p.nodes[n.first].symbol;
+    let element = p.types[perf_receiver(p, dst)].element;
+    if element != x.type_id {
+        let argument = p.nodes[p.nodes[dst].next];
+        if !perf_binding(p, x.right, sym) || !perf_index_conversion(
+            p,
+            argument,
+            x.type_id,
+            element
+        ) { return; }
+        perf_note(
+            p,
+            rows,
+            p.nodes[push].token,
+            "indexed-conversion",
+            "The loop converts consecutive indexed elements and publishes a new length per push. For large inputs benchmark one checked resize and indexed stores. Preserve range bounds, wrapping, aliasing and partial failures. Extra initialization may cost more."
+        );
+        return;
+    }
     if perf_binding(p, x.right, sym) {
         perf_note(
             p,
@@ -205,15 +244,29 @@ fn perf_loop(
         (n.flags & F_REFERENCE) != 0 { return; }
     let x = p.nodes[dst.next];
     if x.next >= 0 { return; }
+    let input = if x.kind == N_CAST { x.left } else { dst.next };
+    if via >= 0 || input >= 0 && p.nodes[input].kind == N_INDEX {
+        let value = if via >= 0 { via } else { input };
+        // Do not mistake a cast via an intermediate type for a direct copy.
+        if x.kind == N_CAST &&
+            (x.type_id != p.types[ty].element ||
+                    p.nodes[value].type_id == p.types[ty].element) { return; }
+        perf_indexed_push(
+            p,
+            loop_id,
+            op,
+            value,
+            rows
+        );
+        return;
+    }
     if x.type_id != p.types[ty].element {
-        if via < 0 {
-            perf_convert(
-                p,
-                loop_id,
-                op,
-                rows
-            );
-        }
+        perf_convert(
+            p,
+            loop_id,
+            op,
+            rows
+        );
         return;
     }
     if perf_raw_sequence(p, n.left, x.type_id) &&
@@ -227,14 +280,6 @@ fn perf_loop(
             call.token,
             "push-loop",
             "The sole loop operation pushes each unchanged scalar with a length update per element. Consider append after checking overlap, capacity visibility and failure order."
-        );
-    } else if via >= 0 || x.kind == N_INDEX {
-        perf_indexed_push(
-            p,
-            loop_id,
-            op,
-            if via >= 0 { via } else { dst.next },
-            rows
         );
     } else if x.kind == N_CAST || seq.kind == N_ARRAY {
         if perf_byte_builder(p, ty) {

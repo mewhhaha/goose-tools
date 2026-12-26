@@ -12,7 +12,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
 A type or lifetime error suppresses the performance pass. The 15 warnings below affect the exit
-status. The 85 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+status. The 86 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -116,13 +116,14 @@ The mutation rules require review of all intermediate states and failure points.
 | `push-loop` | One unchanged scalar is pushed per source element. Consider `append`. |
 | `indexed-append` | Consecutive source indices feed pushes. Consider one slice append. |
 | `offset-append` | Each push reads a fixed base plus the loop counter. Check offset arithmetic and empty ranges before slicing. |
+| `indexed-conversion` | A counter reads consecutive elements, widens or wraps each integer, and grows the output on every push. Check the range, partial writes and initialization cost before pre-sizing. |
 | `convert-push` | An unsigned conversion also updates length per element. Benchmark pre-sizing and converting into slots against extra initialization. |
 | `fill-loop` | One invariant scalar is pushed for each integer iteration. Check a single resize with fill. |
 | `multiple-fills` | Two independent buffers receive invariant values in one loop. Check separate bulk resizes. |
 | `bulk-push` | The actual `push_n` specialization loops over builtin push. Consider a checked final length and resize. |
 | `byte-pushes` | Adjacent byte pushes publish length separately. Includes wrapping casts of immutable integers, literal shifts and masks. Consider a fixed append of two to eight bytes. |
 | `literal-byte-loop` | A loop pushes a short fixed list of literal bytes. Consider a fixed byte append. |
-| `packed-bytes` | Fixed shifts extract two to eight bytes from one scalar. Preserve shift order and conversions in a fixed append. |
+| `packed-bytes` | Fixed shifts extract two to eight bytes from one scalar, including descending shifts in big-endian writers. Preserve shift order and conversions in a fixed append. |
 | `literal-appends` | Adjacent literal appends grow one destination separately. Consider combining literals. |
 | `contiguous-appends` | Adjacent slices touch at the same checked endpoint. Consider a single append. |
 | `resize-zero` | General resize checks are emitted for literal zero. Consider `clear`. |

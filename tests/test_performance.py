@@ -80,7 +80,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 85, 14, 27))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 86, 14, 27))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings - edited, {"repeat-trim"})
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -342,6 +342,15 @@ class Performance(unittest.TestCase):
                                       " >> (8 * inner)) as! u8); } } print(x); }")
                 rows = self.rows(self.entry, 0, "--advice")
                 self.assertEqual([r["rule"] for r in rows], ["packed-bytes"] if value == "outer" else [])
+
+    def test_encoding_loops(self):
+        self.catalogue("encoding_loops", [("packed-bytes", "push")] * 3 +
+                       [("indexed-conversion", "push")] * 4)
+        self.entry.write_text("fn main(){var out: u16[>..] = []; let s = \"abc\"; "
+                              "for i in s.len { out.push(s[i] as u16); } print(out); }")
+        rows = self.rows(self.entry, 1, "--advice")
+        self.assertEqual([r["rule"] for r in rows], ["indexed-conversion", "redundant-cast"])
+        self.assertEqual(self.rows(self.entry, 0, "--performance-only", "--advice"), rows[:1])
 
     def test_buffers(self):
         self.catalogue("buffers", [

@@ -49,6 +49,9 @@ CASES = {
                        "values.resize(values.len + n,q); dst.resize(n,0); print(values);"),
     "resize-tail": ("values.resize(values.len - 1); print(values);", "values.pop_n(1); print(values);"),
     "resize-zero": ("values.resize(0); print(values);", "values.clear(); print(values);"),
+    "indexed-conversion": ("var a: u16[>..] = []; for i in 1..s.len { a.push(s[i]); } print(a);",
+                           "var a: u16[>..] = []; a.resize(s.len - 1,0); "
+                           "for i in 1..s.len { a[i-1] = s[i]; } print(a);"),
     "convert-push": ("var a: u32[>..] = []; for c in s { a.push(c); } print(a);",
                      "var a: u32[>..] = []; a.resize(s.len,0); for c,i in s { a[i] = c; } print(a);"),
     "resize-push": ("values.resize(values.len + 1,q); print(values);", "values.push(q); print(values);"),
