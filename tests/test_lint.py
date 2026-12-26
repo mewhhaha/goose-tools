@@ -89,6 +89,15 @@ class Lint(unittest.TestCase):
         self.assertEqual(lint("--json", self.main), lint("--json", "./main.goose", cwd=self.root))
         self.compare_editor(self.main, rows)
 
+    def test_cli_performance_findings_do_not_enter_the_editor(self):
+        entry = ROOT / "tests/performance/queries.goose"
+        self.assertEqual(len(self.report(entry, 1)), 8)
+        client = self.compare_editor(entry, [])
+        actions = client.ask("textDocument/codeAction", {
+            "textDocument": {"uri": client.uri(entry)}, "range": self.report(entry, 1)[0]["range"],
+            "context": {"diagnostics": [], "only": ["quickfix"]}})
+        self.assertFalse(actions)
+
     def test_build_file_error(self):
         self.main.write_text("fn main() {}")
         companion = self.main.with_suffix(".build")

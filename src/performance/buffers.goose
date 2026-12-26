@@ -80,7 +80,7 @@ fn perf_pack(
             rows,
             at,
             "literal-byte-loop",
-            "The loop pushes a fixed list of two to eight byte values individually. A single fixed byte append can reserve and publish once if partial writes and failure order permit."
+            "The loop pushes a fixed list of two to eight byte values individually. At -O2 a fixed byte append can reserve and publish once. Check partial writes and failure order."
         );
         return;
     }
@@ -116,7 +116,7 @@ fn perf_pack(
         rows,
         at,
         "packed-bytes",
-        "This fixed loop extracts bytes from one scalar and extends the buffer per byte. Consider a fixed byte append in the same shift order if conversion, capacity and failure behavior permit."
+        "This fixed loop extracts bytes from one scalar and extends the buffer per byte. At -O2 benchmark a fixed append in the same shift order if conversion, capacity and failure behavior permit. It can cost more at -O0."
     );
 }
 

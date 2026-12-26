@@ -81,7 +81,7 @@ fn perf_batch(
             rows,
             a.token,
             "byte-pushes",
-            "Adjacent byte pushes update one buffer length separately. A fixed append of 2 to 8 bytes can reserve and publish once in direct Wasm. Review partial writes and failure order."
+            "Adjacent byte pushes update one buffer length separately. At -O2 a fixed append of 2 to 8 bytes can reserve and publish once in direct Wasm. Review partial writes and failure order."
         );
     } else if kind == 2 {
         perf_note(

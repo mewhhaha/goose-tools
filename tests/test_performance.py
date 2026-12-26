@@ -347,6 +347,34 @@ class Performance(unittest.TestCase):
             ("loop-scan", "rfind"), ("loop-scan", "compare"),
         ])
 
+    def test_program_wide_rewrite_vetoes(self):
+        body = ('fn f(s: const u8[:], t: const u8[:]) { let x = find(s,t); '
+                'let y = find(s,t); print(x,y); } ')
+        for prefix, before in [
+            ('thread_fn worker(){print(1);} ', 'thread_wait(thread_spawn(worker));'),
+            ('', 'var word = 1; let ref: i64&? = &word; var view: u8[8]& = ref as! u8[8]&; print(view[0]);'),
+        ]:
+            with self.subTest(before=before):
+                self.entry.write_text('import std; ' + prefix + body + 'fn main(){' + before + ' f("ab","a");}')
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        self.entry.write_text('import std; ' + body.replace("fn f(", "fn f<T>(unused:T,") +
+                              'fn main(){ f(1,"ab","a"); f(true,"aba","b"); }')
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_utf8_adjacent_edits_and_comment_conservation(self):
+        source = ('import std;\r\nfn f(s:const u8[:], t:const u8[:]) { print("🪿"); '
+                  'let a = find(s,t); /* keep */ let b = find(s,t); let c = starts_with(s,t); print(a,b,c); }\r\n'
+                  'fn main() { f("é","e"); }\r\n').encode()
+        self.entry.write_bytes(source)
+        rows = self.rows(self.entry, 1)
+        self.assertEqual([r["rule"] for r in rows], ["duplicate-scan", "reuse-prefix"])
+        self.assertEqual([r["fix"]["newText"] for r in rows], ["a", "b == 0"])
+        after = edit(source, [r["fix"] for r in rows])
+        self.assertEqual(after, source.replace(b"b = find(s,t)", b"b = a")
+                         .replace(b"c = starts_with(s,t)", b"c = b == 0"))
+        self.entry.write_bytes(after)
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))
