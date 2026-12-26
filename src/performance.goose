@@ -118,6 +118,11 @@ fn perf_trim(
         if simple { k + 2 } else { -1 },
         if simple { k + 6 } else { -1 }
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[n.first].token,
+        fact: "inner trim covers this boundary",
+        input: p.nodes[n.first].first
+    };
 }
 
 // A checked node may appear under a compile-time branch, a zero-trip

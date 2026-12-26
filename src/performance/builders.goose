@@ -1,5 +1,6 @@
 // Batch only neighboring statements on one checked place. The suggestions
 // change partial failure behavior, so never synthesize an edit for them.
+import performance.evidence;
 import performance.flow;
 
 fn perf_contiguous(
@@ -224,6 +225,7 @@ fn perf_overwrite(
         p.nodes[target.right].symbol != p.nodes[iter.first].symbol { return; }
     let val = p.nodes[assign.right];
     if val.type_id != p.types[dst.type_id].element { return; }
+    let mark = rows.len;
     if perf_scalar(p, assign.right) {
         perf_note(
             p,
@@ -249,5 +251,15 @@ fn perf_overwrite(
             "resize-copy",
             "resize fills an empty local before a contiguous copy overwrites every slot. Consider appending the input prefix directly if bounds, overlap and partial failures permit."
         );
+    }
+    if rows.len > mark {
+        rows[mark].evidence = PerfEvidence {
+            token: assign.token,
+            fact: "loop targets every newly filled slot",
+            receiver: n.first,
+            input: if val.kind == N_INDEX { val.left } else { assign.right },
+            iterations: perf_iterations(p, iter.left),
+            element_bytes: p.types[val.type_id].size
+        };
     }
 }

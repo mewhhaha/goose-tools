@@ -1,5 +1,6 @@
 // A closed set of byte queries in the pinned standard library. The
 // checker's effect summaries are a veto only. They are not a purity oracle.
+import performance.evidence;
 import performance.facts;
 import performance.invariants;
 
@@ -355,6 +356,7 @@ fn perf_guarded_update(
             rows
         ) { return; }
     if !advice { return; }
+    let mark = rows.len;
     if compared {
         perf_note(
             p,
@@ -363,9 +365,7 @@ fn perf_guarded_update(
             "loop-query-guard",
             "Every iteration compares the same checked byte query with an invariant scalar. Only the local accumulator changes. Consider caching the predicate at first use, preserving zero trips, traps and update order."
         );
-        return;
-    }
-    if name == "contains" {
+    } else if name == "contains" {
         perf_note(
             p,
             rows,
@@ -382,6 +382,14 @@ fn perf_guarded_update(
             "Every iteration tests the same byte boundary on unchanged parameters. Only a fresh scalar can change. Consider caching the test on first use, preserving zero trips and the updates."
         );
     }
+    if rows.len == mark { return; }
+    let loop_node = p.nodes[perf_statement(p, decl.next)];
+    rows[mark].evidence = PerfEvidence {
+        token: loop_node.token,
+        fact: "loop with an invariant read-only predicate",
+        input: p.nodes[call].first,
+        iterations: perf_iterations(p, loop_node.left)
+    };
 }
 
 // Counted integer loops, a parameter-bounded range, or iteration by
@@ -519,6 +527,7 @@ fn perf_accumulate(
         ) { return; }
     if !advice { return; }
     let at = p.nodes[part].token;
+    let mark = rows.len;
     if name == "hash" {
         perf_note(
             p,
@@ -546,5 +555,13 @@ fn perf_accumulate(
             "loop-scan",
             "Each iteration scans the same byte parameters. The only write updates a fresh i64 local. Consider caching on the first iteration, preserving zero trips and the updates."
         );
+    }
+    if rows.len > mark {
+        rows[mark].evidence = PerfEvidence {
+            token: n.token,
+            fact: "loop with an invariant read-only query",
+            input: p.nodes[part].first,
+            iterations: perf_iterations(p, n.left)
+        };
     }
 }

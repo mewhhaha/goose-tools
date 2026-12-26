@@ -76,7 +76,16 @@ class Performance(unittest.TestCase):
                     self.assertEqual(rows, [])
                     continue
                 self.assertTrue(rows)
+                lines = path.read_bytes().split(b"\n")
                 for row in rows:
+                    proof = row["evidence"]
+                    self.assertTrue(proof["fact"].strip())
+                    a, b = proof["range"]["start"], proof["range"]["end"]
+                    self.assertEqual(a["line"], b["line"])
+                    self.assertTrue(0 <= a["line"] < len(lines))
+                    line = lines[a["line"]]
+                    self.assertTrue(0 <= a["character"] < b["character"] <= len(line))
+                    self.assertTrue(line[a["character"]:b["character"]].decode().strip())
                     self.assertIn(row["severity"], ("warning", "advice"))
                     self.assertTrue(row["message"].strip())
                     rule = row["rule"]
@@ -106,6 +115,41 @@ class Performance(unittest.TestCase):
         cases, = [node.value for node in tree.body if isinstance(node, ast.Assign)
                   and any(isinstance(t, ast.Name) and t.id == "CASES" for t in node.targets)]
         self.assertCountEqual([ast.literal_eval(k) for k in cases.keys], (warnings | advice) - edited)
+
+    def test_related_tokens(self):
+        # The same move may have different receivers, uses and input paths.
+        # Verify the checked operand, not just the presence of a second range.
+        def evidence(fixture, status, rule):
+            path = COSTS.with_name(fixture + ".goose")
+            data = path.read_bytes()
+            for row in self.rows(path, status, "--advice", "--no-fixes"):
+                if row["rule"] != rule:
+                    continue
+                fact = row["evidence"].copy()
+                a, b = span(data, fact.pop("range"))
+                start, _ = span(data, row["range"])
+                yield data[a:b].decode(), a < start, fact
+
+        saved, = evidence("passes", 0, "copy-length")
+        self.assertEqual(saved, ("len", False, {"input": "a", "fact": "length of the materialized result"}))
+        sort, = evidence("passes", 0, "repeat-sort")
+        self.assertEqual(sort, ("sort", True, {"receiver": "a", "operations": 2, "elementBytes": 1,
+                                             "fact": "previous call on the same sequence"}))
+        fill, = evidence("passes", 0, "overwritten-fill")
+        self.assertEqual(fill[:2], ("fill", False))
+        bulk, = evidence("passes", 0, "bulk-push")
+        self.assertNotIn("iterations", bulk[2])
+        reserve, = evidence("storage", 1, "dictionary-reserve")
+        self.assertEqual(reserve, ("32", True, {"receiver": "d", "input": "i", "iterations": 32,
+                                              "fact": "consecutive loop index keys"}))
+        lookup, = evidence("storage", 1, "dictionary-remove")
+        self.assertEqual(lookup, ("contains", True, {"receiver": "d", "input": "v",
+                                                    "fact": "membership check on the same key"}))
+        copies = list(evidence("tails", 1, "resize-tail-copy"))
+        self.assertEqual([(t, prev, f["receiver"], f["input"]) for t, prev, f in copies],
+                         [("copy_from", False, "b.data", "b.data"), ("copy_from", False, "b.data", "src")])
+        inner, = evidence("costs", 1, "repeat-trim")
+        self.assertEqual(inner, ("trim", False, {"input": "s", "fact": "inner trim covers this boundary"}))
 
     def test_timing_inputs_match_the_cli(self):
         # Exercise the actual commands and byte ranges even on machines without

@@ -72,7 +72,12 @@ fn perf_head_note(
             end,
             test
         );
-    }
+    } else { return; }
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: end,
+        fact: "search result compared with offset zero",
+        input: b.first
+    };
 }
 
 fn perf_head_context(
@@ -170,4 +175,9 @@ fn perf_prefix(
             "position can scan the whole byte input but the comparison only tests offset zero. Consider a nonempty check and first-byte comparison, negating the whole test for !=."
         );
     }
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[n.right].token,
+        fact: "search result compared with offset zero",
+        input: p.nodes[n.left].first
+    };
 }

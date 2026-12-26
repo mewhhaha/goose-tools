@@ -1,5 +1,6 @@
 // Costs in the pinned mutating algorithms. Keep all of these conditional.
 // Even writing the same bytes can be observable through aliased memory.
+import performance.evidence;
 import performance.flow;
 import performance.materials;
 
@@ -59,6 +60,14 @@ fn perf_push_n(
         "bulk-push",
         "This push_n specialization loops over builtin push with one length update per element. Consider resize to the checked final length for nonnegative counts if capacity and failure order permit."
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[count].token,
+        fact: "count passed to the push loop",
+        receiver: dst,
+        input: v,
+        iterations: perf_iterations(p, count),
+        element_bytes: p.types[p.types[ty].element].size
+    };
 }
 
 fn perf_pass(
@@ -101,6 +110,7 @@ fn perf_pass(
         t.kind == TY_ARRAY &&
         t.array_kind == A_FIXED &&
         t.count < 2 { return; }
+    let mark = rows.len;
     if name == "reverse" {
         // Each pair cancels. Do not propose two overlapping pairs in a triple.
         if n.next >= 0 &&
@@ -167,6 +177,19 @@ fn perf_pass(
             );
         }
     }
+    if rows.len > mark {
+        rows[mark].evidence = PerfEvidence {
+            token: if name == "fill" { n.token } else { p.nodes[prev].token },
+            fact: if name == "fill" {
+                "following fill of the same sequence"
+            } else {
+                "previous call on the same sequence"
+            },
+            receiver: dst,
+            element_bytes: p.types[t.element].size,
+            operations: 2
+        };
+    }
 }
 
 // Check that no other use observes the newly sorted order. A heap only
@@ -210,6 +233,7 @@ fn perf_extremum(
         (index.flags & (F_FROM_END | F_DISPATCH | F_REFERENCE_CONTEXT | F_SYNTHETIC | F_REACHABLE | F_CHECKED)) != (F_REACHABLE | F_CHECKED) ||
         !perf_same_place(p, index.left, dst) { return; }
     let pos = p.nodes[index.right];
+    let mark = rows.len;
     if uses == 2 && pos.kind == N_INTEGER && pos.integer == 0 {
         if name == "make_heap" {
             perf_note(
@@ -248,6 +272,15 @@ fn perf_extremum(
             "sort-extremum",
             "A fresh integer copy is sorted just to read the last element. Consider max on the original if empty-input traps and allocation failure behavior permit."
         );
+    }
+    if rows.len > mark {
+        rows[mark].evidence = PerfEvidence {
+            token: pos.token,
+            fact: if uses == 2 { "read of the first slot" } else { "read of the last slot" },
+            receiver: dst,
+            input: p.nodes[v.right].first,
+            element_bytes: p.types[elem].size
+        };
     }
 }
 

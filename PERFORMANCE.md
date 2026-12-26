@@ -18,8 +18,13 @@ status. The 90 suggestions require `--advice`, carry severity `advice`, never in
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
-Some findings include an `evidence` object. Its `range` points to a supporting token in the same file.
-The `fact` explains its role. Simple paths can supply `receiver` and `input`. For example, on
+Every performance finding has an `evidence` object. Its `range` points to a supporting token in the
+same file. The `fact` explains its role. For example, a second sort points back to the first sort.
+A saved copy used only for its length points forward to `len`. The two ranges can overlap, as
+when a zero inside `resize(0)` explains the replacement. If the checker cannot tie the evidence
+to that source, the linter withholds the finding and edit. Compiler messages are independent.
+
+Simple paths can supply `receiver` and `input`. For example, on
 `for i in 1440000 { pixels.push(255); }` the loop supplies `iterations: 1440000` and
 `elementBytes: 1`. A variable trip count stays absent. These are counts if the loop completes.
 When space is proven, `spaceFor` is a lower bound in elements on the room available before the loop.

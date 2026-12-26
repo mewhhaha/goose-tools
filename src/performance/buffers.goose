@@ -290,6 +290,7 @@ fn perf_resize(
         x.right < 0 ||
         !perf_builtin(p, x.left, 21) ||
         !perf_same_place(p, n.first, p.nodes[x.left].first) { return; }
+    let mark = rows.len;
     if x.integer == T_MINUS &&
         x.next < 0 &&
         p.nodes[x.right].kind == N_INTEGER &&
@@ -315,5 +316,16 @@ fn perf_resize(
             "resize-push",
             "Growing by exactly one scalar via resize emits general growth and fill code. Consider push if length overflow and failure behavior permit."
         );
+    }
+    if rows.len > mark {
+        rows[mark].evidence = PerfEvidence {
+            token: p.nodes[x.right].token,
+            fact: if x.integer == T_MINUS {
+                "literal decrease from the same buffer length"
+            } else {
+                "one past the same buffer length"
+            },
+            receiver: n.first
+        };
     }
 }

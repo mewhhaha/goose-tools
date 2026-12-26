@@ -6,7 +6,7 @@ import lsp.lookup;
 
 const PERF_STD: const u8[:] = embed_file("../../build/lint-std.txt");
 
-// Optional supporting location in the same source. Only measurements
+// Performance rows require a same-source location. Only measurements
 // proven by the checked tree are filled in. A loop's iterations are a
 // static trip count on completion, never a claim about a sampled run.
 struct PerfEvidence {

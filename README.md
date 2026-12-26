@@ -70,7 +70,9 @@ Text output uses one-based positions, for example
 
 `--json` emits an array of objects with `path`, `rule`, `severity` (`warning`, `error` or opt-in `advice`), `range` and `message`.
 The range has LSP-style `start` and `end` positions with zero-based `line` and `character`. Both formats count UTF-8
-bytes and exclude the end. A clean run prints nothing in text mode and `[]` in JSON mode.
+bytes and exclude the end. Each performance finding also includes `evidence.fact` and `evidence.range`,
+which identify a supporting token such as a prior lookup or the only read of a temporary.
+A clean run prints nothing in text mode and `[]` in JSON mode.
 
 ```sh
 bin/goose-tools lint --advice tests/performance/costs.goose

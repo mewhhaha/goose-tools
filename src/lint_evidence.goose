@@ -6,7 +6,7 @@ import performance.evidence;
 
 fn lint_support(p: const Program&, row: LintRow) -> i64 {
     let e = row.evidence;
-    if e.token < 0 || e.token >= p.tokens.len { return -1; }
+    if e.fact.len == 0 || e.token < 0 || e.token >= p.tokens.len { return -1; }
     let t = p.tokens[e.token];
     let s = p.sources[row.d.source];
     if t.source != row.d.source ||

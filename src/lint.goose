@@ -337,12 +337,23 @@ fn lint_program(
         }
     }
     if p.diagnostics.len == 0 {
+        let first = found.len;
         performance_checks(
             p,
             scopes,
             options.advice,
             found
         );
+        // A specialization or generated token can lack a concrete second
+        // location here. Withhold the finding and its edit together. The
+        // diagnostics before first belong to the compiler, unconditionally.
+        var kept = first;
+        for i in first..found.len {
+            if lint_support(p, found[i]) < 0 { continue; }
+            if kept != i { found[kept] = found[i]; }
+            kept++;
+        }
+        while found.len > kept { found.pop(); }
     }
     var warnings = false;
     for i in found.len {

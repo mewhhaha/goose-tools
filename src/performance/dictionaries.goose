@@ -52,6 +52,7 @@ fn perf_lookup_pair(
     let probe = perf_probe(p, dict, test);
     if probe < 0 { return; }
     let t = p.nodes[call].token;
+    let mark = rows.len;
     if !missing && name == "get" && perf_probe(p, dict, call) == probe {
         perf_note(
             p,
@@ -93,6 +94,14 @@ fn perf_lookup_pair(
                 "On a hit contains probes before insert checks room and searches again. Consider assigning through get if value semantics, growth and reference lifetimes permit."
             );
         }
+    }
+    if rows.len > mark {
+        rows[mark].evidence = PerfEvidence {
+            token: p.nodes[test].token,
+            fact: "membership check on the same key",
+            receiver: perf_borrowed_place(p, test),
+            input: key
+        };
     }
 }
 
@@ -152,6 +161,13 @@ fn perf_reserve(
         "dictionary-reserve",
         "An empty dictionary receives at least six distinct integer keys. The sixth insert grows its initial eight slots. Consider reserve before the loop if memory, failure timing and iteration order permit."
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: count.token,
+        fact: "consecutive loop index keys",
+        receiver: dst,
+        input: key,
+        iterations: count.integer
+    };
 }
 
 // Both arms must reach the same specialized slot search after a room
@@ -277,6 +293,12 @@ fn perf_upsert(
         "dictionary-upsert",
         "contains probes the key before both branches search for its slot. The update callback only assigns the integer also passed to insert. Consider one insert, checking evaluation order, aliasing and growth."
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[hit.first].token,
+        fact: "hit writes the same value inserted on a miss",
+        receiver: receiver,
+        input: key
+    };
 }
 
 fn perf_dictionary(

@@ -351,6 +351,11 @@ fn perf_shrink(
             at,
             at + 3
         );
+        rows[rows.len - 1].evidence = PerfEvidence {
+            token: x.token,
+            fact: "literal zero length",
+            receiver: n.first
+        };
         return true;
     }
     if x.kind != N_BINARY ||
@@ -486,5 +491,10 @@ fn perf_drain(
         call.token + 4,
         step.id
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: call.token,
+        fact: "discarded pop is the only loop action",
+        receiver: call.first
+    };
     return true;
 }

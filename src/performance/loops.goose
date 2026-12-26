@@ -34,6 +34,11 @@ fn perf_front(
             "In this loop insert_at at zero shifts the existing elements. Consider batching in reverse order if intermediate states and failure order permit."
         );
     }
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[index].token,
+        fact: "index zero inside repeated code",
+        receiver: perf_borrowed_place(p, id)
+    };
 }
 
 // Only a single loop counter plus an invariant integer expression. Never

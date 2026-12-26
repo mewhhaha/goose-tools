@@ -421,6 +421,7 @@ fn perf_material(
     if name.len == 0 { return; }
     let n = p.nodes[producer];
     let parent = p.nodes[step.parent];
+    let mark = rows.len;
     if name == "count" {
         perf_count_test(
             p,
@@ -456,7 +457,14 @@ fn perf_material(
                 name,
                 n,
                 rows
-            ) { return; }
+            ) {
+                rows[mark].evidence = PerfEvidence {
+                    token: p.nodes[p.nodes[step.enclosing].right].token,
+                    fact: "test of the result length",
+                    input: n.first
+                };
+                return;
+            }
             perf_length(
                 p,
                 name,
@@ -502,6 +510,30 @@ fn perf_material(
             }
         }
     }
+    if rows.len == mark { return; }
+    // Point to the use, even when it follows the initializer on another
+    // line. Do not present just one of concat's operands as the input.
+    var e = PerfEvidence {
+        token: parent.token,
+        fact: "call consuming the temporary",
+        input: if name == "concat" { -1 } else { n.first }
+    };
+    if parent.kind == N_FOR {
+        e.fact = "iteration over the result";
+    } else if parent.kind == N_INDEX {
+        e.fact = "indexed read of the result";
+    } else if parent.kind == N_BINARY {
+        e.token = p.nodes[parent.right].token;
+        e.fact = if perf_builtin(p, parent.right, 21) {
+            "count compared with the input length"
+        } else { "count compared with zero" };
+    } else if perf_builtin(p, step.parent, 21) {
+        e.fact = "length of the materialized result";
+    } else if perf_builtin(p, step.parent, 25) {
+        e.fact = "append of the materialized result";
+        e.receiver = parent.first;
+    }
+    rows[mark].evidence = e;
 }
 
 // For a view whose sole consumer is len, the temporary cannot supply
@@ -535,6 +567,11 @@ fn perf_slice_length(
         "copy-slice-length",
         "copy duplicates the entire buffer before reading the length of a view. Consider slicing the original, retaining endpoint evaluation and bounds checks if allocation failures are immaterial."
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[id].token,
+        fact: "length of a view backed by the copy",
+        input: source.first
+    };
 }
 
 // Prefer an early-exit opportunity over the general count suggestion.

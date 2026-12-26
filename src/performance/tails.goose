@@ -153,4 +153,11 @@ fn perf_tail_copy(
         "resize-tail-copy",
         "On successful growth resize fills the added tail and copy_from writes the entire tail again. Consider appending the source slice only if it exists before growth. Check overlap, bounds, overflow and failure order."
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[n.next].token,
+        fact: "copy targets the newly filled tail",
+        receiver: n.first,
+        input: b.left,
+        element_bytes: p.types[elem].size
+    };
 }
