@@ -132,6 +132,23 @@ class Performance(unittest.TestCase):
                                   ' print(a,b); } fn main() { f("a","b"); }')
             self.assertEqual(self.rows(self.entry, 0, "--advice"), [], second)
 
+    def test_source_as_data_veto(self):
+        # The checked program can observe the exact source bytes. The old
+        # replacement compiled but changed the printed length of CODE.
+        pair = ('fn pair(s: const u8[:], t: const u8[:]) { '
+                'let a=find(s,t); let b=find(s,t); print(a,b); }\n')
+        main = 'fn main(){pair("abc","bc"); print(CODE.len);}\n'
+        self.entry.write_text('import std; const CODE=embed_file("main.goose");\n' + pair + main)
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        helper = self.entry.with_name('helper.goose')
+        helper.write_text('import std;\n' + pair)
+        self.entry.write_text('import helper; const NAME="./helper.goose"; const CODE=embed_file(NAME);\n' + main)
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        helper.with_name('text.bin').write_bytes(b"an unrelated resource")
+        self.entry.write_text('import helper; const CODE=embed_file("text.bin");\n' + main)
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(row['fix']['newText'], 'a')
+
     def test_nested_positions(self):
         for body in [
             'if yes { for i in n { print(words(s).len); } }',

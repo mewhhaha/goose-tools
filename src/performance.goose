@@ -5,6 +5,52 @@ import performance.dictionaries;
 import performance.passes;
 import performance.queries;
 
+// Source bytes can be program data. source_embed_file leaves a T_STRLIT
+// pointing to the whole embedded file, even for an import or a constant
+// path. Compare actual content so a second spelling cannot hide an alias.
+fn perf_embedded(p: const Program&, source: i64) -> bool {
+    let bytes = source_text(p, source);
+    for &t, i in p.tokens {
+        if t.kind != T_STRLIT || t.text_start < 0 { continue; }
+        if t.text_len == bytes.len && token_is(p, i, "embed_file") &&
+            p.text[t.text_start..t.text_start + t.text_len] == bytes { return true; }
+        // GWEB, NUL, four-letter shader stage, NUL, contents.
+        if t.text_len == bytes.len + 10 && token_is(p, i, "embed_shader") &&
+            p.text[t.text_start + 10..t.text_start + t.text_len] == bytes {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Only pay for the embedded source check when there is a candidate edit.
+// The read-only cost report is valid, but even a scalar substitution can
+// change the program's output in this case. Withhold the suggestion too.
+fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&) {
+    var checked: i8[>..] = [];
+    var kept = 0;
+    for i in rows.len {
+        let row = rows[i];
+        if row.reuse >= 0 {
+            if checked.len == 0 {
+                checked.resize(p.sources.len, 0);
+            }
+            let source = row.d.source;
+            if checked[source] == 0 {
+                checked[source] = if perf_embedded(p, source) { -1 } else { 1 };
+            }
+            if checked[source] < 0 { continue; }
+        }
+        if kept != i {
+            rows[kept] = row;
+        }
+        kept++;
+    }
+    while rows.len > kept {
+        rows.pop();
+    }
+}
+
 fn perf_trim(
     p: const Program&,
     lib: i64,
@@ -320,4 +366,5 @@ fn performance_checks(
             );
         }
     }
+    perf_guard_edits(p, rows);
 }

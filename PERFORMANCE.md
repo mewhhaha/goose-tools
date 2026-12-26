@@ -58,6 +58,8 @@ file and recheck. The CLI has no write mode. Conditional suggestions are deliber
    The one permitted predicate is the library’s byte-equality capture in `contains`. A reachable worker
    thread, unsafe reference cast, ambiguous instantiation or unsupported call path blocks the edit.
    Only read-only bytes and scalar values participate. Aliasing between read-only inputs is harmless.
+   If a compiler-expanded embedded resource contains the bytes of a proposed source edit’s file,
+   the linter withholds that edit and its suggestion. A program can print its own source length.
 3. **Order and traps.** The first operation remains where it was, including any assertion on empty
    `min` or `max`. On success a repeated read sees the same bytes. No addition, hash step or floating
    point operation is reassociated. There is no intervening write or new allocation. No operation
