@@ -75,6 +75,25 @@ exit such as `if done { return; }` can stay inline. Break long boolean chains af
 reviewer can compare clauses line by line. Keep one blank line between logical sections. Contiguous
 `extern fn` imports stay together so adding a host symbol costs one line.
 
+A chain with at least three logical operators or more than 72 columns breaks after its operators.
+Count each group independently. A comma in a nested call belongs to the call, and a short alternative
+inside parentheses stays together.
+
+Before
+
+```goose
+if allowed(a,b) && (cached || warm) && visible(x,y) && ready {return;}
+```
+
+After
+
+```goose
+if allowed(a, b) &&
+    (cached || warm) &&
+    visible(x, y) &&
+    ready { return; }
+```
+
 After BOM removal and CRLF normalization, the renderer changes whitespace between tokens and comments
 only. It reparses, compares exact token bytes, parser roles, closing brackets, comment bytes and comment
 positions, then verifies a second render. A failed check leaves that file unchanged. Use `--check`

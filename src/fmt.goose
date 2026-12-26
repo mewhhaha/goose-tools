@@ -581,7 +581,11 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
         return 2;
     }
     if check && verify {
-        fmt_error("goose-tools fmt --verify cannot be combined with --check or --diff");
+        fmt_error(if diff {
+            "goose-tools fmt takes --diff or --verify, not both"
+        } else {
+            "goose-tools fmt takes --check or --verify, not both"
+        });
         return 2;
     }
 

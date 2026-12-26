@@ -127,6 +127,36 @@ fn run(
         self.assertEqual(self.render(shortened), shortened)
         self.assertIn("return; }", self.render("fn f(){if ready{return;}}"))
 
+    def test_logical_operators_follow_their_own_group(self):
+        src = ("fn f(){if enabled && (cached || warm) && rendered && permitted {return;}"
+               "if alpha(a,b) && beta(c,d) && gamma(e,f) && result(g,h) {return;}"
+               "if (alpha || beta || gamma || delta) && enabled {return;}}")
+        out = self.render(src)
+        self.assertEqual(out, """fn f() {
+    if enabled &&
+        (cached || warm) &&
+        rendered &&
+        permitted { return; }
+    if alpha(a, b) &&
+        beta(c, d) &&
+        gamma(e, f) &&
+        result(g, h) { return; }
+    if (alpha ||
+        beta ||
+        gamma ||
+        delta) && enabled { return; }
+}
+""")
+        changed = out.replace("cached || warm", "warm || cached")
+        self.assertEqual(self.render(changed), changed)
+        # Commas and logical operators inside one argument mustn't
+        # redistribute an unrelated short chain in the next argument.
+        args = self.render("fn f(){send(a&&b&&c&&d, hot&&(fast||warm), g(x,y));}")
+        self.assertIn("hot && (fast || warm),", args)
+        commented = self.render("fn f(){if a && /* keep */ b && c && d{return;}}")
+        self.assertIn("/* keep */", commented)
+        self.assertIn("c &&\n        d", commented)
+
     def test_cli_and_default(self):
         src = "fn f(){a;}"
         self.assertEqual(fmt(stdin=src), (0, "fn f() {\n    a;\n}\n", ""))

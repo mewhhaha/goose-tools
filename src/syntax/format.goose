@@ -66,9 +66,9 @@ fn is_tok(it: const Item&, kind: i64) -> bool {
 fn is_opener(it: const Item&) -> bool {
     return it.kind == I_TOKEN &&
         (it.tok == T_LPAREN ||
-                it.tok == T_LBRACKET ||
-                it.tok == T_LCURLY ||
-                (it.roles & R_ANGLE_OPEN) != 0);
+            it.tok == T_LBRACKET ||
+            it.tok == T_LCURLY ||
+            (it.roles & R_ANGLE_OPEN) != 0);
 }
 
 // A `{` that opens a block, not a list.
@@ -259,10 +259,13 @@ fn style_space(
     let b = y.items[i];
     if a.kind != I_TOKEN || b.kind != I_TOKEN {
         if is_tok(a, T_LPAREN) || is_tok(a, T_LBRACKET) { return false; }
-        return !(is_tok(b, T_RPAREN) || is_tok(b, T_RBRACKET) || is_tok(b, T_COMMA) || is_tok(
-            b,
-            T_SEMI
-        ));
+        return !(is_tok(b, T_RPAREN) ||
+            is_tok(b, T_RBRACKET) ||
+            is_tok(b, T_COMMA) ||
+            is_tok(
+                b,
+                T_SEMI
+            ));
     }
     if spaced(a, b) { return true; }
     var tail: const u8[:] = src[..0];
@@ -286,51 +289,98 @@ fn style_space(
 fn normalize(input: const u8[:], out: u8[>..]&) {
     let start = if starts_with(input, "\xEF\xBB\xBF") { 3 } else { 0 };
     for i in start..input.len {
-        if input[i] == '\r' && peek(input, i + 1) == '\n' && (i == start || input[i - 1] != '\r') {
+        if input[i] == '\r' &&
+            peek(input, i + 1) == '\n' &&
+            (i == start || input[i - 1] != '\r') {
             continue;
         }
         out.push(input[i]);
     }
 }
 
-// A long comparison chain is easier to review one condition at a time.
-// Width counts tokens with canonical spacing, so reindentation and edits
-// to neighboring statements cannot trigger a different break decision.
+// Track logical connectors in the current expression only. Each opener
+// saves its parent's pending operators, so a comma inside a call cannot
+// split the enclosing chain. A short parenthesized alternative stays local.
+struct Clause {
+    first: i64 = 0,
+    column: i64 = -1,
+}
+
+fn finish_clause(
+    y: Layout&,
+    pending: i64[>..]&,
+    clause: Clause,
+    column: i64
+) {
+    let split = pending.len - clause.first >= 3 ||
+        column - clause.column > 72;
+    while pending.len > clause.first {
+        let j = pending.pop();
+        if split &&
+            y.items[j].nl == 0 &&
+            j + 1 < y.items.len &&
+            y.items[j + 1].kind == I_TOKEN {
+            y.items[j + 1].nl = max(y.items[j + 1].nl, 1) as i32;
+        }
+    }
+}
+
+// One flat width counter and two stacks keep nested conditions linear.
+// Count canonical spaces so reindentation cannot affect a break decision.
 fn clauses(src: const u8[:], y: Layout&) {
-    var start = 0;
-    var span = 0;
-    var count = 0;
+    var stack: Clause[>..] = [];
+    var pending: i64[>..] = [];
+    stack.push(Clause {});
+    var flat = 0;
     for i in y.items.len {
         let space = style_space(src, y, i);
         y.items[i].space = space;
         let it = y.items[i];
         if it.kind != I_TOKEN { continue; }
+        for _ in it.closes as i64 {
+            if stack.len <= 1 { break; }
+            finish_clause(
+                y,
+                pending,
+                stack.pop(),
+                flat
+            );
+        }
+        let top = stack.len - 1;
+        let before = flat;
+        if space {
+            flat++;
+        }
+        if stack[top].column < 0 {
+            stack[top].column = flat;
+        }
         if it.tok == T_SEMI ||
             it.tok == T_COMMA ||
             it.tok == T_LCURLY ||
             it.tok == T_RCURLY ||
             it.tok == T_FATARROW {
-            if count >= 3 || count > 0 && span > 72 {
-                for j in start..i {
-                    let op = y.items[j];
-                    if (is_tok(op, T_ANDAND) || is_tok(op, T_OROR)) && op.nl == 0 &&
-                        y.items[j + 1].kind == I_TOKEN {
-                        y.items[j + 1].nl = max(y.items[j + 1].nl, 1) as i32;
-                    }
-                }
-            }
-            start = i + 1;
-            span = 0;
-            count = 0;
-        } else {
-            if it.tok == T_ANDAND || it.tok == T_OROR {
-                count++;
-            }
-            span += width(src[it.start..it.end]);
-            if space && i != start {
-                span++;
-            }
+            finish_clause(
+                y,
+                pending,
+                stack[top],
+                before
+            );
+            stack[top] = Clause { first: pending.len };
+        } else if it.tok == T_ANDAND || it.tok == T_OROR {
+            pending.push(i);
         }
+        flat += width(src[it.start..it.end]);
+        if is_opener(it) {
+            stack.push(Clause { first: pending.len });
+        }
+    }
+    while stack.len > 0 {
+        finish_clause(
+            y,
+            pending,
+            stack.pop(),
+            flat
+        );
     }
 }
 
@@ -384,13 +434,15 @@ fn measure(
             }
             let trailing = is_tok(y.items[last], T_COMMA);
             let head = y.items[o + 1];
-            let exit = is_tok(head, T_RETURN) || is_tok(head, T_BREAK) || is_tok(
-                head,
-                T_CONTINUE
-            );
+            let exit = is_tok(head, T_RETURN) ||
+                is_tok(head, T_BREAK) ||
+                is_tok(
+                    head,
+                    T_CONTINUE
+                );
             let short_value = (open.roles & R_BRANCH) != 0 &&
                 (!g.semi ||
-                        exit) &&
+                    exit) &&
                 g.statements == 1 &&
                 !g.nested &&
                 flat - g.width <= 24;
@@ -403,14 +455,14 @@ fn measure(
                 g.commas > 0;
             if i > o + 1 &&
                 (body &&
-                        !short_value ||
-                        (open.roles & R_ARMS) != 0 ||
-                        list &&
-                        (many ||
-                                fields ||
-                                trailing ||
-                                g.nested &&
-                                g.commas > 0)) {
+                    !short_value ||
+                    (open.roles & R_ARMS) != 0 ||
+                    list &&
+                    (many ||
+                        fields ||
+                        trailing ||
+                        g.nested &&
+                        g.commas > 0)) {
                 g.vertical = true;
             }
             if stack.len > 0 && (g.vertical || g.nested) {
@@ -420,7 +472,7 @@ fn measure(
                 g.vertical = false;
             }
             g.width = if (list ||
-                    short_value) &&
+                short_value) &&
                 !g.nested &&
                 i > o + 1 { flat - g.width } else { 0 };
             groups[o] = g;
@@ -488,7 +540,7 @@ fn layout(
             let boundary = close < 0 &&
                 top < 0 &&
                 (prev.tok == T_SEMI ||
-                        prev.tok == T_RCURLY);
+                    prev.tok == T_RCURLY);
             if close >= 0 && groups[close].vertical {
                 lines = 1;
             }
@@ -499,7 +551,7 @@ fn layout(
                 close < 0 &&
                 vertical &&
                 (entry ||
-                        prev.tok == T_SEMI) {
+                    prev.tok == T_SEMI) {
                 lines = max(lines, 1);
             }
             else if lines > 0 &&
@@ -510,7 +562,10 @@ fn layout(
                 prev.tok != T_FATARROW &&
                 !is_block(it) &&
                 it.tok != T_ELSE {
-                continuation = true;
+                // A grouping parenthesis already contributed one level.
+                // A list item or a block condition still needs its own.
+                let grouped = top >= 0 && is_tok(y.items[top], T_LPAREN) && !list;
+                continuation = !grouped;
             }
             // Contiguous host imports form one list. Do not insert a
             // spacer for every symbol, or remove an intentional group break.
@@ -521,7 +576,7 @@ fn layout(
                 !adjacent_externs &&
                 last == i - 1 &&
                 (major_decl(it.tok) ||
-                        prev.tok == T_RCURLY) {
+                    prev.tok == T_RCURLY) {
                 lines = 2;
             }
             if boundary {
