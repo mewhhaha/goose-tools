@@ -1,4 +1,9 @@
-"""Matched direct Wasm/AOT samples. Run after ./build.sh from the repository root."""
+"""Matched direct Wasm/AOT samples. Run after ./build.sh from the repository root.
+
+With no arguments, measure every warning rule and selected manual alternatives.
+Pass a rule ID for all of its workloads or a label such as shift-right/short for one.
+"""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -42,7 +47,139 @@ fn main(){
             "while i > low { a[i] = a[i-1]; if low >= 0 { a[low + 1..i].move_from(a[low..i - 1]); i = low; } else { i -= 1; } }")
 
 
+def left_shift(size, count, start):
+    return ("""
+fn shift(data: u8[:], at: i64) {
+    for i in at + 1..data.len { data[i - 1] = data[i]; }
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(SIZE, 7);
+    var total = 0;
+    for n in REPEATS {
+        data[LAST] = (n+1) as! u8;
+        shift(data[..], START);
+        total += data[PREVIOUS];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""".replace("SIZE", str(size)).replace("LAST", str(size - 1))
+        .replace("PREVIOUS", str(size - 2)).replace("REPEATS", str(count)).replace("START", start),
+        "for i in at + 1..data.len { data[i - 1] = data[i]; }",
+        "if at + 1 < data.len { let i = at + 1; data[i - 1] = data[i]; data[i..data.len - 1].move_from(data[i + 1..]); }")
+
+
+def indexed_conversion(size, count):
+    return ("""
+fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
+    for i in start..src.len { dst.push(src[i]); }
+}
+fn main() {
+    var dst: u16[>..] = [];
+    var src: u8[>..] = [];
+    src.resize(SIZE, 97);
+    var total = 0;
+    for n in REPEATS {
+        dst.clear();
+        dst.push(7);
+        src[INDEX] = (n + 1) as! u8;
+        widen(dst,src,1);
+        for b in dst { total += b; }
+    }
+    print(total);
+}
+""".replace("SIZE", str(size)).replace("REPEATS", str(count))
+         .replace("INDEX", "n" if count <= size else f"n%{size}"),
+         "for i in start..src.len { dst.push(src[i]); }",
+         "let base = dst.len; dst.resize(base + src.len - start, 0); "
+         "for i in start..src.len { dst[base + i - start] = src[i]; }")
+
+
+def query(first, second, result, replacement, *, suffix=False):
+    """Change the last byte, or the first byte for a suffix, on alternating calls."""
+    source = """
+import std;
+fn widen(value: u8) -> i64 { return value; }
+fn read_pair(s: const u8[:], t: const u8[:], q: u8) -> i64 {
+    let a = FIRST;
+    let b = SECOND;
+    return RESULT;
+}
+fn main() {
+    var s: u8[>..] = [];
+    var t: u8[>..] = [];
+    s.resize(65536, 97);
+    t.resize(65536, 97);
+    var total = 0;
+    for i in 96 {
+        s[EDGE] = (96+i%2) as! u8;
+        total += read_pair(s, t, 96);
+    }
+    print(total);
+}
+""".replace('FIRST', first).replace('SECOND', second).replace('RESULT', result)
+    return (source.replace('EDGE', '0' if suffix else '65535'),
+            f"let b = {second};", f"let b = {replacement};")
+
+
+def tail(guard, old, new):
+    source = """
+fn release(data: u8[>..]&) {
+    ACTION
+}
+fn main() {
+    var s: u8[>..] = [];
+    var total = 0;
+    for i in 524288 {
+        s.push(i as! u8);
+        total += s[0];
+        release(s);
+        total += s.len;
+    }
+    print(total);
+}
+"""
+    statement = f"data.{old};"
+    if guard:
+        statement = "if data.len > 0 { " + statement + " }"
+    return (source.replace("ACTION", statement), old, new)
+
+
+BOTH = "(if a { 1 } else { 0 }) + (if b { 3 } else { 0 })"
+HIT = "a + (if b { 3 } else { 0 })"
+NUMBER = "widen(a) + widen(b)"
 PAIRS = {
+    "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
+    "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
+    "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
+    "duplicate-comparison": query("compare(s,t)", "compare(s,t)", "a + b*3", "a"),
+    "duplicate-membership": query("contains(s,q)", "contains(s,q)", BOTH, "a"),
+    "reuse-membership": query("position(s,q)", "contains(s,q)", HIT, "a >= 0"),
+    "reuse-prefix": query("find(s,t)", "starts_with(s,t)", HIT, "a == 0"),
+    "reuse-suffix": query("rfind(s,t)", "ends_with(s,t)", HIT, "a >= 0 && a + t.len == s.len", suffix=True),
+    "reverse-comparison": query("compare(s,t)", "compare(t,s)", "a + b*3", "-a"),
+    "reuse-prefix-test": query("starts_with(s,t)", "find(s,t) != 0", BOTH, "!a"),
+    "reuse-byte-test": query("contains(s,q)", "position(s,q) < 0", BOTH, "!a"),
+    "repeat-trim": ("""
+import std;
+fn length(s: const u8[:]) -> i64 {
+    let clean = trim_start(trim(s));
+    return clean.len;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(12, 97);
+    var total = 0;
+    for i in 393216 {
+        data[0] = (32+i%2) as! u8;
+        total += length(data);
+    }
+    print(total);
+}
+""", "trim_start(trim(s))", "trim(s)"),
+    "guarded-pop": tail(True, "resize(data.len - 1)", "pop_n(1)"),
+    "resize-zero": tail(False, "resize(0)", "clear()"),
     "shift-right": right_shift(131072, 64, "n * 3"),
     "shift-right/short": right_shift(33, 262144, "31 - n%4"),
     "shift-right/records": ("""
@@ -138,24 +275,8 @@ fn main() {
     print(total);
 }
 """, "for i in 64 { if contains(s,q) {", "if contains(s,q) { for i in 64 {"),
-    "shift-left/offset": ("""
-fn shift(data: u8[:], at: i64) {
-    for i in at + 1..data.len { data[i - 1] = data[i]; }
-}
-fn main() {
-    var data: u8[>..] = [];
-    data.resize(131072, 7);
-    var total = 0;
-    for n in 64 {
-        data[131071] = (n+1) as! u8;
-        shift(data[..], n * 3);
-        total += data[131070];
-    }
-    for b in data { total += b; }
-    print(total);
-}
-""", "for i in at + 1..data.len { data[i - 1] = data[i]; }",
-        "if at + 1 < data.len { let i = at + 1; data[i - 1] = data[i]; data[i..data.len - 1].move_from(data[i + 1..]); }"),
+    "shift-left/offset": left_shift(131072, 64, "n * 3"),
+    "shift-left/offset-short": left_shift(33, 262144, "31 - n%4"),
     "shift-left": ("""
 fn main() {
     var data: u8[>..] = [];
@@ -329,27 +450,8 @@ fn main() {
 }
 """, "if d.contains(key) { d.update(key,v) { it = v; }; } else { d.insert(key,v); }",
          "d.insert(key,v);"),
-    "indexed-conversion": ("""
-fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
-    for i in start..src.len { dst.push(src[i]); }
-}
-fn main() {
-    var dst: u16[>..] = [];
-    var src: u8[>..] = [];
-    src.resize(131072, 97);
-    var total = 0;
-    for n in 48 {
-        dst.clear();
-        dst.push(7);
-        src[n] = (n + 1) as! u8;
-        widen(dst,src,1);
-        for b in dst { total += b; }
-    }
-    print(total);
-}
-""", "for i in start..src.len { dst.push(src[i]); }",
-         "let base = dst.len; dst.resize(base + src.len - start, 0); "
-         "for i in start..src.len { dst[base + i - start] = src[i]; }"),
+    "indexed-conversion": indexed_conversion(131072, 48),
+    "indexed-conversion/short": indexed_conversion(21, 327680),
     "packed-bytes": ("""
 fn main() {
     var dst: u8[>..] = [];
@@ -551,10 +653,16 @@ def compare(pair):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    rules = {key.partition("/")[0] for key in PAIRS}
+    parser.add_argument("workload", nargs="?", choices=sorted(PAIRS.keys() | rules))
+    selected = parser.parse_args().workload
     with tempfile.TemporaryDirectory(dir="build") as directory:
         root = Path(directory).resolve()
         for label, (source, old, new) in PAIRS.items():
             rule = label.partition("/")[0]
+            if selected and selected not in (label, rule):
+                continue
             assert source.count(old) == 1
             for opt in ("-O0", "-O2"):
                 print(label, opt, flush=True)

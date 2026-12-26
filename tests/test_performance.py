@@ -107,6 +107,33 @@ class Performance(unittest.TestCase):
                   and any(isinstance(t, ast.Name) and t.id == "CASES" for t in node.targets)]
         self.assertCountEqual([ast.literal_eval(k) for k in cases.keys], (warnings | advice) - edited)
 
+    def test_timing_inputs_match_the_cli(self):
+        # Exercise the actual commands and byte ranges even on machines without
+        # a compiler on PATH. The optional script times binaries separately.
+        from performance.measure import PAIRS
+
+        rc, text, err = lint("--list-rules", "--json")
+        self.assertEqual((rc, err), (0, ""))
+        warnings = {r["rule"] for r in json.loads(text)
+                    if r["category"] == "performance" and r["enabledByDefault"]}
+        timed = set()
+        for label, (source, old, new) in PAIRS.items():
+            with self.subTest(workload=label):
+                rule = label.partition("/")[0]
+                self.assertEqual(source.count(old), 1)
+                self.entry.write_text(source)
+                row, = self.rows(self.entry, int(rule in warnings), "--advice")
+                self.assertEqual(row["rule"], rule)
+                expected = source.replace(old, new).encode()
+                if rule in warnings:
+                    self.assertEqual(edit(source.encode(), [row["fix"]]), expected)
+                    timed.add(rule)
+                else:
+                    self.assertNotIn("fix", row)
+                self.entry.write_bytes(expected)
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        self.assertEqual(timed, warnings)
+
     def test_fix_individually_and_together(self):
         rows = self.rows(COSTS, 1)
         fixes = [r["fix"] for r in rows if "fix" in r]
@@ -1116,12 +1143,25 @@ class Performance(unittest.TestCase):
             ("let lo = 12; var i = 6 + 7;", "lo"),
             ("let lo = q.len; var i = lo;", "lo"),
             ("var i = 3 - 4;", "0"),
+            ("var i = 4;", "0"),
+            ("let lo = 7; var i = 11;", "lo"),
+            ("var i = q.len - 1;", "11"),
             ("var i = 8 * 2;", "0"),
         ]:
             with self.subTest(setup):
                 self.entry.write_bytes(src.replace(b"var i=15;", setup.encode())
                                        .replace(b"i>0", b"i>" + lo.encode()))
                 self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+        # A five-byte shift remains eligible. The cutoff counts bytes for
+        # byte slots, not the number of transfers for larger elements.
+        for eligible in [src.replace(b"i=15", b"i=5"), src.replace(b"i>0", b"i>10"),
+                         src.replace(b"u8[16]", b"i64[16]").replace(b"i=15", b"i=4")]:
+            with self.subTest(eligible):
+                self.entry.write_bytes(eligible)
+                row, = self.rows(self.entry, 1)
+                self.assertEqual(row["rule"], "shift-right")
+                self.assertIn(".move_from(", row["fix"]["newText"])
 
     def test_truncate_proofs(self):
         path = COSTS.with_name("cursor.goose")

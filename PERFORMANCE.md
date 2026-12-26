@@ -322,8 +322,11 @@ if i > start {
   References, padding, conditional scans, overloaded operations and extra updates prevent
   a rewrite. A descending loop that propagates earlier writes also fails the test.
 - Suppress known negative limits, impossible fixed-array starts and shifts known to
-  move at most one element. These exclusions use the checker’s constant evaluator
-  and immediately preceding initializers. The replacement relies on no such estimate.
+  move at most one element. For byte-sized slots, also skip shifts bounded above by
+  four elements. This conservative cutoff reflects the short-input benchmark. It is
+  not a break-even prediction. Use the fixed extent, checker’s constant evaluator
+  and immediately preceding initializers only to suppress reports. The replacement
+  does not depend on these estimates.
 
 The direct Wasm builtin uses overlapping `memory.copy`. For records, this can combine many
 small copies of exactly the same total byte count. The slice checks can cost more on short
@@ -538,7 +541,14 @@ form separately and in combination and rechecks the result. It compiles and runs
 and each manual alternative in [differential.py](tests/performance/differential.py) at both optimization
 levels. Set `WASM2WAT` to a compatible executable to also record structural evidence. The examples
 compare finite inputs. Passing them cannot prove a manual rewrite safe for other callers.
-The timing scripts report matched process timings, including startup. `measure_lint.py` accepts
+The timing scripts report matched process timings, including startup. The example runner
+covers every default warning and selected manual alternatives. For one rule, run
+`python3 -B tests/performance/measure.py shift-right`. This includes long byte shifts,
+one-to-four-byte shifts and packed records. Use `shift-right/short` to isolate the small input.
+The tests require exact CLI replacements for warning cases and a clean result on every
+alternative. Wall-clock times are never test thresholds.
+
+`measure_lint.py` accepts
 `--baseline path/to/previous/bin/goose-tools`. Use the same input paths for both versions.
 
 `measure_work.py` compares the original and changed programs on the same fixtures, then adds

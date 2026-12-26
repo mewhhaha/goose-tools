@@ -97,14 +97,18 @@ fn perf_right_useful(
     let floor = if bound.valid { bound.value } else { 0 };
     if floor < 0 { return false; }
     let t = p.types[ty];
-    if t.array_kind == A_FIXED && floor >= t.count - 2 { return false; }
+    // A single transfer leaves no bulk work. For byte-sized slots the
+    // short-workload control also favors scalar shifts through four bytes.
+    // Use this as a conservative reporting cutoff, never a speed guarantee.
+    let cutoff = if p.types[t.element].size == 1 { 4 } else { 1 };
+    if t.array_kind == A_FIXED && floor >= t.count - 1 - cutoff { return false; }
     if site.previous != counter { return true; }
     let initial = p.nodes[counter].right;
     if perf_equal_value(p, initial, test.right) { return false; }
     let high = perf_constant(p, c, initial);
     if !high.valid { return true; }
     if t.array_kind == A_FIXED && high.value >= t.count { return false; }
-    return high.value > floor && high.value - floor > 1;
+    return high.value > floor && high.value - floor > cutoff;
 }
 
 fn perf_shift_right(
@@ -219,9 +223,9 @@ fn perf_shift_right(
         begin,
         "shift-right",
         if known {
-            "The descending loop copies one element and updates a counter per position. Keep the first checked assignment, then move the overlapping range and set the counter once. Short shifts can cost more."
+            "The descending loop copies one element and updates a counter per position. Keep the first checked assignment, then move the overlapping range and set the counter once. The move can cost more on short shifts."
         } else {
-            "The descending loop copies one element and updates a counter per position. Keep the first checked assignment and the negative-limit path. A nonnegative limit permits one overlapping move for the rest. Short shifts can cost more."
+            "The descending loop copies one element and updates a counter per position. Keep the first checked assignment and the negative-limit path. A nonnegative limit permits one overlapping move for the rest. The move can cost more on short shifts."
         },
         false,
         change,
