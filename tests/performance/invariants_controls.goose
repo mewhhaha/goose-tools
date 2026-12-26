@@ -53,6 +53,43 @@ fn check(
             flag += 1;
         }
     }
+    var hits = 0;
+    for i in 1..n {
+        if rfind(s, t) >= i {
+            hits += i;
+        }
+    }
+    var other = 0;
+    for i in n {
+        if find(s, t) == other {
+            other += i;
+        }
+    }
+    var equal = 0;
+    for c in s {
+        if position(s, c) >= 0 {
+            equal += 1;
+        }
+    }
+    var inner = 0;
+    for i in n {
+        if rfind(side(s), t) >= 0 {
+            inner += i;
+        }
+    }
+    var dropped = 0;
+    for i in 1 {
+        if min(s) > q {
+            dropped += i;
+        }
+    }
+    print(
+        hits,
+        other,
+        equal,
+        inner,
+        dropped
+    );
     print(
         total,
         pref,

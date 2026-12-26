@@ -23,6 +23,9 @@ fn main() {
 }
 """
 CASES = {
+    "loop-query-guard": (
+        "var k = 0; for i in n { if rfind(s,t)>=0 { k += i; } } print(k);",
+        "var k = 0; if n>0 && rfind(s,t)>=0 { for i in n { k += i; } } print(k);"),
     "loop-membership": (
         "var k = 0; for i in n { if contains(s,q) { k += i; } } print(k);",
         "var k = 0; if n > 0 && contains(s,q) { for i in n { k += i; } } print(k);"),

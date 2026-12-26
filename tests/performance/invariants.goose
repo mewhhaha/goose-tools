@@ -38,6 +38,36 @@ fn count_bytes(
         let a = compare(s, t);
         comp ^= a;
     }
+    var hits = 0;
+    for i in 1..n {
+        if rfind(s, t) >= 0 {
+            hits += i;
+        }
+    }
+    var equal = 0;
+    for c in s {
+        if 0 == compare(s, t) {
+            equal += 1;
+        }
+    }
+    var score = 0;
+    for i in n {
+        if min(s) <= q {
+            score -= i;
+        }
+    }
+    var missing = 0;
+    for i in n {
+        if !contains(s, q) {
+            missing += i;
+        }
+    }
+    print(
+        hits,
+        equal,
+        score,
+        missing
+    );
     print(
         total,
         pref,

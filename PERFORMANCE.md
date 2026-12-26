@@ -12,7 +12,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
 A type or lifetime error suppresses the performance pass. The 15 warnings below affect the exit
-status. The 87 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+status. The 88 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -97,6 +97,7 @@ outside this model. Never apply edits to a stale document.
 | `loop-scan` | An unchanged byte search or comparison feeds a fresh scalar update. Cache at first use. |
 | `loop-hash` | An unchanged byte hash feeds a fresh scalar update. Cache the hash, keeping all updates. |
 | `loop-reduction` | The same full byte reduction feeds each update. Retain the first iteration’s possible trap. |
+| `loop-query-guard` | A byte query is compared to the same scalar every time. Cache the predicate only after the loop is entered. |
 | `loop-membership` | An unchanged byte search guards a scalar update. Cache the boolean on the first iteration. |
 | `loop-boundary` | An unchanged prefix or suffix test guards a scalar update. Cache the test on the first iteration. |
 | `front-insertion` | `insert_at` at zero can move the suffix each time. Consider a reversed batch. |
@@ -105,7 +106,8 @@ outside this model. Never apply edits to a stale document.
 | `truncate-loop` | A loop tests length and discards individual pops down to a separate bound. Consider a guarded `pop_n` after validating the threshold. |
 | `drain-loop` | A length test and discarded pop repeat until empty. Consider `clear`. |
 
-The query rules require a counted loop with only a narrowly recognized scalar update. A search result
+The query rules accept a count, a half-open range with a parameter end, or by-value iteration over
+a constant byte slice. The only write must be a narrowly recognized update to a fresh scalar. A search result
 may pass through one local or combine with the counter. Preserve zero-trip behavior and arithmetic order.
 The mutation rules require review of all intermediate states and failure points.
 

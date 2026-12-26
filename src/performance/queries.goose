@@ -245,6 +245,7 @@ fn perf_update(
         add.left >= 0 &&
         add.right >= 0 &&
         (add.integer == T_PLUSEQ ||
+            add.integer == T_MINUSEQ ||
             add.integer == T_XOREQ) &&
         (add.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_DIVERGES)) == (F_CHECKED | F_REACHABLE) &&
         perf_binding(p, add.left, decl.symbol) &&
@@ -273,14 +274,52 @@ fn perf_guarded_update(
             p,
             add.right
         )) { return; }
+    // The accumulator can change. Neither a query argument nor the
+    // value it is compared against may depend on the loop or accumulator.
+    let condition = p.nodes[branch.left];
+    var call: i64 = branch.left;
+    let compared = condition.kind == N_BINARY;
+    if compared {
+        if condition.integer < T_EQ ||
+            condition.integer > T_GTEQ ||
+            condition.left < 0 ||
+            condition.right < 0 ||
+            p.nodes[condition.left].type_id != p.nodes[condition.right].type_id ||
+            (condition.flags & (F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != 0 {
+            return;
+        }
+        if perf_scalar(p, condition.right) {
+            call = condition.left;
+        } else if perf_scalar(p, condition.left) {
+            call = condition.right;
+        } else { return; }
+    } else if condition.kind == N_UNARY && condition.integer == T_NOT {
+        call = condition.left;
+    }
     let name = perf_query(
         p,
         scopes,
         lib,
-        branch.left,
+        call,
         owner
     );
-    let at = p.nodes[branch.left].token;
+    if name.len == 0 { return; }
+    let at = p.nodes[call].token;
+    if compared {
+        // Prefer the more specific advice about zero-offset predicates.
+        if (name == "find" || name == "position") &&
+            call == condition.left &&
+            (condition.integer == T_EQ || condition.integer == T_NEQ) &&
+            perf_number(p, condition.right, 0) { return; }
+        perf_note(
+            p,
+            rows,
+            at,
+            "loop-query-guard",
+            "Every iteration compares the same checked byte query with an invariant scalar. Only the local accumulator changes. Consider caching the predicate at first use, preserving zero trips, traps and update order."
+        );
+        return;
+    }
     if name == "contains" {
         perf_note(
             p,
@@ -298,6 +337,37 @@ fn perf_guarded_update(
             "Every iteration tests the same byte boundary on unchanged parameters. Only a fresh scalar can change. Consider caching the test on first use, preserving zero trips and the updates."
         );
     }
+}
+
+// Counted integer loops, a parameter-bounded range, or iteration by
+// value over an immutable byte slice. Exclude user iterators and callbacks.
+fn perf_query_loop(p: const Program&, n: Node) -> bool {
+    if n.kind == N_INTEGER {
+        return n.type_id == TYPE_I64 && n.integer >= 2;
+    }
+    if n.kind == N_RANGE {
+        if n.type_id != TYPE_I64 ||
+            n.left < 0 ||
+            n.right < 0 ||
+            (n.flags & F_INCLUSIVE) != 0 ||
+            p.nodes[n.left].kind != N_INTEGER { return false; }
+        let end = p.nodes[n.right];
+        return end.kind == N_NAME &&
+            end.symbol >= 0 &&
+            p.symbols[end.symbol].flags == S_PARAMETER &&
+            end.type_id == TYPE_I64;
+    }
+    if n.kind != N_NAME ||
+        n.symbol < 0 ||
+        n.type_id < 0 ||
+        p.symbols[n.symbol].flags != S_PARAMETER { return false; }
+    if n.type_id == TYPE_I64 { return true; }
+    let t = p.types[n.type_id];
+    return t.kind == TY_SLICE &&
+        t.flags == TF_CONST &&
+        t.element == TYPE_U8 &&
+        !t.holds_linear &&
+        t.storage == 0;
 }
 
 // Preserve zero trips, trapping searches, and update order. This family
@@ -324,12 +394,7 @@ fn perf_accumulate(
         (n.flags & (F_REFERENCE | F_CHECKED | F_REACHABLE | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) {
         return;
     }
-    let seq = p.nodes[n.left];
-    let by_parameter = seq.kind == N_NAME &&
-        seq.symbol >= 0 &&
-        p.symbols[seq.symbol].flags == S_PARAMETER;
-    let by_literal = seq.kind == N_INTEGER && seq.integer >= 2;
-    if seq.type_id != TYPE_I64 || !by_parameter && !by_literal { return; }
+    if !perf_query_loop(p, p.nodes[n.left]) { return; }
     let counter = p.nodes[n.first].symbol;
     let body = p.nodes[n.right];
     if body.kind != N_BLOCK ||

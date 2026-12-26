@@ -80,7 +80,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 87, 14, 27))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 88, 14, 27))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings - edited, {"repeat-trim"})
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -510,6 +510,8 @@ class Performance(unittest.TestCase):
             ("loop-membership", "contains"), ("loop-boundary", "starts_with"),
             ("loop-boundary", "ends_with"), ("loop-scan", "find"),
             ("loop-scan", "rfind"), ("loop-scan", "compare"),
+            ("loop-query-guard", "rfind"), ("loop-query-guard", "compare"),
+            ("loop-query-guard", "min"), ("loop-membership", "contains"),
         ])
 
     def test_program_wide_rewrite_vetoes(self):
