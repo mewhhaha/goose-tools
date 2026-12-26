@@ -268,6 +268,15 @@ class Performance(unittest.TestCase):
                                       ' print(a,b); } fn main() { f("ab",3); }')
                 self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
+    def test_passes_and_single_use_temporaries(self):
+        self.catalogue("passes", [
+            ("repeat-sort", "sort"), ("double-reverse", "reverse"), ("repeat-case", "to_upper"),
+            ("repeat-case", "to_lower"), ("overwritten-fill", "fill"), ("repeat-dedup", "dedup"),
+            ("bulk-push", "push_n"), ("repeat-heap", "make_heap"), ("heap-extremum", "make_heap"),
+            ("sort-extremum", "sort"), ("sort-extremum", "stable_sort"), ("word-count", "words"),
+            ("copy-length", "copy"), ("append-concat", "concat"),
+        ])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

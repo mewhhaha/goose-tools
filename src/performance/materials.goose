@@ -325,12 +325,16 @@ fn perf_material(
     p: const Program&,
     lib: i64,
     step: PerfStep,
-    rows: LintRow[>..]&
+    rows: LintRow[>..]&,
+    saved: i64 = -1
 ) {
-    perf_slice_length(p, step.id, rows);
-    let name = perf_producer(p, lib, step.id);
+    if saved < 0 {
+        perf_slice_length(p, step.id, rows);
+    }
+    let producer = if saved < 0 { step.id } else { saved };
+    let name = perf_producer(p, lib, producer);
     if name.len == 0 { return; }
-    let n = p.nodes[step.id];
+    let n = p.nodes[producer];
     let parent = p.nodes[step.parent];
     if name == "count" {
         perf_count_test(
@@ -397,7 +401,7 @@ fn perf_material(
                     name,
                     n.token,
                     callee,
-                    n.next,
+                    p.nodes[step.id].next,
                     rows
                 );
             }

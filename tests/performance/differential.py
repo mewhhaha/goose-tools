@@ -23,6 +23,15 @@ fn main() {
 }
 """
 CASES = {
+    "repeat-sort": ("sort(values); sort(values); print(values);", "sort(values); print(values);"),
+    "double-reverse": ("reverse(values); reverse(values); print(values);", "print(values);"),
+    "repeat-case": ("to_upper(values); to_upper(values); print(values);", "to_upper(values); print(values);"),
+    "overwritten-fill": ("fill(values,0); fill(values,q); print(values);", "fill(values,q); print(values);"),
+    "repeat-dedup": ("dedup(values); dedup(values); print(values);", "dedup(values); print(values);"),
+    "bulk-push": ("push_n(dst,q,n);", "dst.resize(n,q);"),
+    "repeat-heap": ("make_heap(values); make_heap(values); print(values);", "make_heap(values); print(values);"),
+    "heap-extremum": ("var h = copy(values); make_heap(h); let v = h[0]; print(v);", "print(min(values));"),
+    "sort-extremum": ("var a = copy(values); stable_sort(a); let v = a[a.len-1]; print(v);", "print(max(values));"),
     "loop-hash": ("var h: u64 = 0; for i in n { h ^= hash(s); } print(h);",
                   "var h: u64 = 0; if n > 0 { let x = hash(s); for i in n { h ^= x; } } print(h);"),
     "loop-reduction": ("var h: u8 = 0; for i in n { h += sum(s); } print(h);",

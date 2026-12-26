@@ -4,16 +4,6 @@ import performance.flow;
 
 const PERF_DICTIONARY: const u8[:] = embed_file("../../build/lint-dictionary.txt");
 
-fn perf_dict_place(p: const Program&, call: i64) -> i64 {
-    let a = p.nodes[call].first;
-    if a < 0 { return -1; }
-    let n = p.nodes[a];
-    if n.kind == N_UNARY &&
-        n.integer == T_BITAND &&
-        (n.flags & F_SYNTHETIC) != 0 { return n.left; }
-    return a;
-}
-
 // The implementation of contains and get/remove must actually call the
 // same specialization of dict_probe. Verify the call in the pinned body.
 fn perf_probe(
@@ -55,8 +45,8 @@ fn perf_lookup_pair(
         p.nodes[key].type_id > TYPE_U64 ||
         !perf_equal_value(p, key, perf_second(p, call)) || !perf_same_place(
             p,
-            perf_dict_place(p, test),
-            perf_dict_place(p, call)
+            perf_borrowed_place(p, test),
+            perf_borrowed_place(p, call)
         ) { return; }
     let probe = perf_probe(p, dict, test);
     if probe < 0 { return; }
@@ -135,7 +125,7 @@ fn perf_reserve(
         body.first < 0 ||
         p.nodes[body.first].next >= 0 ||
         perf_std(p, dict, body.first) != "insert" { return; }
-    let dst = perf_dict_place(p, body.first);
+    let dst = perf_borrowed_place(p, body.first);
     let key = perf_second(p, body.first);
     if dst < 0 ||
         p.nodes[dst].kind != N_NAME ||

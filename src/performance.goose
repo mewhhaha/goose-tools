@@ -2,7 +2,7 @@ import performance.loops;
 import performance.builders;
 import performance.materials;
 import performance.dictionaries;
-
+import performance.passes;
 import performance.queries;
 
 fn perf_trim(
@@ -56,8 +56,22 @@ fn performance_checks(
     seen.resize(p.tokens.len, 0);
     var walked: bool[>..] = [];
     walked.resize(p.nodes.len, false);
+    // Saturate at four. Include reads outside our flow walk, even in
+    // potentially dead arms. Missing an optimization is safer than silently
+    // treating a second observation of an array as a single-use value.
+    var uses: u8[>..] = [];
+    if advice {
+        uses.resize(p.symbols.len, 0);
+    }
     var single_thread = !p.has_unsafe_ref_cast;
     for n in p.nodes {
+        if advice &&
+            n.kind == N_NAME &&
+            n.symbol >= 0 &&
+            (n.flags & F_CHECKED) != 0 &&
+            uses[n.symbol] < 4 {
+            uses[n.symbol]++;
+        }
         if n.kind == N_FUNCTION &&
             (n.flags & (F_THREAD | F_REACHABLE)) == (F_THREAD | F_REACHABLE) {
             single_thread = false;
@@ -188,6 +202,15 @@ fn performance_checks(
                     );
                 }
                 if advice && n.kind == N_CALL {
+                    if single_thread && p.nodes[step.parent].kind == N_BLOCK {
+                        perf_pass(
+                            p,
+                            c,
+                            lib,
+                            step,
+                            rows
+                        );
+                    }
                     if step.repeated {
                         perf_front(
                             p,
@@ -205,6 +228,15 @@ fn performance_checks(
                     if n.next >= 0 &&
                         p.nodes[n.next].token >= 0 &&
                         seen[p.nodes[n.next].token] == 1 {
+                        if advice && p.nodes[step.parent].kind == N_BLOCK {
+                            perf_saved(
+                                p,
+                                lib,
+                                n,
+                                uses,
+                                rows
+                            );
+                        }
                         perf_pair(
                             p,
                             scopes,

@@ -208,3 +208,14 @@ fn perf_second(p: const Program&, id: i64) -> i64 {
     if id < 0 || p.nodes[id].first < 0 { return -1; }
     return p.nodes[p.nodes[id].first].next;
 }
+
+// An ordinary mutable parameter can add one checked implicit borrow.
+fn perf_borrowed_place(p: const Program&, call: i64) -> i64 {
+    let a = p.nodes[call].first;
+    if a < 0 { return -1; }
+    let n = p.nodes[a];
+    if n.kind == N_UNARY &&
+        n.integer == T_BITAND &&
+        (n.flags & F_SYNTHETIC) != 0 { return n.left; }
+    return a;
+}

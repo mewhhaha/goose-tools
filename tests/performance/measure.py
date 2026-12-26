@@ -17,6 +17,29 @@ ENV = dict(os.environ, GOOSEW_DAEMON="0")
 # Isolate the same growable-buffer sizes and work in each pair. The generated
 # harnesses are local, stand-alone programs. Never execute a corpus entry.
 PAIRS = {
+    "sort-extremum": ("""
+import std;
+fn highest(src: u32[>..]&) -> u32 {
+    var a = copy(src);
+    sort(a);
+    let hi = a[a.len - 1];
+    return hi;
+}
+fn main() {
+    var src: u32[>..] = [];
+    var state: u32 = 1234567;
+    for i in 65536 {
+        state = state * 1664525 + 1013904223;
+        src.push(state);
+    }
+    var sum: u64 = 0;
+    for i in 8 {
+        src[i] = i as! u32;
+        sum += highest(src);
+    }
+    print(sum);
+}
+""", "var a = copy(src);\n    sort(a);\n    let hi = a[a.len - 1];", "let hi = max(src);"),
     "fill-loop": ("""
 fn fill_pixels(dst: u8[>..]&) {
     for i in 1440000 { dst.push(255); }
