@@ -39,7 +39,8 @@ fn add_exports(
     word: const u8[:]
 ) {
     var source: u8[>..] = [];
-    if !overlay_read(path, source) || (word.len > 0 && find(source, word) < 0) {
+    if !overlay_read(path, source) ||
+        (word.len > 0 && find(source, word) < 0) {
         return;
     }
     var l = syn::Lexed {};
@@ -65,7 +66,7 @@ fn add_exports(
             name[0] == '_' ||
             name == "main" ||
             (word.len > 0 &&
-                    name != word) { continue; }
+                name != word) { continue; }
         let kept = export_text(e, name);
         e.list.push(Export {
             name: kept,
@@ -120,10 +121,12 @@ fn read_library() {
         if c != '\n' { continue; }
         let file = names[from..i];
         from = i + 1;
-        if file.len <= 6 || !ends_with(file, ".goose") || ends_with(
-            file,
-            "_internal.goose"
-        ) { continue; }
+        if file.len <= 6 ||
+            !ends_with(file, ".goose") ||
+            ends_with(
+                file,
+                "_internal.goose"
+            ) { continue; }
         add_exports(
             library_exports,
             str(standard_library, "/", file),
@@ -180,8 +183,8 @@ fn place_import(
         }
         if depth != 0 ||
             (t.kind != syn::T_IMPORT &&
-                    (t.kind != syn::T_NAMESPACE ||
-                            imported)) { continue; }
+                (t.kind != syn::T_NAMESPACE ||
+                    imported)) { continue; }
         var at = i;
         while l.toks[at].kind != syn::T_SEMI && l.toks[at].kind != syn::T_EOF {
             at++;
@@ -205,7 +208,7 @@ fn place_import(
             }
             if end + 1 < text.len &&
                 (text[end + 1] == '\n' ||
-                        text[end + 1] == '\r') {
+                    text[end + 1] == '\r') {
                 after = end + 1;
             }
         }

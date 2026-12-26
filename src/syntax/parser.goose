@@ -449,7 +449,8 @@ fn at_modifier(p: const Parser&) -> bool {
 }
 
 fn at_par(p: const Parser&) -> bool {
-    return at_word(p, "par") && (ahead(p, 1) == T_FOR || ahead(p, 1) == T_SIMD);
+    return at_word(p, "par") &&
+        (ahead(p, 1) == T_FOR || ahead(p, 1) == T_SIMD);
 }
 
 fn at_reduce(p: const Parser&) -> bool {
@@ -463,7 +464,8 @@ fn at_yield(p: const Parser&) -> bool {
 }
 
 fn at_return_from(p: const Parser&) -> bool {
-    return at_word(p, "from") && (ahead(p, 1) == T_IDENT || ahead(p, 1) == T_COLONCOLON);
+    return at_word(p, "from") &&
+        (ahead(p, 1) == T_IDENT || ahead(p, 1) == T_COLONCOLON);
 }
 
 // ---- Recovery ----
@@ -572,7 +574,8 @@ recursive fn parse_type(p: Parser&) {
 }
 
 recursive fn type_inner(p: Parser&) {
-    if at_word(p, "linear") && (starts_type(ahead(p, 1)) || ahead(p, 1) == T_LPAREN) {
+    if at_word(p, "linear") &&
+        (starts_type(ahead(p, 1)) || ahead(p, 1) == T_LPAREN) {
         advance(p);
     }
     accept(p, T_CONST);
@@ -654,7 +657,7 @@ recursive fn type_primary(p: Parser&) {
             kind <= T_U64 &&
             !p.forbind &&
             (tok(p) == T_IN ||
-                    upto) {
+                upto) {
             advance(p);
             storage_name(p, if upto { "bound type" } else { "index type" });
             let next = tok(p);
@@ -1142,8 +1145,11 @@ recursive fn parse_primary(p: Parser&) -> i64 {
             return E_PLAIN;
         },
     }
-    if p.constcond && ahead(p, 1) == T_LT &&
-        (at_word(p, "has_default") || at_word(p, "same") || at_word(p, "holds_linear")) {
+    if p.constcond &&
+        ahead(p, 1) == T_LT &&
+        (at_word(p, "has_default") ||
+            at_word(p, "same") ||
+            at_word(p, "holds_linear")) {
         const_query(p);
         return E_PLAIN;
     }
@@ -1191,10 +1197,10 @@ recursive fn type_arguments(p: Parser&) -> bool {
     let next = tok(p);
     if !p.failed &&
         (next == T_LPAREN ||
-                (next == T_LCURLY &&
-                        !p.nostruct) ||
-                (next == T_DOT &&
-                        ahead(p, 1) == T_IDENT)) {
+            (next == T_LCURLY &&
+                !p.nostruct) ||
+            (next == T_DOT &&
+                ahead(p, 1) == T_IDENT)) {
         return true;
     }
     backtrack(p, m);
@@ -1285,7 +1291,9 @@ recursive fn const_for(p: Parser&, place: i64) {
         leave(p, c);
         expect(p, T_RBRACKET, "const for constant list");
     } else {
-        if !at_word(p, "fields") && !at_word(p, "types") && !at_word(p, "variants") {
+        if !at_word(p, "fields") &&
+            !at_word(p, "types") &&
+            !at_word(p, "variants") {
             fail(
                 p,
                 "const for source must be fields<T>, variants<E>, types<...>, or [constants]"
@@ -1342,7 +1350,9 @@ recursive fn const_query(p: Parser&) {
 
 // `const assert c, "message";`, unless it declares a constant `assert`.
 fn at_const_assert(p: const Parser&) -> bool {
-    if tok(p) != T_CONST || ahead(p, 1) != T_IDENT || text_at(p, p.at + 1) != "assert" {
+    if tok(p) != T_CONST ||
+        ahead(p, 1) != T_IDENT ||
+        text_at(p, p.at + 1) != "assert" {
         return false;
     }
     let after = ahead(p, 2);

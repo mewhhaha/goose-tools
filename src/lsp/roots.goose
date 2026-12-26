@@ -261,12 +261,13 @@ fn find_roots(path: const u8[:], out: Candidates&) {
                 let candidate = files.text[s.start..s.end];
                 if candidate == path { continue; }
                 budget--;
-                if file_imports(candidate).has_main && program_has(
-                    candidate,
-                    dir,
-                    path,
-                    budget
-                ) {
+                if file_imports(candidate).has_main &&
+                    program_has(
+                        candidate,
+                        dir,
+                        path,
+                        budget
+                    ) {
                     add_candidate(out, candidate, dir);
                 }
             }

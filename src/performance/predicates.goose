@@ -77,8 +77,10 @@ fn perf_count_test(
 ) {
     if parent.kind != N_BINARY || parent.left != id || parent.right < 0 { return; }
     let op = parent.integer;
-    if (op == T_EQ || op == T_NEQ) && perf_builtin(p, parent.right, 21) &&
-        perf_same_place(p, p.nodes[id].first, p.nodes[parent.right].first) && perf_predicate(
+    if (op == T_EQ || op == T_NEQ) &&
+        perf_builtin(p, parent.right, 21) &&
+        perf_same_place(p, p.nodes[id].first, p.nodes[parent.right].first) &&
+        perf_predicate(
             p,
             id
         ) {
@@ -124,7 +126,9 @@ recursive fn perf_read_loop(
     if (n.flags & (F_DISPATCH | F_SYNTHETIC | F_DIVERGES | F_LINEAR_MOVE | F_NONLOCAL)) != 0 {
         return false;
     }
-    if n.kind == N_BLOCK || perf_builtin(p, id, 0) || perf_builtin(p, id, 21) {
+    if n.kind == N_BLOCK ||
+        perf_builtin(p, id, 0) ||
+        perf_builtin(p, id, 21) {
         var item = n.first;
         while item >= 0 {
             if !perf_read_loop(p, item, left) { return false; }
@@ -151,7 +155,8 @@ recursive fn perf_read_loop(
             perf_read_loop(p, n.right, left);
     }
     if n.kind == N_BINARY {
-        return perf_read_loop(p, n.left, left) && perf_read_loop(p, n.right, left);
+        return perf_read_loop(p, n.left, left) &&
+            perf_read_loop(p, n.right, left);
     }
     if n.kind == N_CAST || n.kind == N_UNARY {
         return perf_read_loop(p, n.left, left);
@@ -194,8 +199,8 @@ fn perf_map(p: const Program&, call: i64) -> bool {
         n.right < 0 ||
         (n.flags & (F_DISPATCH | F_SYNTHETIC | F_DIVERGES)) != 0 ||
         (n.integer != T_XOR &&
-                n.integer != T_BITAND &&
-                n.integer != T_BITOR) { return false; }
+            n.integer != T_BITAND &&
+            n.integer != T_BITOR) { return false; }
     return p.nodes[n.left].type_id == n.type_id &&
         p.nodes[n.right].type_id == n.type_id &&
         p.nodes[n.right].kind == N_INTEGER &&

@@ -33,7 +33,8 @@ fn perf_truncate(
         test.integer != T_GT ||
         (test.flags & F_DISPATCH) != 0 ||
         !perf_builtin(p, test.left, 21) ||
-        !perf_same_place(p, call.first, p.nodes[test.left].first) || test.right < 0 {
+        !perf_same_place(p, call.first, p.nodes[test.left].first) ||
+        test.right < 0 {
         return;
     }
     let bound = p.nodes[test.right];
@@ -81,7 +82,8 @@ fn perf_tail_sum(
         n.integer == T_PLUS &&
         n.type_id == TYPE_I64 &&
         (n.flags & (F_DISPATCH | F_SYNTHETIC)) == 0 &&
-        perf_equal_value(p, n.left, base) && perf_equal_value(p, n.right, delta);
+        perf_equal_value(p, n.left, base) &&
+        perf_equal_value(p, n.right, delta);
 }
 
 fn perf_tail_copy(
@@ -92,7 +94,9 @@ fn perf_tail_copy(
     rows: LintRow[>..]&
 ) {
     let n = p.nodes[step.id];
-    if step.previous < 0 || !perf_builtin(p, step.id, 28) || perf_std(p, lib, n.next) != "copy_from" {
+    if step.previous < 0 ||
+        !perf_builtin(p, step.id, 28) ||
+        perf_std(p, lib, n.next) != "copy_from" {
         return;
     }
     let ty = perf_receiver(p, n.first);
@@ -104,7 +108,8 @@ fn perf_tail_copy(
         p.symbols[local.symbol].flags != 0 ||
         local.type_id != TYPE_I64 ||
         (local.flags & (F_VAR | F_CONST | F_REFERENCE | F_SYNTHETIC | F_REUSABLE)) != 0 ||
-        !perf_builtin(p, local.right, 21) || !perf_same_place(
+        !perf_builtin(p, local.right, 21) ||
+        !perf_same_place(
             p,
             n.first,
             p.nodes[local.right].first
@@ -116,8 +121,10 @@ fn perf_tail_copy(
         end.integer != T_PLUS ||
         end.type_id != TYPE_I64 ||
         (end.flags & (F_DISPATCH | F_SYNTHETIC)) != 0 ||
-        !perf_binding(p, end.left, local.symbol) || !perf_scalar(p, end.right) ||
-        p.nodes[end.right].type_id != TYPE_I64 || !perf_scalar(p, end.next) { return; }
+        !perf_binding(p, end.left, local.symbol) ||
+        !perf_scalar(p, end.right) ||
+        p.nodes[end.right].type_id != TYPE_I64 ||
+        !perf_scalar(p, end.next) { return; }
     let fixed = perf_constant(p, c, end.right);
     if fixed.valid && fixed.value <= 0 { return; }
     let elem = p.types[ty].element;
@@ -130,8 +137,10 @@ fn perf_tail_copy(
         b.kind != N_SLICE ||
         b.next >= 0 ||
         ((a.flags | b.flags) & (F_FROM_END | F_TO_END | F_DISPATCH)) != 0 ||
-        !perf_same_place(p, n.first, a.left) || !perf_place(p, b.left) ||
-        !perf_binding(p, a.right, local.symbol) || !perf_tail_sum(
+        !perf_same_place(p, n.first, a.left) ||
+        !perf_place(p, b.left) ||
+        !perf_binding(p, a.right, local.symbol) ||
+        !perf_tail_sum(
             p,
             a.third,
             end.left,
@@ -139,7 +148,8 @@ fn perf_tail_copy(
         ) { return; }
     if b.right < 0 {
         if !perf_equal_value(p, b.third, end.right) { return; }
-    } else if !perf_scalar(p, b.right) || perf_binding(p, b.right, local.symbol) ||
+    } else if !perf_scalar(p, b.right) ||
+        perf_binding(p, b.right, local.symbol) ||
         !perf_tail_sum(
             p,
             b.third,

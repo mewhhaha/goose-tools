@@ -26,16 +26,18 @@ fn perf_producer(
     let n = p.nodes[id];
     let name = perf_std(p, lib, id);
     if (name == "words" ||
-            name == "filter" ||
-            name == "map" ||
-            name == "count") &&
+        name == "filter" ||
+        name == "map" ||
+        name == "count") &&
         perf_empty_input(p, n.first) { return ""; }
     if name == "split" || name == "words" || name == "count" { return name; }
     if !perf_grow(p, n.type_id) { return ""; }
     if name == "map" && perf_map(p, id) { return name; }
     if name == "concat" || name == "filter" && perf_predicate(p, id) { return name; }
     if perf_builtin(p, id, 15) && perf_place(p, n.first) { return "copy"; }
-    if perf_builtin(p, id, 1) && p.nodes[n.first].next < 0 && perf_scalar(p, n.first) {
+    if perf_builtin(p, id, 1) &&
+        p.nodes[n.first].next < 0 &&
+        perf_scalar(p, n.first) {
         return "str";
     }
     return "";
@@ -242,11 +244,12 @@ fn perf_append(
         return;
     }
     if name == "concat" {
-        if perf_same_place(p, dst, n.first) || perf_same_place(
-            p,
-            dst,
-            p.nodes[n.first].next
-        ) { return; }
+        if perf_same_place(p, dst, n.first) ||
+            perf_same_place(
+                p,
+                dst,
+                p.nodes[n.first].next
+            ) { return; }
         perf_note(
             p,
             rows,
@@ -314,7 +317,8 @@ fn perf_render(
                 "concat copies both byte inputs into one buffer before print snapshots it. Consider separate arguments if byte output, host calls and evaluation order permit."
             );
         }
-    } else if name == "str" && (perf_builtin(p, parent, 2) || perf_builtin(p, parent, 1)) {
+    } else if name == "str" &&
+        (perf_builtin(p, parent, 2) || perf_builtin(p, parent, 1)) {
         perf_note(
             p,
             rows,
@@ -370,7 +374,8 @@ fn perf_read(
                 "concat copies both inputs before sum. Consider one accumulator over both inputs in order, preserving element type, overflow, evaluation order and floating-point rounding."
             );
         }
-    } else if (callee == "position" || callee == "contains") && perf_scalar(p, arg) {
+    } else if (callee == "position" || callee == "contains") &&
+        perf_scalar(p, arg) {
         if name == "map" {
             perf_note(
                 p,
@@ -458,7 +463,8 @@ fn perf_material(
                 n.token,
                 rows
             );
-        } else if perf_builtin(p, step.parent, 25) && perf_second(p, step.parent) == step.id {
+        } else if perf_builtin(p, step.parent, 25) &&
+            perf_second(p, step.parent) == step.id {
             perf_append(
                 p,
                 name,
@@ -466,7 +472,9 @@ fn perf_material(
                 parent.first,
                 rows
             );
-        } else if callee == "concat" && name == "concat" && perf_grow(p, parent.type_id) {
+        } else if callee == "concat" &&
+            name == "concat" &&
+            perf_grow(p, parent.type_id) {
             perf_note(
                 p,
                 rows,
@@ -505,12 +513,18 @@ fn perf_slice_length(
 ) {
     if !perf_builtin(p, id, 21) { return; }
     let view = p.nodes[p.nodes[id].first];
-    if view.kind != N_SLICE || !perf_builtin(p, view.left, 15) || (view.flags & (F_FROM_END | F_TO_END)) != 0 {
+    if view.kind != N_SLICE ||
+        !perf_builtin(p, view.left, 15) ||
+        (view.flags & (F_FROM_END | F_TO_END)) != 0 {
         return;
     }
     let source = p.nodes[view.left];
-    if !perf_grow(p, source.type_id) || !perf_place(p, source.first) ||
-        view.right >= 0 && !perf_scalar(p, view.right) || view.third >= 0 && !perf_scalar(
+    if !perf_grow(p, source.type_id) ||
+        !perf_place(p, source.first) ||
+        view.right >= 0 &&
+        !perf_scalar(p, view.right) ||
+        view.third >= 0 &&
+        !perf_scalar(
             p,
             view.third
         ) { return; }
@@ -541,7 +555,7 @@ fn perf_length_test(
     let op = cmp.integer;
     if name == "filter" &&
         (op == T_EQ ||
-                op == T_NEQ) &&
+            op == T_NEQ) &&
         perf_builtin(p, cmp.right, 21) &&
         perf_same_place(p, n.first, p.nodes[cmp.right].first) {
         perf_note(
@@ -557,7 +571,8 @@ fn perf_length_test(
         op != T_NEQ &&
         op != T_GT &&
         op != T_LTEQ { return false; }
-    if name == "split" && perf_number(p, cmp.right, 1) &&
+    if name == "split" &&
+        perf_number(p, cmp.right, 1) &&
         p.nodes[n.first].next >= 0 &&
         p.nodes[p.nodes[n.first].next].type_id == TYPE_U8 &&
         perf_scalar(p, p.nodes[n.first].next) {

@@ -520,7 +520,8 @@ fn check_root(v: Server&, r: i64) {
     path.append(bytes_at(v.s, root.path));
     let parsed = analyze_spare(v, path);
     let p = spare(v);
-    let due = parsed && (if v.good_is_b { scopes_a.due } else { scopes_b.due });
+    let due = parsed &&
+        (if v.good_is_b { scopes_a.due } else { scopes_b.due });
     v.s.roots[r].late = due && !same;
     // What the last check of its lifetimes found stands until the next has
     // run, moved along with the text.
@@ -609,7 +610,8 @@ fn check_root(v: Server&, r: i64) {
 // Checks the lifetimes of root `r`, and its types again if the program was
 // not kept.
 fn check_root_lifetimes(v: Server&, r: i64) {
-    if v.good_root != r || !(if v.good_is_b { scopes_b.due } else { scopes_a.due }) {
+    if v.good_root != r ||
+        !(if v.good_is_b { scopes_b.due } else { scopes_a.due }) {
         check_root(v, r);
         if !v.s.roots[r].late { return; }
     }
@@ -713,8 +715,8 @@ fn publish(v: Server&) {
         // sent again even if they are the same.
         if open < 0 &&
             (same ||
-                    (sent.len == 0 &&
-                            !known)) { continue; }
+                (sent.len == 0 &&
+                    !known)) { continue; }
         var out: u8[>..] = [];
         out.append(
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":"
@@ -1007,7 +1009,7 @@ fn hover(
         let node = token_nodes[token];
         let own = node >= 0 &&
             (p.nodes[node].kind == N_NAME ||
-                    p.nodes[node].kind == N_MEMBER);
+                p.nodes[node].kind == N_MEMBER);
         describe(
             p,
             target.token,
@@ -1163,7 +1165,7 @@ fn add_uses(
     let node = declaring_node(p, name);
     let member = node >= 0 &&
         (p.nodes[node].kind == N_FIELD ||
-                p.nodes[node].kind == N_VARIANT);
+            p.nodes[node].kind == N_VARIANT);
     let callable = node >= 0 && p.nodes[node].kind == N_FUNCTION;
     for i in p.sources.len {
         let s = p.sources[i];
@@ -1204,7 +1206,8 @@ fn add_uses(
                 if !dotted && member && token_kind(p, t + 1) != T_COLON { continue; }
                 let n = token_nodes[t];
                 if n >= 0 && p.nodes[n].symbol >= 0 { continue; }
-                if token_kind(p, t - 1) == T_IMPORT || token_kind(p, t - 1) == T_NAMESPACE {
+                if token_kind(p, t - 1) == T_IMPORT ||
+                    token_kind(p, t - 1) == T_NAMESPACE {
                     continue;
                 }
             }
@@ -1275,9 +1278,9 @@ fn find_uses(
     let node = declaring_node(p, target.token);
     let local = node >= 0 &&
         (p.nodes[node].kind == N_PARAM ||
-                p.nodes[node].kind == N_BINDING ||
-                (p.nodes[node].kind == N_VARIABLE &&
-                        enclosed(p, target.token)));
+            p.nodes[node].kind == N_BINDING ||
+            (p.nodes[node].kind == N_VARIABLE &&
+                enclosed(p, target.token)));
     if local { return true; }
 
     let until = clock_ns() + SEARCH_NS;
@@ -1319,7 +1322,8 @@ fn find_uses(
             path,
             budget,
             if library { standard_library[..] } else { "" }
-        ) && budget > 0 { continue; }
+        ) &&
+            budget > 0 { continue; }
         package_directory.clear();
         package_directory.append(package);
         if !analyze_spare(v, root) {
@@ -1502,7 +1506,8 @@ fn rename(
         return;
     }
     for r in v.s.rows {
-        if r.root == v.good_root && find(bytes_at(v.s, r.json), "\"severity\":1") >= 0 {
+        if r.root == v.good_root &&
+            find(bytes_at(v.s, r.json), "\"severity\":1") >= 0 {
             refuse(
                 id,
                 E_FAILED,
@@ -1682,8 +1687,8 @@ fn folding(place: Place&, out: u8[>..]&) {
             open.push(i);
         }
         else if (t.kind == syn::T_RCURLY ||
-                t.kind == syn::T_RPAREN ||
-                t.kind == syn::T_RBRACKET) &&
+            t.kind == syn::T_RPAREN ||
+            t.kind == syn::T_RBRACKET) &&
             open.len > 0 {
             let from = syn::line_of(l, l.toks[open.pop()].start);
             let to = syn::line_of(l, t.start) - 1;
@@ -1703,7 +1708,8 @@ fn folding(place: Place&, out: u8[>..]&) {
     while i < l.comments.len {
         let from = syn::line_of(l, l.comments[i].start);
         var to = syn::line_of(l, l.comments[i].end);
-        while i + 1 < l.comments.len && syn::line_of(l, l.comments[i + 1].start) == to + 1 {
+        while i + 1 < l.comments.len &&
+            syn::line_of(l, l.comments[i + 1].start) == to + 1 {
             i++;
             to = syn::line_of(l, l.comments[i].end);
         }
@@ -1913,7 +1919,7 @@ fn completion(
         if c.start < place.offset &&
             place.offset <= c.end &&
             (!c.multi ||
-                    place.offset < c.end) {
+                place.offset < c.end) {
             out.append("null");
             return;
         }
@@ -2145,7 +2151,8 @@ fn known_type(
         var m = p.types[type_id].first as i64;
         type_id = -1;
         while m >= 0 && type_id < 0 {
-            if p.nodes[m].token >= 0 && token_text(p, p.nodes[m].token) == text[k.start..k.end] {
+            if p.nodes[m].token >= 0 &&
+                token_text(p, p.nodes[m].token) == text[k.start..k.end] {
                 type_id = p.nodes[m].type_id;
             }
             m = p.nodes[m].next;
@@ -2153,7 +2160,7 @@ fn known_type(
     }
     if type_id >= 0 &&
         (p.types[type_id].kind == TY_GENERIC ||
-                p.types[type_id].kind == TY_FN) { return -1; }
+            p.types[type_id].kind == TY_FN) { return -1; }
     return type_id;
 }
 
@@ -2231,7 +2238,9 @@ fn complete_member(
         for s in good(v).sources.len {
             each_declaration(good(v), s) { d =>
                 let n = good(v).nodes[d];
-                if n.kind == N_ENUM && n.token >= 0 && token_text(good(v), n.token) == word {
+                if n.kind == N_ENUM &&
+                    n.token >= 0 &&
+                    token_text(good(v), n.token) == word {
                     put_members(
                         good(v),
                         items,
@@ -2503,8 +2512,8 @@ fn type_definition(
     } else { -1 };
     while type_id >= 0 &&
         (p.types[type_id].kind == TY_REF ||
-                p.types[type_id].kind == TY_ARRAY ||
-                p.types[type_id].kind == TY_SLICE) {
+            p.types[type_id].kind == TY_ARRAY ||
+            p.types[type_id].kind == TY_SLICE) {
         type_id = p.types[type_id].element;
     }
     if type_id < 0 || p.types[type_id].declaration < 0 {
@@ -2840,7 +2849,9 @@ fn wants(only: json::Node?, kind: const u8[:]) -> bool {
     var found = false;
     json::each(only) { o =>
         let k, _ = json::as_string(o);
-        if k.len == 0 || k == kind || (starts_with(kind, k) && kind[k.len] == '.') {
+        if k.len == 0 ||
+            k == kind ||
+            (starts_with(kind, k) && kind[k.len] == '.') {
             found = true;
         }
     };
@@ -2877,9 +2888,11 @@ fn code_actions(
     out.push('[');
     for i in v.s.rows.len {
         let r = v.s.rows[i];
-        if r.root != root || r.json.end == r.json.start || bytes_at(v.s, r.path) != document_path(
-            place.document
-        ) { continue; }
+        if r.root != root ||
+            r.json.end == r.json.start ||
+            bytes_at(v.s, r.path) != document_path(
+                place.document
+            ) { continue; }
         var message: u8[>..] = [];
         var json: u8[>..] = [];
         message.append(bytes_at(v.s, r.message));
@@ -2931,8 +2944,8 @@ fn code_actions(
     // The kind that editors run on saving is given only if asked for.
     let all = only != null && wants(only, "source.fixAll.goose");
     if (casts.len > 1 &&
-            quick &&
-            here) ||
+        quick &&
+        here) ||
         all {
         if drop_casts(
             text,
@@ -3426,10 +3439,12 @@ fn request(
     else if what == "prepareCallHierarchy" {
         prepare_calls(v, place, out);
     }
-    else if what == "codeAction" || what == "inlayHint" || starts_with(
-        what,
-        "semanticTokens/"
-    ) {
+    else if what == "codeAction" ||
+        what == "inlayHint" ||
+        starts_with(
+            what,
+            "semanticTokens/"
+        ) {
         var from = 0;
         var to = 0;
         if known {

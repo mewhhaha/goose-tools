@@ -303,8 +303,8 @@ fn interactive(
         }
         if cmd.len > 6 &&
             (cmd[..6] == "break " ||
-                    cmd[..6] == "break=" ||
-                    cmd[..6] == "clear ") {
+                cmd[..6] == "break=" ||
+                cmd[..6] == "clear ") {
             mark(
                 eng,
                 d,
@@ -321,7 +321,9 @@ fn interactive(
             cmd == "source" ||
             cmd == "up" ||
             cmd == "down" ||
-            starts_with(cmd, "frame ") || starts_with(cmd, "print ") || starts_with(
+            starts_with(cmd, "frame ") ||
+            starts_with(cmd, "print ") ||
+            starts_with(
                 cmd,
                 "p "
             ) {
@@ -512,8 +514,8 @@ fn main() {
     let a = args();
     if a.len < 5 ||
         (a[1] != "--module" &&
-                a[1] != "--trace" &&
-                a[1] != "--export") {
+            a[1] != "--trace" &&
+            a[1] != "--export") {
         fail("use goose-tools debug --help");
         return;
     }
@@ -550,7 +552,7 @@ fn main() {
         if a.len == 7 &&
             other == 0 &&
             (a[5] == "--bench" ||
-                    a[5] == "--normal") {
+                a[5] == "--normal") {
             benchmark(
                 eng,
                 d,

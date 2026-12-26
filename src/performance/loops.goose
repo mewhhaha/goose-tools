@@ -115,7 +115,9 @@ fn perf_indexed_push(
     if x.kind != N_INDEX ||
         x.right < 0 ||
         (x.flags & (F_FROM_END | F_DISPATCH | F_REFERENCE_CONTEXT)) != 0 ||
-        !perf_place(p, x.left) || perf_same_place(p, dst, x.left) || !perf_raw_sequence(
+        !perf_place(p, x.left) ||
+        perf_same_place(p, dst, x.left) ||
+        !perf_raw_sequence(
             p,
             x.left,
             x.type_id
@@ -124,8 +126,8 @@ fn perf_indexed_push(
     if seq.type_id < 0 || p.types[seq.type_id].kind != TY_INT { return; }
     if seq.kind == N_RANGE &&
         ((seq.flags & F_INCLUSIVE) != 0 ||
-                seq.left < 0 ||
-                (!perf_scalar(p, seq.left) && !perf_place(p, seq.left))) { return; }
+            seq.left < 0 ||
+            (!perf_scalar(p, seq.left) && !perf_place(p, seq.left))) { return; }
     let end = if seq.kind == N_RANGE { seq.right } else { n.left };
     if perf_builtin(p, end, 21) {
         if !perf_same_place(p, p.nodes[end].first, x.left) { return; }
@@ -134,12 +136,13 @@ fn perf_indexed_push(
     let element = p.types[perf_receiver(p, dst)].element;
     if element != x.type_id {
         let argument = p.nodes[p.nodes[dst].next];
-        if !perf_binding(p, x.right, sym) || !perf_index_conversion(
-            p,
-            argument,
-            x.type_id,
-            element
-        ) { return; }
+        if !perf_binding(p, x.right, sym) ||
+            !perf_index_conversion(
+                p,
+                argument,
+                x.type_id,
+                element
+            ) { return; }
         perf_note(
             p,
             rows,
@@ -205,7 +208,8 @@ fn perf_loop(
             head.right < 0 ||
             p.nodes[head.right].kind != N_INDEX ||
             (head.flags & (F_VAR | F_CONST | F_REFERENCE | F_SYNTHETIC | F_REUSABLE)) != 0 ||
-            !perf_builtin(p, head.next, 24) || p.nodes[head.next].next >= 0 ||
+            !perf_builtin(p, head.next, 24) ||
+            p.nodes[head.next].next >= 0 ||
             !perf_binding(p, perf_second(p, head.next), head.symbol) { return; }
         op = head.next;
         via = head.right;
@@ -250,7 +254,7 @@ fn perf_loop(
         // Do not mistake a cast via an intermediate type for a direct copy.
         if x.kind == N_CAST &&
             (x.type_id != p.types[ty].element ||
-                    p.nodes[value].type_id == p.types[ty].element) { return; }
+                p.nodes[value].type_id == p.types[ty].element) { return; }
         perf_indexed_push(
             p,
             loop_id,
@@ -273,7 +277,8 @@ fn perf_loop(
         x.kind == N_NAME &&
         x.symbol >= 0 &&
         p.nodes[n.first].symbol == x.symbol &&
-        perf_place(p, n.left) && !perf_same_place(p, n.left, call.first) {
+        perf_place(p, n.left) &&
+        !perf_same_place(p, n.left, call.first) {
         perf_note(
             p,
             rows,

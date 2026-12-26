@@ -62,16 +62,16 @@ fn is_digit(c: u8) -> bool {
 fn is_hex(c: u8) -> bool {
     return is_digit(c) ||
         (c >= 'a' &&
-                c <= 'f') ||
+            c <= 'f') ||
         (c >= 'A' &&
-                c <= 'F');
+            c <= 'F');
 }
 
 fn is_ident_start(c: u8) -> bool {
     return (c >= 'a' &&
-            c <= 'z') ||
+        c <= 'z') ||
         (c >= 'A' &&
-                c <= 'Z') ||
+            c <= 'Z') ||
         c == '_';
 }
 
@@ -151,7 +151,8 @@ fn scan_digits(
 
 fn scan_number(src: const u8[:], start: i64) -> Scan {
     let separator = "invalid numeric separator";
-    if src[start] == '0' && (peek(src, start + 1) == 'x' || peek(src, start + 1) == 'X') {
+    if src[start] == '0' &&
+        (peek(src, start + 1) == 'x' || peek(src, start + 1) == 'X') {
         let first = start + 2;
         if !is_hex(peek(src, first)) {
             return bad(first, "hex digits expected after 0x");
@@ -284,10 +285,12 @@ fn closing_line(src: const u8[:], close: i64) -> i64 {
 fn scan_raw(src: const u8[:], at: i64) -> Scan {
     var close = at;
     var lines = 0;
-    while !(peek(src, close) == '"' && peek(src, close + 1) == '"' && peek(
-        src,
-        close + 2
-    ) == '"') {
+    while !(peek(src, close) == '"' &&
+        peek(src, close + 1) == '"' &&
+        peek(
+            src,
+            close + 2
+        ) == '"') {
         if close >= src.len {
             return bad(line_end(src, at), "unterminated \"\"\" string");
         }

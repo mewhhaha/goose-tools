@@ -18,7 +18,8 @@ fn perf_default_order(
         p.nodes[origin].third < 0 ||
         p.nodes[p.nodes[origin].third].next >= 0 { return false; }
     let inner = perf_tail(p, callee);
-    return perf_std(p, lib, inner) == name && p.nodes[inner].symbol != p.nodes[id].symbol;
+    return perf_std(p, lib, inner) == name &&
+        p.nodes[inner].symbol != p.nodes[id].symbol;
 }
 
 fn perf_tail(p: const Program&, callee: i64) -> i64 {
@@ -42,8 +43,10 @@ fn perf_push_n(
     if !perf_scalar(p, v) { return; }
     let count = p.nodes[v].next;
     let ty = perf_receiver(p, dst);
-    if !perf_grow(p, ty) || p.types[ty].element != p.nodes[v].type_id ||
-        !perf_scalar(p, count) || perf_trips(p, checker, count) < 2 { return; }
+    if !perf_grow(p, ty) ||
+        p.types[ty].element != p.nodes[v].type_id ||
+        !perf_scalar(p, count) ||
+        perf_trips(p, checker, count) < 2 { return; }
     let loop_node = perf_tail(p, p.symbols[p.nodes[id].symbol].node);
     if loop_node < 0 ||
         p.nodes[loop_node].kind != N_FOR ||
@@ -82,13 +85,15 @@ fn perf_pass(
         return;
     }
     let prev = step.previous;
-    if prev < 0 || !perf_call(p, prev) || p.nodes[prev].symbol != n.symbol ||
+    if prev < 0 ||
+        !perf_call(p, prev) ||
+        p.nodes[prev].symbol != n.symbol ||
         !perf_same_place(p, dst, perf_borrowed_place(p, prev)) { return; }
     let ty = perf_receiver(p, dst);
     if ty < 0 { return; }
     let t = p.types[ty];
     if (t.kind != TY_ARRAY &&
-            t.kind != TY_SLICE) ||
+        t.kind != TY_SLICE) ||
         t.storage != 0 ||
         t.holds_linear ||
         t.element < TYPE_I8 ||
@@ -98,7 +103,9 @@ fn perf_pass(
         t.count < 2 { return; }
     if name == "reverse" {
         // Each pair cancels. Do not propose two overlapping pairs in a triple.
-        if n.next >= 0 && perf_call(p, n.next) && p.nodes[n.next].symbol == n.symbol &&
+        if n.next >= 0 &&
+            perf_call(p, n.next) &&
+            p.nodes[n.next].symbol == n.symbol &&
             perf_same_place(p, dst, perf_borrowed_place(p, n.next)) { return; }
         perf_note(
             p,
@@ -123,10 +130,12 @@ fn perf_pass(
             "repeat-dedup",
             "The second dedup scans the same integer array for consecutive duplicates immediately after compaction. Consider keeping the first pass if intermediate writes are unobserved."
         );
-    } else if name == "fill" && perf_scalar(p, perf_second(p, id)) && perf_scalar(
-        p,
-        perf_second(p, prev)
-    ) {
+    } else if name == "fill" &&
+        perf_scalar(p, perf_second(p, id)) &&
+        perf_scalar(
+            p,
+            perf_second(p, prev)
+        ) {
         perf_note(
             p,
             rows,
@@ -169,8 +178,11 @@ fn perf_extremum(
     uses: i64,
     rows: LintRow[>..]&
 ) {
-    if !perf_builtin(p, v.right, 15) || !perf_grow(p, v.type_id) ||
-        !perf_place(p, p.nodes[v.right].first) || uses < 2 || uses > 3 { return; }
+    if !perf_builtin(p, v.right, 15) ||
+        !perf_grow(p, v.type_id) ||
+        !perf_place(p, p.nodes[v.right].first) ||
+        uses < 2 ||
+        uses > 3 { return; }
     let elem = p.types[v.type_id].element;
     if elem < TYPE_I8 || elem > TYPE_U64 { return; }
     let op = p.nodes[v.next];
@@ -220,7 +232,8 @@ fn perf_extremum(
         uses == 3 &&
         pos.kind == N_BINARY &&
         pos.integer == T_MINUS &&
-        perf_builtin(p, pos.left, 21) && perf_same_place(
+        perf_builtin(p, pos.left, 21) &&
+        perf_same_place(
             p,
             p.nodes[pos.left].first,
             dst
@@ -291,8 +304,10 @@ fn perf_saved(
         if perf_builtin(p, parent, 25) {
             if !perf_place(p, use.first) { return; }
             arg = perf_second(p, parent);
-        } else if perf_builtin(p, parent, 21) || perf_std(p, lib, parent) == "sum" ||
-            perf_std(p, lib, parent) == "position" || perf_std(p, lib, parent) == "contains" {
+        } else if perf_builtin(p, parent, 21) ||
+            perf_std(p, lib, parent) == "sum" ||
+            perf_std(p, lib, parent) == "position" ||
+            perf_std(p, lib, parent) == "contains" {
             arg = use.first;
         }
     }

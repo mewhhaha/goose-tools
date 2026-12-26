@@ -17,11 +17,14 @@ fn perf_membership(
     let owner = p.symbols[f.symbol].owner;
     if owner < 0 { return false; }
     let outer = p.nodes[owner];
-    if outer.token < 0 || p.tokens[outer.token].source != lib || !token_is(
-        p,
-        outer.token,
-        "contains"
-    ) || outer.first < 0 { return false; }
+    if outer.token < 0 ||
+        p.tokens[outer.token].source != lib ||
+        !token_is(
+            p,
+            outer.token,
+            "contains"
+        ) ||
+        outer.first < 0 { return false; }
     let needle = p.nodes[outer.first].next;
     let capture = node_captures(p, id);
     if capture < 0 ||
@@ -135,13 +138,14 @@ recursive fn perf_contract_body(
             n.left,
             fuel
         ) { return false; }
-    if n.kind != N_CAST && !perf_contract_body(
-        p,
-        scopes,
-        lib,
-        n.right,
-        fuel
-    ) { return false; }
+    if n.kind != N_CAST &&
+        !perf_contract_body(
+            p,
+            scopes,
+            lib,
+            n.right,
+            fuel
+        ) { return false; }
     return perf_contract_body(
         p,
         scopes,
@@ -241,9 +245,10 @@ fn perf_update(
         add.left >= 0 &&
         add.right >= 0 &&
         (add.integer == T_PLUSEQ ||
-                add.integer == T_XOREQ) &&
+            add.integer == T_XOREQ) &&
         (add.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_DIVERGES)) == (F_CHECKED | F_REACHABLE) &&
-        perf_binding(p, add.left, decl.symbol) && p.nodes[add.right].type_id == decl.type_id;
+        perf_binding(p, add.left, decl.symbol) &&
+        p.nodes[add.right].type_id == decl.type_id;
 }
 
 fn perf_guarded_update(
@@ -263,10 +268,11 @@ fn perf_guarded_update(
     let body = p.nodes[branch.right];
     if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return; }
     let add = p.nodes[body.first];
-    if !perf_update(p, decl, add) || (!perf_binding(p, add.right, counter) && !perf_scalar(
-        p,
-        add.right
-    )) { return; }
+    if !perf_update(p, decl, add) ||
+        (!perf_binding(p, add.right, counter) && !perf_scalar(
+            p,
+            add.right
+        )) { return; }
     let name = perf_query(
         p,
         scopes,
@@ -347,12 +353,12 @@ fn perf_accumulate(
     let saved = first.kind == N_VARIABLE;
     if saved &&
         (first.next < 0 ||
-                first.symbol < 0 ||
-                first.first >= 0 ||
-                first.left >= 0 ||
-                first.right < 0 ||
-                p.symbols[first.symbol].flags != 0 ||
-                (first.flags & (F_VAR | F_CONST | F_REFERENCE | F_SYNTHETIC | F_REUSABLE)) != 0) {
+            first.symbol < 0 ||
+            first.first >= 0 ||
+            first.left >= 0 ||
+            first.right < 0 ||
+            p.symbols[first.symbol].flags != 0 ||
+            (first.flags & (F_VAR | F_CONST | F_REFERENCE | F_SYNTHETIC | F_REUSABLE)) != 0) {
         return;
     }
     let add = if saved { p.nodes[first.next] } else { first };
@@ -361,8 +367,8 @@ fn perf_accumulate(
     let expression = p.nodes[part];
     if expression.kind == N_BINARY &&
         (expression.integer == T_PLUS ||
-                expression.integer == T_MINUS ||
-                expression.integer == T_XOR) &&
+            expression.integer == T_MINUS ||
+            expression.integer == T_XOR) &&
         (expression.flags & (F_DISPATCH | F_SYNTHETIC)) == 0 {
         if perf_binding(p, expression.left, counter) {
             part = expression.right;
@@ -425,7 +431,7 @@ fn perf_prefix(
 ) {
     if n.kind != N_BINARY ||
         (n.integer != T_EQ &&
-                n.integer != T_NEQ) ||
+            n.integer != T_NEQ) ||
         n.right < 0 ||
         p.nodes[n.right].kind != N_INTEGER ||
         p.nodes[n.right].integer != 0 { return; }

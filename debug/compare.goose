@@ -62,7 +62,8 @@ fn first_change(
             let left = x.locals[p.first + j];
             let right = y.locals[q.first + j];
             let name = wrt::eng_mod_slice(a, 0, left.name);
-            if name != wrt::eng_mod_slice(b, 0, right.name) || left.scalar != right.scalar {
+            if name != wrt::eng_mod_slice(b, 0, right.name) ||
+                left.scalar != right.scalar {
                 format(
                     out,
                     "First binding difference at #",

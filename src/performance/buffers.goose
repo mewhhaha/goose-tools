@@ -27,7 +27,7 @@ fn perf_literal_bytes(
             x.integer > 255 ||
             bits > 0 &&
             (x.integer % 8 != 0 ||
-                    x.integer + 8 > bits) { return false; }
+                x.integer + 8 > bits) { return false; }
         at = x.next;
     }
     return at < 0;
@@ -61,7 +61,7 @@ fn perf_pack_input(
         x.symbol < 0 ||
         x.symbol == p.nodes[n.first].symbol ||
         (p.nodes[n.first].next >= 0 &&
-                x.symbol == p.nodes[p.nodes[n.first].next].symbol) { return false; }
+            x.symbol == p.nodes[p.nodes[n.first].next].symbol) { return false; }
     let s = p.symbols[x.symbol];
     return s.flags == 0 &&
         s.node >= 0 &&
@@ -96,17 +96,19 @@ fn perf_pack_order(
         minus.integer != T_MINUS ||
         (minus.flags & (F_DISPATCH | F_LINEAR_MOVE)) != 0 { return false; }
     if factor >= 0 {
-        return perf_number(p, minus.left, count - 1) && perf_binding(
+        return perf_number(p, minus.left, count - 1) &&
+            perf_binding(
+                p,
+                minus.right,
+                sym
+            );
+    }
+    return perf_number(p, minus.left, 8 * (count - 1)) &&
+        perf_binding(
             p,
-            minus.right,
+            perf_scale_byte(p, minus.right),
             sym
         );
-    }
-    return perf_number(p, minus.left, 8 * (count - 1)) && perf_binding(
-        p,
-        perf_scale_byte(p, minus.right),
-        sym
-    );
 }
 
 fn perf_pack(
@@ -146,7 +148,9 @@ fn perf_pack(
     let shift = if masked { x.left } else { expr };
     if shift < 0 { return; }
     let op = p.nodes[shift];
-    if op.kind != N_BINARY || op.integer != T_SHR || !perf_pack_input(p, n, op.left) ||
+    if op.kind != N_BINARY ||
+        op.integer != T_SHR ||
+        !perf_pack_input(p, n, op.left) ||
         op.type_id < TYPE_I8 ||
         op.type_id > TYPE_U64 ||
         op.right < 0 { return; }
@@ -161,7 +165,8 @@ fn perf_pack(
             sym,
             seq.integer
         ) { return; }
-    } else if !perf_binding(p, op.right, sym) || !perf_literal_bytes(p, seq, bits) {
+    } else if !perf_binding(p, op.right, sym) ||
+        !perf_literal_bytes(p, seq, bits) {
         return;
     }
     perf_note(
@@ -201,8 +206,9 @@ fn perf_convert(
         x.type_id != dst ||
         src > dst &&
         (x.kind != N_CAST ||
-                (x.flags & F_UNSIGNED) == 0) ||
-        !perf_raw_sequence(p, n.left, src) || !perf_place(p, n.left) { return; }
+            (x.flags & F_UNSIGNED) == 0) ||
+        !perf_raw_sequence(p, n.left, src) ||
+        !perf_place(p, n.left) { return; }
     perf_note(
         p,
         rows,
@@ -229,7 +235,8 @@ fn perf_independent(
     if x.kind == N_NAME {
         return p.symbols[x.symbol].flags == S_MUTABLE &&
             p.symbols[y.symbol].flags == S_MUTABLE &&
-            perf_grow(p, x.type_id) && perf_grow(p, y.type_id);
+            perf_grow(p, x.type_id) &&
+            perf_grow(p, y.type_id);
     }
     if x.kind != N_MEMBER || !perf_same_place(p, x.left, y.left) { return false; }
     let owner = p.nodes[x.left].type_id;
@@ -246,14 +253,17 @@ fn perf_fills(
     b: i64,
     rows: LintRow[>..]&
 ) {
-    if !perf_builtin(p, a, 24) || !perf_builtin(p, b, 24) || p.nodes[b].next >= 0 ||
+    if !perf_builtin(p, a, 24) ||
+        !perf_builtin(p, b, 24) ||
+        p.nodes[b].next >= 0 ||
         !perf_scalar(p, n.left) ||
         p.types[p.nodes[n.left].type_id].kind != TY_INT ||
         !perf_independent(p, p.nodes[a].first, p.nodes[b].first) { return; }
     for id in [a, b] {
         let v = perf_second(p, id);
         let ty = perf_receiver(p, p.nodes[id].first);
-        if !perf_scalar(p, v) || !perf_grow(p, ty) ||
+        if !perf_scalar(p, v) ||
+            !perf_grow(p, ty) ||
             p.types[ty].element != p.nodes[v].type_id ||
             p.types[ty].element != TYPE_U8 &&
             !perf_number(p, v, 0) { return; }
@@ -275,7 +285,9 @@ fn perf_resize(
     if !perf_builtin(p, id, 28) { return; }
     let n = p.nodes[id];
     let count = perf_second(p, id);
-    if count < 0 || !perf_grow(p, perf_receiver(p, n.first)) || !perf_place(p, n.first) {
+    if count < 0 ||
+        !perf_grow(p, perf_receiver(p, n.first)) ||
+        !perf_place(p, n.first) {
         return;
     }
     let x = p.nodes[count];
@@ -289,7 +301,9 @@ fn perf_resize(
         );
         return;
     }
-    if x.kind != N_BINARY || x.right < 0 || !perf_builtin(p, x.left, 21) ||
+    if x.kind != N_BINARY ||
+        x.right < 0 ||
+        !perf_builtin(p, x.left, 21) ||
         !perf_same_place(p, n.first, p.nodes[x.left].first) { return; }
     if x.integer == T_MINUS &&
         x.next < 0 &&
@@ -303,10 +317,12 @@ fn perf_resize(
             "resize-tail",
             "Shrinking by a positive literal uses the general resize checks and growth branch. Consider pop_n for this count if underflow traps and view lifetimes permit."
         );
-    } else if x.integer == T_PLUS && perf_number(p, x.right, 1) && perf_scalar(
-        p,
-        x.next
-    ) {
+    } else if x.integer == T_PLUS &&
+        perf_number(p, x.right, 1) &&
+        perf_scalar(
+            p,
+            x.next
+        ) {
         perf_note(
             p,
             rows,

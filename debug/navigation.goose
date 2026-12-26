@@ -134,7 +134,7 @@ fn step_past(
         // Only a continuation of this invocation counts as the next line.
         if d.stops[at].depth < depth ||
             (!finish &&
-                    d.stops[at].previous == pos) { break; }
+                d.stops[at].previous == pos) { break; }
         at++;
     }
     return at;
@@ -231,12 +231,12 @@ fn mark(
     let fields = words(spec[if at < 0 { spec.len } else { at + 4 }..]);
     if at >= 0 &&
         (fields.len != 3 ||
-                (fields[1] != "==" &&
-                        fields[1] != "!=" &&
-                        fields[1] != ">" &&
-                        fields[1] != ">=" &&
-                        fields[1] != "<" &&
-                        fields[1] != "<=")) {
+            (fields[1] != "==" &&
+                fields[1] != "!=" &&
+                fields[1] != ">" &&
+                fields[1] != ">=" &&
+                fields[1] != "<" &&
+                fields[1] != "<=")) {
         write_stdout("expected a condition like break 13 if i == 1\n");
         return;
     }
@@ -254,7 +254,7 @@ fn mark(
         selected.push(
             location[..] == target ||
                 (path == file &&
-                        location[path.len + 1..] == target)
+                    location[path.len + 1..] == target)
         );
     }
     var hits = 0;

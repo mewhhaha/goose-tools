@@ -204,7 +204,7 @@ fn perf_raw_sequence(
     if id < 0 || p.nodes[id].type_id < 0 { return false; }
     let t = p.types[p.nodes[id].type_id];
     return (t.kind == TY_ARRAY ||
-            t.kind == TY_SLICE) &&
+        t.kind == TY_SLICE) &&
         t.element == elem &&
         !t.holds_linear &&
         t.storage == 0;

@@ -129,7 +129,7 @@ fn drop_cast(
             before == syn::T_DOT ||
             before == syn::T_SELF ||
             (before >= syn::T_IMPORT &&
-                    l.toks[open - 1].end == l.toks[open].start);
+                l.toks[open - 1].end == l.toks[open].start);
         if l.toks[open].kind == syn::T_LPAREN && !called {
             add_edit(
                 f,
@@ -189,7 +189,7 @@ fn add_arms(
     var depth = 0;
     while l.toks[open].kind != syn::T_EOF &&
         !(depth == 0 &&
-                l.toks[open].kind == syn::T_LCURLY) {
+            l.toks[open].kind == syn::T_LCURLY) {
         if opens(l.toks[open].kind) {
             depth++;
         } else if closes(l.toks[open].kind) {
@@ -201,7 +201,7 @@ fn add_arms(
     depth = 0;
     while l.toks[close].kind != syn::T_EOF &&
         !(depth == 0 &&
-                l.toks[close].kind == syn::T_RCURLY) {
+            l.toks[close].kind == syn::T_RCURLY) {
         if opens(l.toks[close].kind) {
             depth++;
         } else if closes(l.toks[close].kind) {
@@ -213,7 +213,8 @@ fn add_arms(
     let lines = syn::line_of(l, l.toks[open].start) != syn::line_of(
         l,
         l.toks[close].start
-    ) || close == open + 1;
+    ) ||
+        close == open + 1;
     let last = l.toks[close - 1];
     let comma = last.kind != syn::T_COMMA && close > open + 1;
     var arms: u8[>..] = [];
@@ -223,7 +224,7 @@ fn add_arms(
         depth = 0;
         while first > open &&
             !(depth == 0 &&
-                    l.toks[first].kind == syn::T_FATARROW) {
+                l.toks[first].kind == syn::T_FATARROW) {
             if closes(l.toks[first].kind) {
                 depth++;
             } else if opens(l.toks[first].kind) {
@@ -388,10 +389,12 @@ fn suggest_fix(
         let target = if token >= 0 {
             resolve_token(p, token)
         } else { NO_TARGET };
-        if target.token < 0 || target.source != source || token_kind(
-            p,
-            target.token - 1
-        ) != T_LET { return false; }
+        if target.token < 0 ||
+            target.source != source ||
+            token_kind(
+                p,
+                target.token - 1
+            ) != T_LET { return false; }
         let let_token = p.tokens[target.token - 1];
         let base = p.sources[source].text_start;
         format(
@@ -429,10 +432,12 @@ fn suggest_fix(
 
 // Whether the diagnostic is of a name that nothing in the program declares.
 fn lacks_name(message: const u8[:]) -> bool {
-    return starts_with(message, "unknown name `") || starts_with(
-        message,
-        "unknown type: "
-    ) || find(message, "note: no function named `") >= 0;
+    return starts_with(message, "unknown name `") ||
+        starts_with(
+            message,
+            "unknown type: "
+        ) ||
+        find(message, "note: no function named `") >= 0;
 }
 
 // Every redundant cast in `starts`, but one a statement: each is redundant

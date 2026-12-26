@@ -13,10 +13,12 @@ fn perf_embedded(p: const Program&, source: i64) -> bool {
     let bytes = source_text(p, source);
     for &t, i in p.tokens {
         if t.kind != T_STRLIT || t.text_start < 0 { continue; }
-        if t.text_len == bytes.len && token_is(p, i, "embed_file") &&
+        if t.text_len == bytes.len &&
+            token_is(p, i, "embed_file") &&
             p.text[t.text_start..t.text_start + t.text_len] == bytes { return true; }
         // GWEB, NUL, four-letter shader stage, NUL, contents.
-        if t.text_len == bytes.len + 10 && token_is(p, i, "embed_shader") &&
+        if t.text_len == bytes.len + 10 &&
+            token_is(p, i, "embed_shader") &&
             p.text[t.text_start + 10..t.text_start + t.text_len] == bytes {
             return true;
         }
@@ -63,7 +65,7 @@ fn perf_trim(
     let n = p.nodes[id];
     let inner = perf_std(p, lib, n.first);
     if (inner != outer &&
-            inner != "trim") ||
+        inner != "trim") ||
         p.nodes[n.first].type_id != n.type_id { return; }
     let src = p.nodes[p.nodes[n.first].first];
     if src.kind != N_NAME ||
@@ -126,8 +128,8 @@ fn performance_checks(
             } else if n.kind == N_VARIABLE &&
                 n.right >= 0 &&
                 (p.nodes[n.right].kind == N_BINARY ||
-                        n.next >= 0 &&
-                        p.nodes[n.next].kind == N_VARIABLE) {
+                    n.next >= 0 &&
+                    p.nodes[n.next].kind == N_VARIABLE) {
                 let q = perf_plain_let(p, n);
                 if q.call >= 0 {
                     let name = perf_std(p, lib, q.call);
@@ -149,12 +151,12 @@ fn performance_checks(
         if n.token >= 0 &&
             (n.flags & F_CHECKED) != 0 &&
             (n.kind == N_VARIABLE ||
-                    n.kind == N_CALL ||
-                    n.kind == N_FOR ||
-                    n.kind == N_WHILE ||
-                    n.kind == N_BINARY ||
-                    n.kind == N_INDEX ||
-                    n.kind == N_IF) {
+                n.kind == N_CALL ||
+                n.kind == N_FOR ||
+                n.kind == N_WHILE ||
+                n.kind == N_BINARY ||
+                n.kind == N_INDEX ||
+                n.kind == N_IF) {
             if seen[n.token] < 2 {
                 seen[n.token]++;
             }
@@ -177,8 +179,8 @@ fn performance_checks(
         if f.kind == N_FUNCTION &&
             f.symbol == sid &&
             (p.entry < 0 ||
-                    sym.node == p.entry ||
-                    (f.flags & (F_EXPORT | F_THREAD)) != 0) {
+                sym.node == p.entry ||
+                (f.flags & (F_EXPORT | F_THREAD)) != 0) {
             pending.push(sym.node);
         }
     }
@@ -188,16 +190,17 @@ fn performance_checks(
         if walked[owner] ||
             f.right < 0 ||
             (f.kind != N_FUNCTION &&
-                    f.kind != N_FUNCTION_VALUE) ||
+                f.kind != N_FUNCTION_VALUE) ||
             (f.flags & (F_CHECKED | F_REACHABLE)) != (F_CHECKED | F_REACHABLE) {
             continue;
         }
         walked[owner] = true;
         let origin = node_origin(p, owner);
-        let report = f.kind == N_FUNCTION && !library_node(p, owner) &&
+        let report = f.kind == N_FUNCTION &&
+            !library_node(p, owner) &&
             (f.flags & (F_CORO | F_GENERIC | F_TRUSTED | F_CHECKFREE | F_SYNTHETIC)) == 0 &&
             (origin < 0 ||
-                    p.nodes[origin].third < 0);
+                p.nodes[origin].third < 0);
         work.push(PerfStep {
             id: f.right,
             parent: owner,
@@ -269,7 +272,7 @@ fn performance_checks(
                     dict >= 0 &&
                     single_thread &&
                     (n.kind == N_IF ||
-                            n.kind == N_VARIABLE) {
+                        n.kind == N_VARIABLE) {
                     perf_dictionary(
                         p,
                         dict,
@@ -337,7 +340,7 @@ fn performance_checks(
                 } else if advice &&
                     visits > 1 &&
                     (n.kind == N_FOR ||
-                            n.kind == N_WHILE) {
+                        n.kind == N_WHILE) {
                     perf_loop(
                         p,
                         c,

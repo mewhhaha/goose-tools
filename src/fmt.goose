@@ -144,7 +144,9 @@ fn fmt_references(files: const Paths&, refs: FmtReferences&) {
     for s in files.spans {
         let path = files.text[s.start..s.end];
         raw.clear();
-        if !read_file(path, raw) || find(raw, "src_line") < 0 && find(raw, "embed_file") < 0 {
+        if !read_file(path, raw) ||
+            find(raw, "src_line") < 0 &&
+            find(raw, "embed_file") < 0 {
             continue;
         }
         src.clear();
@@ -202,10 +204,12 @@ fn fmt_observed(
 ) -> bool {
     if refs.computed || refs.embedded.spans.len > 0 {
         var abs: u8[>..] = [];
-        if refs.computed || !absolute_path(path, abs) || fmt_contains(
-            refs.embedded,
-            abs
-        ) {
+        if refs.computed ||
+            !absolute_path(path, abs) ||
+            fmt_contains(
+                refs.embedded,
+                abs
+            ) {
             fmt_error(
                 path,
                 ": error: formatting could change bytes read by embed_file() in this input set"
@@ -215,7 +219,8 @@ fn fmt_observed(
     }
     if refs.callers.spans.len == 0 { return false; }
     for t, i in w.lexed.toks {
-        if t.kind == syn::T_IDENT && fmt_contains(refs.callers, w.text[t.start..t.end]) &&
+        if t.kind == syn::T_IDENT &&
+            fmt_contains(refs.callers, w.text[t.start..t.end]) &&
             syn::line_of(w.lexed, t.start) != syn::line_of(
                 w.again,
                 w.again.toks[i].start
@@ -259,10 +264,11 @@ fn format_observer(
     }
     if line >= 0 {
         for t, i in before.toks {
-            if t.kind != syn::T_EOF && syn::line_of(before, t.start) != syn::line_of(
-                after,
-                after.toks[i].start
-            ) {
+            if t.kind != syn::T_EOF &&
+                syn::line_of(before, t.start) != syn::line_of(
+                    after,
+                    after.toks[i].start
+                ) {
                 return line, true;
             }
         }
@@ -582,10 +588,10 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
     }
     if check && verify {
         fmt_error(if diff {
-            "goose-tools fmt takes --diff or --verify, not both"
-        } else {
-            "goose-tools fmt takes --check or --verify, not both"
-        });
+                "goose-tools fmt takes --diff or --verify, not both"
+            } else {
+                "goose-tools fmt takes --check or --verify, not both"
+            });
         return 2;
     }
 

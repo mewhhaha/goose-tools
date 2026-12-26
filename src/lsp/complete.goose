@@ -246,23 +246,27 @@ fn put_methods(
             if n.kind == N_FUNCTION {
                 // The first parameter: after the `(`, past `name :`.
                 var t = n.token as i64;
-                while token_kind(p, t) != T_LPAREN && token_kind(p, t) != T_EOF && token_kind(
-                    p,
-                    t
-                ) != T_LCURLY {
+                while token_kind(p, t) != T_LPAREN &&
+                    token_kind(p, t) != T_EOF &&
+                    token_kind(
+                        p,
+                        t
+                    ) != T_LCURLY {
                     t++;
                 }
-                if token_kind(p, t) == T_LPAREN && token_kind(p, t + 1) == T_IDENT && token_kind(
-                    p,
-                    t + 2
-                ) == T_COLON {
+                if token_kind(p, t) == T_LPAREN &&
+                    token_kind(p, t + 1) == T_IDENT &&
+                    token_kind(
+                        p,
+                        t + 2
+                    ) == T_COLON {
                     t += 3;
                     if token_kind(p, t) == T_CONST {
                         t++;
                     }
                     let name = token_text(p, t);
                     let generic = (list ||
-                            number) &&
+                        number) &&
                         name.len == 1 &&
                         name[0] >= 'A' &&
                         name[0] <= 'Z';
@@ -528,7 +532,7 @@ fn put_signature(
         let arrow = c == '>' &&
             at > 0 &&
             (label[at - 1] == '-' ||
-                    label[at - 1] == '=');
+                label[at - 1] == '=');
         if from < 0 {
             if c == '(' {
                 from = at + 1;
@@ -537,9 +541,9 @@ fn put_signature(
             continue;
         }
         if (c == ')' &&
-                depth == 0) ||
+            depth == 0) ||
             (c == ',' &&
-                    depth == 0) {
+                depth == 0) {
             if at > from {
                 if count > 0 {
                     out.push(',');
@@ -562,9 +566,9 @@ fn put_signature(
             depth++;
         }
         else if (c == ')' ||
-                c == ']' ||
-                c == '>' ||
-                c == '}') &&
+            c == ']' ||
+            c == '>' ||
+            c == '}') &&
             !arrow {
             depth--;
         }

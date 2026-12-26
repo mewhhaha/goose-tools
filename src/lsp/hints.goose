@@ -17,13 +17,14 @@ fn shows_type(p: const Program&, token: i64) -> bool {
     }
     let k = token_kind(p, at);
     if (k == T_INTLIT ||
-            k == T_FLTLIT ||
-            k == T_STRLIT ||
-            k == T_TRUE ||
-            k == T_FALSE) &&
+        k == T_FLTLIT ||
+        k == T_STRLIT ||
+        k == T_TRUE ||
+        k == T_FALSE) &&
         token_kind(p, at + 1) == T_SEMI { return true; }
     if k == T_IDENT {
-        while token_kind(p, at) == T_IDENT && token_kind(p, at + 1) == T_COLONCOLON {
+        while token_kind(p, at) == T_IDENT &&
+            token_kind(p, at + 1) == T_COLONCOLON {
             at += 2;
         }
         let first = p.text[p.tokens[at].start];
@@ -31,20 +32,24 @@ fn shows_type(p: const Program&, token: i64) -> bool {
         if first >= 'A' &&
             first <= 'Z' &&
             (after == T_LCURLY ||
-                    after == T_LT ||
-                    after == T_DOT) { return true; }
+                after == T_LT ||
+                after == T_DOT) { return true; }
     }
     at = token;
-    while token_kind(p, at) != T_SEMI && token_kind(p, at) != T_LCURLY && token_kind(
-        p,
-        at
-    ) != T_EOF {
+    while token_kind(p, at) != T_SEMI &&
+        token_kind(p, at) != T_LCURLY &&
+        token_kind(
+            p,
+            at
+        ) != T_EOF {
         at++;
     }
-    return token_kind(p, at) == T_SEMI && (token_kind(p, at - 2) == T_AS || (token_kind(
-        p,
-        at - 2
-    ) == T_NOT && token_kind(p, at - 3) == T_AS));
+    return token_kind(p, at) == T_SEMI &&
+        (token_kind(p, at - 2) == T_AS ||
+            (token_kind(
+                p,
+                at - 2
+            ) == T_NOT && token_kind(p, at - 3) == T_AS));
 }
 
 // Whether the name `token` is declared with no type written.
@@ -55,7 +60,8 @@ fn untyped(
 ) -> bool {
     let after = token_kind(p, token + 1);
     var first = token;
-    while token_kind(p, first - 1) == T_COMMA && token_kind(p, first - 2) == T_IDENT {
+    while token_kind(p, first - 1) == T_COMMA &&
+        token_kind(p, first - 2) == T_IDENT {
         first -= 2;
     }
     var before = token_kind(p, first - 1);
@@ -119,11 +125,12 @@ fn put_hints(
                     place < count &&
                     p.nodes[formal].kind == N_PARAM {
                     let name = p.nodes[formal].token;
-                    if names[place] == -1 || (names[place] >= 0 && same_word(
-                        p,
-                        names[place],
-                        name
-                    )) {
+                    if names[place] == -1 ||
+                        (names[place] >= 0 && same_word(
+                            p,
+                            names[place],
+                            name
+                        )) {
                         names[place] = name;
                     } else {
                         names[place] = -2;

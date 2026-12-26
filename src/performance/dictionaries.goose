@@ -43,7 +43,8 @@ fn perf_lookup_pair(
     if key < 0 ||
         p.nodes[key].type_id < TYPE_I8 ||
         p.nodes[key].type_id > TYPE_U64 ||
-        !perf_equal_value(p, key, perf_second(p, call)) || !perf_same_place(
+        !perf_equal_value(p, key, perf_second(p, call)) ||
+        !perf_same_place(
             p,
             perf_borrowed_place(p, test),
             perf_borrowed_place(p, call)
@@ -59,7 +60,9 @@ fn perf_lookup_pair(
             "dictionary-get",
             "contains and get invoke the same dictionary probe on the same integer key. Consider testing the optional get result once if the reference can stay live."
         );
-    } else if !missing && name == "remove" && perf_probe(p, dict, call) == probe {
+    } else if !missing &&
+        name == "remove" &&
+        perf_probe(p, dict, call) == probe {
         perf_note(
             p,
             rows,
@@ -67,10 +70,12 @@ fn perf_lookup_pair(
             "dictionary-remove",
             "On a hit contains and remove probe the same dictionary key twice. Consider using the boolean result of remove if the branch needs no earlier observation."
         );
-    } else if name == "insert" && stmt.kind == N_CALL && perf_scalar(
-        p,
-        p.nodes[perf_second(p, call)].next
-    ) {
+    } else if name == "insert" &&
+        stmt.kind == N_CALL &&
+        perf_scalar(
+            p,
+            p.nodes[perf_second(p, call)].next
+        ) {
         if missing {
             perf_note(
                 p,
@@ -135,7 +140,9 @@ fn perf_reserve(
         p.nodes[key].type_id != TYPE_I64 ||
         p.nodes[key].symbol != p.nodes[n.first].symbol { return; }
     let value = p.nodes[key].next;
-    if value < 0 || !perf_equal_value(p, key, value) && !perf_scalar(p, value) {
+    if value < 0 ||
+        !perf_equal_value(p, key, value) &&
+        !perf_scalar(p, value) {
         return;
     }
     perf_note(

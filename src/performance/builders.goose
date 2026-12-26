@@ -13,15 +13,20 @@ fn perf_contiguous(
     if x.kind != N_SLICE ||
         y.kind != N_SLICE ||
         ((x.flags | y.flags) & (F_FROM_END | F_TO_END | F_DISPATCH)) != 0 ||
-        !perf_same_place(p, x.left, y.left) || perf_same_place(p, dst, x.left) || !perf_equal_value(
+        !perf_same_place(p, x.left, y.left) ||
+        perf_same_place(p, dst, x.left) ||
+        !perf_equal_value(
             p,
             x.third,
             y.right
         ) { return false; }
-    if x.right >= 0 && !perf_scalar(p, x.right) || y.third >= 0 && !perf_scalar(
-        p,
-        y.third
-    ) { return false; }
+    if x.right >= 0 &&
+        !perf_scalar(p, x.right) ||
+        y.third >= 0 &&
+        !perf_scalar(
+            p,
+            y.third
+        ) { return false; }
     return perf_raw_sequence(p, x.left, p.types[perf_receiver(p, dst)].element);
 }
 
@@ -58,14 +63,16 @@ recursive fn perf_bits(
             perf_bits(p, n.left, depth - 1);
     }
     return (n.integer == T_BITAND ||
-            n.integer == T_BITOR ||
-            n.integer == T_XOR) &&
-        perf_bits(p, n.left, depth - 1) && perf_bits(p, n.right, depth - 1);
+        n.integer == T_BITOR ||
+        n.integer == T_XOR) &&
+        perf_bits(p, n.left, depth - 1) &&
+        perf_bits(p, n.right, depth - 1);
 }
 
 fn perf_push_byte(p: const Program&, id: i64) -> bool {
     let n = p.nodes[id];
-    return n.type_id == TYPE_U8 && (perf_bits(p, id, 1) ||
+    return n.type_id == TYPE_U8 &&
+        (perf_bits(p, id, 1) ||
             n.kind == N_CAST &&
             (n.flags & (F_UNSIGNED | F_SYNTHETIC | F_DISPATCH)) == F_UNSIGNED &&
             perf_bits(p, n.left, 5));
@@ -89,15 +96,18 @@ fn perf_batch_kind(
         p.nodes[j].next >= 0 { return 0; }
     let x = p.nodes[i];
     let y = p.nodes[j];
-    if perf_builtin(p, a, 24) && perf_builtin(p, b, 24) &&
+    if perf_builtin(p, a, 24) &&
+        perf_builtin(p, b, 24) &&
         perf_byte_builder(p, ty) &&
-        perf_push_byte(p, i) && perf_push_byte(p, j) { return 1; }
+        perf_push_byte(p, i) &&
+        perf_push_byte(p, j) { return 1; }
     if perf_builtin(p, a, 25) && perf_builtin(p, b, 25) {
         if x.kind == N_STRING &&
             y.kind == N_STRING &&
             x.token >= 0 &&
             y.token >= 0 &&
-            token_text(p, x.token).len > 2 && token_text(p, y.token).len > 2 {
+            token_text(p, x.token).len > 2 &&
+            token_text(p, y.token).len > 2 {
             return 2;
         }
         if perf_contiguous(
@@ -167,13 +177,16 @@ fn perf_overwrite(
         before.right >= 0 {
         let init = p.nodes[before.right];
         if init.kind != N_ARRAY || init.first >= 0 || init.right >= 0 { return; }
-    } else if !perf_builtin(p, step.previous, 29) || !perf_same_place(
-        p,
-        before.first,
-        n.first
-    ) { return; }
+    } else if !perf_builtin(p, step.previous, 29) ||
+        !perf_same_place(
+            p,
+            before.first,
+            n.first
+        ) { return; }
     let count = dst.next;
-    if count < 0 || !perf_scalar(p, count) || !perf_scalar(p, p.nodes[count].next) ||
+    if count < 0 ||
+        !perf_scalar(p, count) ||
+        !perf_scalar(p, p.nodes[count].next) ||
         p.nodes[count].kind == N_INTEGER &&
         p.nodes[count].integer <= 1 { return; }
     let iter = p.nodes[n.next];
@@ -190,7 +203,8 @@ fn perf_overwrite(
         assign.left < 0 ||
         assign.right < 0 { return; }
     let target = p.nodes[assign.left];
-    if target.kind != N_INDEX || !perf_same_place(p, target.left, n.first) ||
+    if target.kind != N_INDEX ||
+        !perf_same_place(p, target.left, n.first) ||
         target.right < 0 ||
         (target.flags & (F_FROM_END | F_DISPATCH)) != 0 ||
         p.nodes[target.right].kind != N_NAME ||
@@ -207,7 +221,9 @@ fn perf_overwrite(
         );
     } else if val.kind == N_INDEX &&
         (val.flags & (F_FROM_END | F_DISPATCH)) == 0 &&
-        perf_same_place(p, val.right, target.right) && perf_place(p, val.left) && !perf_same_place(
+        perf_same_place(p, val.right, target.right) &&
+        perf_place(p, val.left) &&
+        !perf_same_place(
             p,
             val.left,
             n.first

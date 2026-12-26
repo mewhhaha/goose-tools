@@ -35,8 +35,8 @@ fn offset_at(
         at < text.len &&
         text[at] != '\n' &&
         !(text[at] == '\r' &&
-                at + 1 < text.len &&
-                text[at + 1] == '\n') {
+            at + 1 < text.len &&
+            text[at + 1] == '\n') {
         let size = char_bytes(text[at]);
         left -= if utf8_columns { size } else if size == 4 { 2 } else { 1 };
         at += size;
@@ -127,8 +127,8 @@ fn put_string(out: u8[>..]&, s: const u8[:]) {
         let size = char_bytes(c);
         var good = c < 0x80 ||
             (c >= 0xC2 &&
-                    c < 0xF5 &&
-                    at + size <= s.len);
+                c < 0xF5 &&
+                at + size <= s.len);
         for i in 1..size {
             if good && (s[at + i] & 0xC0) != 0x80 {
                 good = false;
@@ -182,11 +182,11 @@ fn path_uri(path: const u8[:], out: u8[>..]&) {
     out.append("file://");
     for c in path {
         if (c >= 'a' &&
-                c <= 'z') ||
+            c <= 'z') ||
             (c >= 'A' &&
-                    c <= 'Z') ||
+                c <= 'Z') ||
             (c >= '0' &&
-                    c <= '9') ||
+                c <= '9') ||
             c == '/' ||
             c == '-' ||
             c == '.' ||

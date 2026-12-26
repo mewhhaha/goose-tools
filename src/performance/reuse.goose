@@ -114,9 +114,9 @@ fn perf_plain_let(p: const Program&, n: Node) -> PerfQuery {
     }
     if test != 0 &&
         (p.tokens[close + 1].kind != rhs.integer ||
-                p.tokens[end].kind != T_INTLIT ||
-                end == close + 3 &&
-                p.tokens[close + 2].kind != T_MINUS) { return none; }
+            p.tokens[end].kind != T_INTLIT ||
+            end == close + 3 &&
+            p.tokens[close + 2].kind != T_MINUS) { return none; }
     return PerfQuery {
         call: id,
         binding: k,
@@ -138,7 +138,8 @@ fn perf_quiet(p: const Program&, id: i64) -> bool {
         n.type_id == TYPE_BOOL &&
         n.integer >= T_EQ &&
         n.integer <= T_GTEQ &&
-        perf_scalar(p, n.left) && perf_scalar(p, n.right);
+        perf_scalar(p, n.left) &&
+        perf_scalar(p, n.right);
 }
 
 fn perf_same_inputs(
@@ -237,9 +238,9 @@ fn perf_pair(
         let hit = second.test == PERF_HIT || second.test == -PERF_HIT;
         if !hit ||
             !(name == "find" &&
-                    next_name == "rfind" ||
-                    name == "rfind" &&
-                    next_name == "find") { return false; }
+                next_name == "rfind" ||
+                name == "rfind" &&
+                next_name == "find") { return false; }
         perf_note(
             p,
             rows,
@@ -368,10 +369,11 @@ fn perf_bindings(
         // A later let may hide a previous result even when the new
         // declaration is itself eligible for a different replacement.
         for prev in past {
-            if prev.binding >= 0 && token_text(p, prev.binding) == token_text(
-                p,
-                n.token
-            ) {
+            if prev.binding >= 0 &&
+                token_text(p, prev.binding) == token_text(
+                    p,
+                    n.token
+                ) {
                 past.clear();
                 pos = 0;
                 break;
@@ -391,7 +393,7 @@ fn perf_bindings(
             if rows.len == count &&
                 q.name == "position" &&
                 (q.test == PERF_HEAD ||
-                        q.test == -PERF_HEAD) {
+                    q.test == -PERF_HEAD) {
                 let b = p.nodes[q.call];
                 perf_note(
                     p,

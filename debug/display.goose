@@ -152,7 +152,8 @@ fn source(
         let line: i64 = row.line;
         for n in max(1, line - 3)..line + 4 {
             for p in d.points {
-                if p.function != row.function || p.line != n ||
+                if p.function != row.function ||
+                    p.line != n ||
                     wrt::eng_mod_slice(eng, 0, p.file) != wrt::eng_mod_slice(
                         eng,
                         0,

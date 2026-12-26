@@ -119,7 +119,7 @@ fn is_builtin(p: const Program&, n: const Node&) -> bool {
     return n.symbol >= 0 &&
         n.symbol < p.symbols.len &&
         (n.kind == N_CALL ||
-                n.kind == N_NAME) &&
+            n.kind == N_NAME) &&
         (p.symbols[n.symbol].flags & S_BUILTIN) != 0;
 }
 
@@ -164,17 +164,18 @@ fn resolve_token(p: const Program&, token: i64) -> Target {
         // here, anything else a symbol.
         if n.symbol < p.nodes.len {
             let d: const Node& = p.nodes[n.symbol];
-            let member = (d.kind == N_FIELD || d.kind == N_VARIANT) && same_word(
-                p,
-                d.token,
-                token
-            );
+            let member = (d.kind == N_FIELD || d.kind == N_VARIANT) &&
+                same_word(
+                    p,
+                    d.token,
+                    token
+                );
             if member &&
                 (n.kind != N_NAME ||
-                        token_pattern[token]) &&
+                    token_pattern[token]) &&
                 !(n.kind == N_BINDING &&
-                        n.symbol < p.symbols.len &&
-                        p.symbols[n.symbol].node == at) {
+                    n.symbol < p.symbols.len &&
+                    p.symbols[n.symbol].node == at) {
                 return target_of(p, d.token);
             }
         }
@@ -188,15 +189,17 @@ fn resolve_token(p: const Program&, token: i64) -> Target {
     }
     if n.type_id >= 0 &&
         (n.kind == N_TYPE_NAME ||
-                n.kind == N_RECORD ||
-                n.kind == N_NAME ||
-                n.kind == N_MEMBER) {
+            n.kind == N_RECORD ||
+            n.kind == N_NAME ||
+            n.kind == N_MEMBER) {
         let t: const Type& = p.types[n.type_id];
-        if t.declaration >= 0 && t.declaration < p.nodes.len && same_word(
-            p,
-            p.nodes[t.declaration].token,
-            token
-        ) {
+        if t.declaration >= 0 &&
+            t.declaration < p.nodes.len &&
+            same_word(
+                p,
+                p.nodes[t.declaration].token,
+                token
+            ) {
             return target_of(p, p.nodes[t.declaration].token);
         }
         if same_word(p, t.name_token, token) {
@@ -228,7 +231,7 @@ fn locals_at(
             d.parent < 0 &&
             d.first <= at &&
             (d.last >= at ||
-                    d.last <= d.header) {
+                d.last <= d.header) {
             first = d.first;
         }
     }
@@ -277,8 +280,8 @@ fn locals_at(
                 if l.toks[j].kind == syn::T_IDENT &&
                     l.toks[j + 1].kind == syn::T_COLON &&
                     (l.toks[j - 1].kind == syn::T_LPAREN ||
-                            l.toks[j - 1].kind == syn::T_COMMA ||
-                            l.toks[j - 1].kind == syn::T_VAR) {
+                        l.toks[j - 1].kind == syn::T_COMMA ||
+                        l.toks[j - 1].kind == syn::T_VAR) {
                     out.push(Local {
                         token: j as! i32,
                         depth: (depth + 1) as! i32
@@ -316,7 +319,7 @@ fn locals_at(
                                 y == syn::T_IN ||
                                 y == syn::T_LCURLY ||
                                 (y == syn::T_COMMA &&
-                                        brackets <= 0) { break; }
+                                    brackets <= 0) { break; }
                             j++;
                         }
                         brackets = 0;
@@ -400,10 +403,10 @@ fn resolve_loosely(p: const Program&, token: i64) -> Target {
         while d >= 0 {
             let n: const Node& = p.nodes[d];
             if (n.kind == N_FUNCTION ||
-                    n.kind == N_STRUCT ||
-                    n.kind == N_ENUM ||
-                    n.kind == N_ALIAS ||
-                    n.kind == N_VARIABLE) &&
+                n.kind == N_STRUCT ||
+                n.kind == N_ENUM ||
+                n.kind == N_ALIAS ||
+                n.kind == N_VARIABLE) &&
                 same_word(p, n.token, token) {
                 if found >= 0 { return NO_TARGET; }
                 found = n.token;

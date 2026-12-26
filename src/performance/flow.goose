@@ -60,7 +60,7 @@ recursive fn perf_closed(
         d.first < 0 &&
         (d.flags & (F_CHECKED | F_REFERENCE | F_VAR)) == F_CHECKED &&
         (d.left < 0 ||
-                p.nodes[d.left].type_id >= 0) &&
+            p.nodes[d.left].type_id >= 0) &&
         perf_closed(p, d.right, left);
 }
 
@@ -122,8 +122,8 @@ fn perf_trips(
         if a.valid &&
             b.valid &&
             (signed ||
-                    a.value >= 0 &&
-                    b.value >= 0) {
+                a.value >= 0 &&
+                b.value >= 0) {
             if a.value > b.value { return 0; }
             if (n.flags & F_INCLUSIVE) != 0 {
                 return if a.value == b.value { 1 } else { 2 };

@@ -228,7 +228,7 @@ fn paint(
         var stop = to;
         while stop > from &&
             (w.text[stop - 1] == '\n' ||
-                    w.text[stop - 1] == '\r') {
+                w.text[stop - 1] == '\r') {
             stop--;
         }
         if stop > from {
@@ -283,7 +283,7 @@ fn colour_text(
     for k, i in l.toks {
         while comment < l.comments.len &&
             (l.comments[comment].start < k.start ||
-                    k.kind == syn::T_EOF) {
+                k.kind == syn::T_EOF) {
             let c = l.comments[comment];
             if c.end > from && c.start < to {
                 paint(

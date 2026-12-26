@@ -329,7 +329,7 @@ fn put_docs(
     }
     if node >= 0 &&
         (p.nodes[node].kind == N_FIELD ||
-                p.nodes[node].kind == N_VARIANT) {
+            p.nodes[node].kind == N_VARIANT) {
         var end: i64 = p.tokens[token].end - base;
         while end < text.len && text[end] != '\n' {
             if text[end] == '/' && end + 1 < text.len && text[end + 1] == '/' {
