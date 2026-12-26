@@ -284,7 +284,7 @@ fn perf_loop(
             rows,
             call.token,
             "push-loop",
-            "The sole loop operation pushes each unchanged scalar with a length update per element. Consider append after checking overlap, capacity visibility and failure order."
+            "The sole loop operation pushes each unchanged scalar with a length update per element. Consider append after checking overlap, final length and partial failure order."
         );
     } else if x.kind == N_CAST || seq.kind == N_ARRAY {
         if perf_byte_builder(p, ty) {

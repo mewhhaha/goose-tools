@@ -67,7 +67,8 @@ class Performance(unittest.TestCase):
         forms = 0
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
-                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers", "builders", "shrink", "storage", "probes"))
+                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
+                                           "builders", "shrink", "storage", "probes", "bounded"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -87,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (20, 89, 20, 41))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (22, 89, 22, 46))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -581,6 +582,52 @@ class Performance(unittest.TestCase):
             self.assertEqual(self.rows(self.entry, 0), [], arg)
         self.entry.write_text('const B=embed_file("main.goose");fn main(){var a:i64[>..] = []; '
                               'a.resize(0); while a.len>0{a.pop();} print(B.len);}')
+        self.assertEqual(self.rows(self.entry, 0), [])
+
+    def test_bounded(self):
+        path = COSTS.with_name("bounded.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1, "--advice")
+        self.assertEqual([r["rule"] for r in rows], ["bounded-fill", "bounded-append"] * 2 + ["bounded-fill"])
+        facts = [r["evidence"] for r in rows]
+        self.assertEqual([f["fact"] for f in facts], ["empty limited array"] * 3 + ["released buffer space"] * 2)
+        self.assertEqual([f["spaceFor"] for f in facts], [16, 16, 100, 20, 8])
+        self.assertEqual([f["iterations"] for f in facts], [16, 16, 64, 16, 8])
+        self.assertEqual([f["elementBytes"] for f in facts], [1, 1, 8, 1, 1])
+        self.assertEqual([before[slice(*span(before, f["range"]))] for f in facts],
+                         [b"a", b"clear", b"b", b"pop_n", b"pop_n"])
+        self.assertEqual([r["range"] for r in rows], [r["fix"]["range"] for r in rows])
+        self.assertEqual([" ".join(r["fix"]["newText"].split()) for r in rows],
+                         ["a.resize( 16, 255 );", "a.append( input );", "b.resize( 64, 2 );",
+                          "c.append( input );", "c.resize( c.len + 8, 0 );"])
+        self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        crlf = b"fn main(){var x:u8[..9] = [];\r\nfor i in 9 {\r\n    x.push(3);\r\n}\r\nprint(x,src_line());}"
+        self.entry.write_bytes(crlf)
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(edit(crlf, [row["fix"]]),
+                         crlf.replace(b"for i in 9 {", b"x.resize(").replace(b"x.push(3);\r\n}", b"9, 3\r\n);"))
+
+    def test_bounded_abstentions(self):
+        for before in ("", "a.clear();", "a.pop_n(7);", "a.pop_n(8);a.push(0);",
+                       "a.pop_n(8);print(a.len);", "b.pop_n(8);", "a.pop_n(n);"):
+            with self.subTest(before=before):
+                self.entry.write_text("fn trial(n:i64){var a:u8[>..] = [];var b:u8[>..] = [];"
+                                      "a.resize(20,1);b.resize(20,2);" + before +
+                                      "for i in 8 { a.push(4); }print(a,b);}fn main(){trial(8);}")
+                self.assertEqual(self.rows(self.entry, 0), [])
+                self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--advice")))
+        for case in ("var a:u8[..7] = [];for i in 8 { a.push(1); }",
+                     "var a:u8[..8] = [];for i in 8 { /* keep */ a.push(1); }",
+                     "var a:u8[..8] = [];for i in 8 { a.push(1); // keep\n }",
+                     "var a:u8[..8] = [];for i in 8 { a.push(\n 1); }",
+                     "var a:u8[..8] = [];for i in 8 { a.push(1); break; }",
+                     "var a:u8[..8] = [];for i in 8 { a.push((1)); }"):
+            with self.subTest(case=case):
+                self.entry.write_text("fn main(){" + case + "print(a);}")
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        self.entry.write_text('const B=embed_file("main.goose");fn main(){var a:u8[..8] = [];'
+                              'for i in 8 { a.push(1); }print(a,B.len);}')
         self.assertEqual(self.rows(self.entry, 0), [])
 
     def test_buffers(self):

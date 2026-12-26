@@ -17,6 +17,7 @@ struct PerfEvidence {
     iterations: i64 = -1,
     element_bytes: i64 = -1,
     operations: i64 = -1,
+    room: i64 = -1,
 }
 
 struct LintRow {

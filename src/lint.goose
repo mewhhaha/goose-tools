@@ -5,6 +5,7 @@ import fmt;
 import patch;
 import lsp.documents;
 import performance;
+import performance.edits;
 import lsp.analysis;
 import lsp.lookup;
 import lsp.text;
@@ -126,6 +127,9 @@ fn lint_evidence(
         if e.element_bytes > 0 {
             format(out, ",\"elementBytes\":", e.element_bytes);
         }
+        if e.room >= 0 {
+            format(out, ",\"spaceFor\":", e.room);
+        }
         out.push('}');
     } else {
         let column = seek_column(c, t.start - s.text_start);
@@ -158,6 +162,14 @@ fn lint_evidence(
                 ", ",
                 e.operations,
                 " operations"
+            );
+        }
+        if e.room >= 0 {
+            format(
+                out,
+                ", space for ",
+                e.room,
+                " elements"
             );
         }
         if e.element_bytes > 0 {

@@ -169,7 +169,7 @@ fn perf_pack(
         rows,
         at,
         "packed-bytes",
-        "This fixed loop extracts bytes from one scalar and extends the buffer per byte. At -O2 benchmark a fixed append in the same shift order if conversion, capacity and failure behavior permit. It can cost more at -O0."
+        "This fixed loop extracts bytes from one scalar and extends the buffer per byte. At -O2 benchmark a fixed append in the same shift order if conversion, length overflow and failure behavior permit. It can cost more at -O0."
     );
 }
 
@@ -313,7 +313,7 @@ fn perf_resize(
             rows,
             n.token,
             "resize-push",
-            "Growing by exactly one scalar via resize emits general growth and fill code. Consider push if length overflow, capacity and failure behavior permit."
+            "Growing by exactly one scalar via resize emits general growth and fill code. Consider push if length overflow and failure behavior permit."
         );
     }
 }

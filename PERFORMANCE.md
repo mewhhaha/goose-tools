@@ -11,7 +11,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 20 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 22 warnings below affect the exit
 status. The 89 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -20,6 +20,7 @@ Some findings include an `evidence` object. Its `range` points to a supporting t
 The `fact` explains its role. Simple paths can supply `receiver` and `input`. For example, on
 `for i in 1440000 { pixels.push(255); }` the loop supplies `iterations: 1440000` and
 `elementBytes: 1`. A variable trip count stays absent. These are counts if the loop completes.
+When space is proven, `spaceFor` is a lower bound in elements on the room available before the loop.
 Adjacent calls can show `operations` and the end of the run. No count estimates time or hotness.
 
 ## Default warnings
@@ -46,6 +47,8 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
+| `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
+| `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
 
 For example, with `s` and `t` both `const u8[:]`, the second initializer has a JSON `fix` with
 `newText` equal to `first == 0`.
@@ -137,9 +140,31 @@ resolve to array member builtins, which have priority over same-named functions 
 - `drain-loop` changes `while` to `if` and `pop` to `clear`. It keeps the initial guard so an empty array
   receives no write. Even a multiline replacement preserves every comment and line break.
 
-All three require the same checked receiver path. Indexed receivers, explicit length encodings,
+These three require the same checked receiver path. Indexed receivers, explicit length encodings,
 owning or linear elements and ambiguous specializations are excluded. Buffer builtins work in
 programs without an import of `std`. The same thread, unsafe-cast and embedded-source vetoes apply.
+
+### Bulk edits with a space proof
+
+Both bulk edits require a local mutable buffer, a single push, exactly matching ordinary integer
+elements and a fixed count of at least eight. The count threshold keeps very small cases out.
+The checked iteration source is either an integer literal or a separate fixed array parameter
+passed by value. No discarded call, cast, reference binding, effectful fill or loop exit qualifies.
+The same thread, unsafe-cast and embedded-source restrictions apply. The replacement keeps
+the line breaks inside the braces so later `src_line()` observations still agree. Comments
+or line breaks inside code that the edit would discard prevent a fix.
+
+- A fresh empty limited array or a just-cleared one proves space through its static capacity.
+  For `var a: u8[..16] = []; for i in 16 { a.push(7); }` the edit is `a.resize(16, 7);`.
+- For a growable array, a successful `a.pop_n(k)` immediately before the loop proves that
+  `a.len + n` for `n <= k` fits the old length and byte extent. The original pop and its
+  potential trap stay in place. The pinned lowering rewinds the region without shrinking
+  its allocation. A fill uses `a.resize(a.len + n, value)`. Appending a separate fixed
+  input uses `a.append(input)`. Both publish the final length once, with no possible growth
+  of the allocation or intervening observation of the partial result.
+- `clear()` on a growable array proves no minimum capacity. An intervening call, a different
+  owner, unknown input length or insufficient space also blocks the edit. Avoid assuming
+  that an early allocation failure and failure on a later push would be interchangeable.
 
 ## Opt-in suggestions
 
@@ -187,7 +212,7 @@ The mutation rules require review of all intermediate states and failure points.
 | `resize-fill` | The same full overwrite uses one scalar. Consider supplying it directly as the resize fill. |
 
 The backend’s fixed-byte append path is specific to `-O2`. Packing can be slower at `-O0`.
-Check overlaps, source stability, existing length, integer overflow, capacity visibility, borrow
+Check overlaps, source stability, existing length, integer overflow, available space, borrow
 lifetimes and partial writes. Two different reference parameters can alias. Syntactic inequality
 of their names gives no disjointness guarantee.
 
@@ -334,7 +359,9 @@ The timing scripts report matched process timings, including startup. `measure_l
 `measure_work.py` compares the original and changed programs on the same fixtures, then adds
 counters to the already optimized Wasm. It checks that instrumentation preserves the original
 output and snapshots the counters before reporting. Each JSON line records a sample, rule,
-profile and both sets of counts. The script requires fewer executed byte loads for each automatic
-edit on these inputs. For manual alternatives it requires a decrease in at least one tracked
+profile and both sets of counts. For automatic edits the script checks the corresponding work on these inputs.
+Search edits must reduce executed byte loads, dictionary edits must reduce hash multiplies,
+shrinks and bulk operations must reduce branches, and draining must reduce loop entries.
+Bulk append also has to replace iteration with additional bulk-copy bytes. For manual alternatives it requires a decrease in at least one tracked
 operation. Read the increases too. For example, growth checks may fall while initialization
 stores rise. Use the uninstrumented timing script for wall time.

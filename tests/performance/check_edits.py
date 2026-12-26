@@ -12,7 +12,7 @@ from test_performance import COSTS, edit
 
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1}
+         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5}
 
 
 def fix_rows(path):
@@ -94,6 +94,15 @@ fn main() {
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+        # Even when pop_n fails the edit must not execute a write first.
+        check(path, "pop-underflow", b"""
+fn main() {
+    var a:u8[>..] = [];
+    a.pop_n(8);
+    for i in 8 { a.push(0); }
+    print(a);
+}
+""", 1, b"pop count out of bounds")
         # Collisions, hits, misses and re-insertion. Observe every slot,
         # not just the count, to detect changes in backward-shift deletion.
         check(path, "remove-collisions", b"""

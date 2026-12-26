@@ -1,6 +1,7 @@
 import performance.loops;
 import performance.evidence;
 import performance.shrink;
+import performance.bounded;
 import performance.builders;
 import performance.materials;
 import performance.dictionaries;
@@ -156,7 +157,10 @@ fn performance_checks(
             if n.kind == N_CALL &&
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library &&
-                (perf_builtin(p, id, 26) ||
+                (perf_builtin(p, id, 24) &&
+                    perf_limited(p, p.nodes[n.first].type_id) ||
+                    perf_builtin(p, id, 27) ||
+                    perf_builtin(p, id, 26) ||
                     perf_builtin(p, id, 28) ||
                     dict >= 0 &&
                     perf_std(p, dict, id) == "remove") {
@@ -312,6 +316,9 @@ fn performance_checks(
                 if single_thread && p.nodes[step.parent].kind == N_BLOCK {
                     if n.kind == N_CALL {
                         reduced = perf_shrink(p, step, rows);
+                    }
+                    if n.kind == N_FOR && visits > 1 {
+                        reduced = perf_bounded(p, step, rows);
                     }
                     if n.kind == N_WHILE {
                         reduced = perf_drain(p, step, rows);
