@@ -37,7 +37,7 @@ Where it differs from upstream:
 
 ## Linter
 
-`bin/goose-tools lint [--json] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+`bin/goose-tools lint [--json] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
 program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
 goosew front end as the language server, including lifetime checks after a successful type check. It never writes
 fixes or fetches packages. The wrapper supplies the standard library unless you override it.
@@ -54,21 +54,33 @@ Library warnings are omitted. Use the rule IDs for CI. The checker supplies the 
 with a compiler update. Exit status is **0** for clean, **1** for warnings and **2** for errors, including bad
 arguments and unreadable input. Errors take precedence. Usage and setup failures go to stderr.
 
-Diagnostics go to stdout in order of absolute path, start, end, severity (errors first) and message.
+Diagnostics go to stdout in order of absolute path, start, end, severity (errors first), rule and message.
 Text output uses one-based positions, for example
 
 ```text
 /project/main.goose:7:20-7:22: warning[redundant-cast]: redundant `as i64`: n converts implicitly to i64
 ```
 
-`--json` emits an array of objects with `path`, `rule`, `severity` (`warning` or `error`), `range` and `message`.
+`--json` emits an array of objects with `path`, `rule`, `severity` (`warning`, `error` or opt-in `advice`), `range` and `message`.
 The range has LSP-style `start` and `end` positions with zero-based `line` and `character`. Both formats count UTF-8
 bytes and exclude the end. A clean run prints nothing in text mode and `[]` in JSON mode.
 
 ```sh
+bin/goose-tools lint --advice tests/performance/costs.goose
 bin/goose-tools lint tests/lint/clean.goose              # exits 0
 bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits 1
 ```
+
+### Performance
+
+After a successful check, lint also warns about `duplicate-scan` and `repeat-trim`. The former can include
+an optional JSON `fix` with a source `range` and `newText`. Lint never edits the file. The range refers to the
+exact input snapshot. Apply independent edits in descending byte order and check the result again.
+
+`--advice` adds conditional findings with severity `advice`. These do not affect the exit status and never
+carry edits. Each describes a specific operation and a possible alternative to measure. See
+[Performance checks](PERFORMANCE.md) for the rules, evidence, applicability and limits. Performance rules are
+CLI-only. Editor quick fixes and format-on-save are unchanged.
 
 ## Language server
 
@@ -293,6 +305,7 @@ Debug guests always use checked `-O0`.
 python3 tests/test_format.py
 python3 tests/test_lsp.py
 python3 tests/test_lint.py
+python3 tests/test_performance.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.
