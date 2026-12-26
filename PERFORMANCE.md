@@ -289,6 +289,21 @@ in bounds, so `1 <= i < s.len`. The next index is representable and the two rema
 views have the same length, possibly zero. A short suffix can cost more. The actual CLI
 edit keeps line breaks in place. Run `fmt` separately for the layout above.
 
+Only successful transfers can benefit. A limited array has a static capacity, even
+when passed by reference. With displacement `d`, a successful source index must be
+at least `d`. A later literal start tightens this lower bound. If capacity minus
+the lower bound is below two, no repeated copy is possible. For byte elements,
+skip this suggestion when even a full array permits fewer than 16 transfers.
+This is a reporting policy. It never justifies removing the bounds checks.
+
+In a Linux x86-64 Wasm-AOT sweep over full limited byte arrays, moves of one to
+four positions usually cost more. The crossover varied with loop form and build
+profile. At eight positions the counted form could win while a range with the
+same copies lost. The first sweep favored all three forms at 16, 20, 24, 32 and
+64 positions in both profiles. Other targets can differ. The length of a growable
+array, a slice or a partially full limited array can still make a proposed move
+too short to pay off.
+
 The opposite loop `a[i] = a[i - 1]` propagates earlier writes. Different receivers may
 alias and a mismatched shift can trap. Neither case gets a replacement.
 
@@ -540,6 +555,20 @@ dead branches, short-circuited operands and empty loops. For a check-only progra
 uses the checker's reachable declarations. It cannot prove arbitrary reachability, alias disjointness
 or purity. It can miss indirect calls, closures, dispatch, generic specializations, other library
 versions, complicated control flow and user-defined equivalents. These are deliberate limits.
+
+For a checked array length, a fixed array has one exact length. A limited array
+can have any length from zero through its capacity. Capacity cannot establish a
+positive lower bound. A slice or growable array supplies only the ordinary
+nonnegative i64 range. For a single addition or subtraction with a constant,
+the walk checks the entire range for overflow before using the offset. It tests
+subtraction without negating the constant, which could be the minimum signed
+integer. The bounds exclude impossible comparisons,
+empty ranges and claims of repeated work where at most one visit is possible.
+For adjacent reads of the same stable place it can cancel the common length,
+so `a.len - 1..a.len` permits a single visit. It never identifies two different
+buffers merely because their types match. Evaluating a condition or loop limit
+can still do work, even if the body is unreachable.
+
 The unsafe reference veto is program-wide. In this compiler even printing an i64 slice
 can enable it through a generated renderer, suppressing otherwise eligible edits.
 Unexpected or unverified library contents disable the corresponding library-specific checks.
@@ -568,7 +597,12 @@ covers every default warning and selected manual alternatives. For one rule, run
 `python3 -B tests/performance/measure.py shift-right`. This includes long byte shifts,
 one-to-four-byte shifts and packed records. Use `shift-right/short` to isolate the small input.
 The tests require exact CLI replacements for warning cases and a clean result on every
-alternative. Probe a known byte count with
+alternative. For forward shifts, run
+`python3 -B tests/performance/measure.py shift-left --known-bytes 8`.
+Repeat at 16 to test the other side of the capacity filter. Each byte count runs
+a range, a counted loop and a variable offset on the same full limited array.
+
+For descending shifts, probe a known byte count with
 `python3 -B tests/performance/measure.py shift-right --known-bytes 8`.
 Repeat at 12 to cross the reporting threshold. Both storage kinds and both lower
 limits use identical inputs within each pair. To vary a record's number of i64

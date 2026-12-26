@@ -114,6 +114,16 @@ fn perf_shift(
         delta.token < 0 ||
         p.tokens[delta.token].kind != T_INTLIT { return false; }
     let base = p.nodes[if ranged { seq.left } else { seq.right }];
+    if perf_limited(p, ty) {
+        // A successful transfer needs i >= delta even for a signed
+        // variable start. A literal range can tighten this further.
+        // Capacity bounds the work above. It never proves a read safe.
+        let first = if ranged && base.kind == N_INTEGER { base.integer } else { delta.integer };
+        // Short byte moves lost time in the limited-array sweep.
+        // This cutoff is a reporting policy, independent of safety.
+        let minimum = if p.types[t.element].size == 1 { 16 } else { 2 };
+        if first > t.count - minimum { return false; }
+    }
     let fact = PerfEvidence {
         token: delta.token,
         fact: "forward copy to lower indices",
@@ -200,7 +210,7 @@ fn perf_shift(
             rows,
             n.token,
             "shift-left",
-            "Each iteration copies one integer to a lower index in the same buffer. One guarded move_from copies equal-length slices, preserving overlap and the untouched tail.",
+            "Each iteration copies one integer to a lower index in the same buffer. One guarded move_from copies equal-length slices, preserving overlap and the untouched tail. Short tails can cost more.",
             false,
             body.token,
             end,

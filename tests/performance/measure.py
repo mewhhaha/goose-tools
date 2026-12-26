@@ -129,6 +129,40 @@ fn main() {
         "if at + 1 < data.len { let i = at + 1; data[i - 1] = data[i]; data[i..data.len - 1].move_from(data[i + 1..]); }")
 
 
+def limited_shift(width, kind, n=2097152):
+    """Compare ranges and counts with a statically limited upper length."""
+    capacity = width + 1
+    assert width >= 1 and kind in ("range", "count", "offset")
+    signature = f"data: u8[..{capacity}]&"
+    call = "shift(data)"
+    if kind == "offset":
+        signature += ", at: i64"
+        call = "shift(data, 0)"
+        body = "for i in at + 1..data.len { data[i - 1] = data[i]; }"
+        edit = ("if at + 1 < data.len { let i = at + 1; data[i - 1] = data[i]; "
+                "data[i..data.len - 1].move_from(data[i + 1..]); }")
+    else:
+        body = ("for i in 1..data.len { data[i - 1] = data[i]; }" if kind == "range" else
+                "for i in data.len - 1 { data[i] = data[i + 1]; }")
+        edit = "if data.len > 1 { data[..data.len - 1].move_from(data[1..]); }"
+    return (f"""fn shift({signature}) {{
+    {body}
+}}
+fn main() {{
+    var data: u8[..{capacity}] = [];
+    data.resize({capacity}, 7);
+    var total=0;
+    for n in {n} {{
+        data[{width}] = (n+1) as! u8;
+        {call};
+        total += data[{width-1}];
+    }}
+    for v in data {{ total+=v; }}
+    print(total);
+}}
+""", body, edit)
+
+
 def indexed_conversion(size, count):
     return ("""
 fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
@@ -710,14 +744,21 @@ def main():
     controls.add_argument("--record-words", type=int, choices=range(1, 17), metavar="N",
                           help="Measure shift-right on records with 1 to 16 i64 fields.")
     controls.add_argument("--known-bytes", type=int, choices=range(1, 33), metavar="N",
-                          help="Measure shift-right with an upper index from 1 to 32.")
+                          help="Measure a limited shift-left or a known shift-right of 1 to 32 bytes.")
     args = parser.parse_args()
     selected = args.workload
     workloads = PAIRS
     excluded = False
-    if args.known_bytes or args.record_words:
+    if args.known_bytes and selected == "shift-left":
+        excluded = args.known_bytes < 16
+        workloads = {
+            f"shift-left/{args.known_bytes}/{kind}": limited_shift(args.known_bytes, kind)
+            for kind in ("range", "count", "offset")
+        }
+    elif args.known_bytes or args.record_words:
         if selected != "shift-right":
-            parser.error("--known-bytes and --record-words require shift-right")
+            parser.error("--record-words requires shift-right" if args.record_words else
+                         "--known-bytes requires shift-left or shift-right")
         if args.record_words:
             excluded = args.record_words > 4
             workloads = {f"shift-right/{args.record_words * 8}-byte-record": record_shift(args.record_words)}

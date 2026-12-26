@@ -358,6 +358,103 @@ class Performance(unittest.TestCase):
                 self.assertEqual(row["rule"], "word-count")
                 self.assertEqual(row["range"]["start"]["character"], self.entry.read_text().index("words"))
 
+    def test_capacity_comparisons(self):
+        # Exhaust the two independent lengths. A branch remains interesting
+        # if *any* possible pair reaches it, including an empty buffer.
+        import operator
+        from itertools import product
+        operators = [("<", operator.lt), ("<=", operator.le), (">", operator.gt),
+                     (">=", operator.ge), ("==", operator.eq), ("!=", operator.ne)]
+        for capacity in (0, 1, 4):
+            with self.subTest(capacity=capacity):
+                source = ["import std;",
+                          f"fn f(a:u8[..{capacity}]&, b:u8[..{capacity}]&, s:const u8[:]) {{"]
+                expected = []
+                limits = range(capacity + 1)
+                models = [{
+                    "a.len": a, "a.len - 1": a - 1, "b.len": b, "b.len - 1": b - 1,
+                    "a.len + 1": a + 1, "1 + b.len": b + 1, "a.len - (-1)": a + 1, "a.len + (-1)": a - 1,
+                    "-1": -1, "0": 0, f"({capacity} + 0)": capacity, f"({capacity} + 1)": capacity + 1,
+                } for a, b in product(limits, repeat=2)]
+                for (token, relation), left, right in product(operators, models[0], models[0]):
+                    if ".len" not in left and ".len" not in right:
+                        continue
+                    source.append(f"if {left} {token} {right} {{")
+                    possible = {relation(m[left], m[right]) for m in models}
+                    for arm in (True, False):
+                        if arm in possible:
+                            expected.append(len(source))
+                        source.extend(["print(words(s).len);", "} else {" if arm else "}"])
+                source.extend(["}", f'fn main() {{var a:u8[..{capacity}] = []; var b:u8[..{capacity}] = [];'
+                               'f(a,b,"one two");}'])
+                self.entry.write_text("\n".join(source))
+                rows = self.rows(self.entry, 0, "--performance-only", "--advice")
+                self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows],
+                                 [("word-count", line) for line in expected])
+
+    def test_capacity_visits(self):
+        # The scan can run even on a single visit. Repeated front insertion
+        # requires at least two. A same-typed sibling can have another length.
+        for capacity in (0, 1, 2, 8):
+            with self.subTest(capacity=capacity):
+                source = ["import std;",
+                          f"fn f(a:u8[..{capacity}]&, b:u8[..{capacity}]&, s:const u8[:], buf:u8[>..]&) {{"]
+                expected = []
+                for expr, maximum in [
+                    ("a", capacity), ("a.len", capacity), ("0..a.len", capacity),
+                    ("a.len-1", capacity - 1), ("1..a.len", capacity - 1),
+                    ("0..a.len-1", capacity - 1), ("a.len-1..a.len", 1),
+                    ("a.len..a.len", 0), ("a.len..b.len", capacity),
+                    ("a.len..0", 0), ("a.len..1", 1), ("-1..a.len", capacity + 1),
+                    ("a.len-9223372036854775807", 0), ("a.len-(-1)", capacity + 1),
+                    ("a.len+1..a.len", 0), ("0..a.len+1", capacity + 1),
+                    ("(-1)+a.len", capacity - 1), ("1+a.len", capacity + 1),
+                ]:
+                    if maximum > 0:
+                        expected.append(("word-count", len(source)))
+                    if maximum > 1:
+                        expected.append(("front-insertion", len(source)))
+                    source.append(f"for i in {expr} {{print(words(s).len); insert_at(buf,0,'x');}}")
+                source.extend(["}", f'fn main() {{var a:u8[..{capacity}] = []; var b:u8[..{capacity}] = [];'
+                               'var buf:u8[>..] = []; f(a,b,"one two",buf);}'])
+                self.entry.write_text("\n".join(source))
+                rows = self.rows(self.entry, 0, "--performance-only", "--advice")
+                self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows], expected)
+
+    def test_capacity_does_not_remove_evaluation(self):
+        # The first call is evaluated even though its result cannot exceed
+        # capacity. The second call is on the skipped side of a short circuit.
+        self.entry.write_text(
+            'import std;\n'
+            'fn first(s:const u8[:]) -> u8[..1] {print(words(s).len); return [1];}\n'
+            'fn second(s:const u8[:]) -> bool {print(words(s).len); return true;}\n'
+            'fn run(a:u8[..1]&, s:const u8[:]) {\n'
+            'if first(s).len > 1 {print(words(s).len);}\n'
+            'if a.len > 1 && second(s) {print(words(s).len);}\n'
+            'if a.len + 9223372036854775807 < 0 {print(words(s).len);}\n'
+            'if a.len - (-9223372036854775807 - 1) < 0 {print(words(s).len);}\n'
+            'if a.len <= 1 {return;} print(words(s).len);\n'
+            '}\nfn main(){var a:u8[..1] = [];run(a,"abc def");}\n')
+        rows = self.rows(self.entry, 0, "--performance-only", "--advice")
+        self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows],
+                         [("word-count", 1), ("word-count", 6), ("word-count", 7)])
+
+    def test_limited_copy_bounds(self):
+        for kind, size, start, offered in [
+            ("u8", 1, 1, False), ("u8", 10, 9, False), ("u8", 32, 32, False),
+            ("u8", 32, 33, False), ("u8", 32, 17, False), ("u8", 32, 16, True),
+            ("i64", 32, 31, False), ("i64", 32, 30, True),
+        ]:
+            with self.subTest(kind=kind, size=size, start=start):
+                ty = f"{kind}[..{size}]"
+                self.entry.write_text(f'fn shift(a:{ty}&){{for i in {start}..a.len {{a[i-1]=a[i];}}}}'
+                                      f'fn main(){{var a:{ty} = [];shift(a);}}')
+                rows = self.rows(self.entry, int(offered), "--advice", "--performance-only")
+                self.assertEqual([r["rule"] for r in rows], ["shift-left"] * offered)
+                if offered:
+                    self.entry.write_bytes(edit(self.entry.read_bytes(), [rows[0]["fix"]]))
+                    self.assertEqual(self.rows(self.entry, 0, "--advice", "--performance-only"), [])
+
     def test_dead_control_flow(self):
         for body in [
             'if false { SITE }', 'if true { print(n); } else { SITE }',
@@ -1276,7 +1373,7 @@ class Performance(unittest.TestCase):
         import runpy
         bench = runpy.run_path(str(COSTS.with_name("measure.py")))
 
-        def check(sample, offered):
+        def check(sample, offered, rule='shift-right'):
             source, old, new = sample
             self.entry.write_text(source)
             rows = self.rows(self.entry, int(offered), "--advice")
@@ -1284,7 +1381,7 @@ class Performance(unittest.TestCase):
                 self.assertEqual(rows, [])
                 return
             row, = rows
-            self.assertEqual(row["rule"], "shift-right")
+            self.assertEqual(row["rule"], rule)
             fixed = edit(source.encode(), [row["fix"]])
             self.assertEqual(fixed, source.replace(old, new).encode())
             self.entry.write_bytes(fixed)
@@ -1295,6 +1392,10 @@ class Performance(unittest.TestCase):
                 for signed in (False, True):
                     with self.subTest(width=width, grow=grow, signed=signed):
                         check(bench["known_shift"](width, grow, signed), width >= 12)
+        for width in (1, 2, 8, 15, 16, 32):
+            for kind in ("range", "count", "offset"):
+                with self.subTest(width=width, kind=kind):
+                    check(bench["limited_shift"](width, kind), width >= 16, "shift-left")
         for words in (1, 3, 4, 5, 6, 16):
             with self.subTest(words=words):
                 check(bench["record_shift"](words), words <= 4)

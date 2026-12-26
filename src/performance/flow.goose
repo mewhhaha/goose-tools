@@ -84,9 +84,154 @@ fn perf_constant(
     );
 }
 
-// -1 means unknown. A single known operand can settle a short circuit
-// even when the complete expression isn't a compile-time constant.
-fn perf_truth(
+// An upper bound is never a proof of available elements. Use these
+// intervals only to exclude impossible branches and repeated work.
+// An inverted interval denotes an unknown value.
+struct PerfBounds {
+    low: i64 = 0,
+    high: i64 = -1,
+    receiver: i64 = -1,
+}
+
+fn perf_extent(p: const Program&, ty: i64) -> PerfBounds {
+    if ty < 0 { return PerfBounds {}; }
+    let t = p.types[ty];
+    if t.kind != TY_ARRAY && t.kind != TY_SLICE { return PerfBounds {}; }
+    if t.kind == TY_SLICE ||
+        t.count < 0 ||
+        (t.array_kind != A_FIXED && t.array_kind != A_LIMITED) {
+        return PerfBounds { high: 9223372036854775807 };
+    }
+    return PerfBounds {
+        low: if t.array_kind == A_FIXED { t.count } else { 0 },
+        high: t.count
+    };
+}
+
+fn perf_length_bounds(p: const Program&, id: i64) -> PerfBounds {
+    if !perf_builtin(p, id, 21) || p.nodes[id].type_id != TYPE_I64 {
+        return PerfBounds {};
+    }
+    let receiver = p.nodes[id].first;
+    var span = perf_extent(p, perf_receiver(p, receiver));
+    if span.high >= 0 { span.receiver = receiver; }
+    return span;
+}
+
+// Length op constant, or constant + length. Both operands must be
+// ordinary i64 values. The amount is checked by perf_constant below.
+fn perf_length_operand(p: const Program&, id: i64) -> i64 {
+    let n = p.nodes[id];
+    if n.kind == N_CALL {
+        return if perf_builtin(p, id, 21) { id } else { -1 };
+    }
+    if n.kind != N_BINARY ||
+        (n.integer != T_MINUS && n.integer != T_PLUS) ||
+        n.type_id != TYPE_I64 ||
+        (n.flags & (F_SYNTHETIC | F_DISPATCH)) != 0 ||
+        n.left < 0 ||
+        n.right < 0 ||
+        p.nodes[n.left].type_id != TYPE_I64 ||
+        p.nodes[n.right].type_id != TYPE_I64 { return -1; }
+    if perf_builtin(p, n.left, 21) { return n.left; }
+    if n.integer == T_PLUS && perf_builtin(p, n.right, 21) { return n.right; }
+    return -1;
+}
+
+fn perf_bounds(
+    p: Program&,
+    c: Checker&,
+    id: i64
+) -> PerfBounds {
+    if id < 0 { return PerfBounds {}; }
+    let base = perf_length_operand(p, id);
+    if base < 0 {
+        let v = perf_constant(p, c, id);
+        if v.valid {
+            return PerfBounds { low: v.value, high: v.value };
+        }
+        return PerfBounds {};
+    }
+    let n = p.nodes[id];
+    var span = perf_length_bounds(p, base);
+    if id == base || span.high < 0 { return span; }
+    let k = perf_constant(p, c, if base == n.left { n.right } else { n.left });
+    if !k.valid { return PerfBounds {}; }
+    // Lengths are nonnegative, so only the high end can overflow.
+    // Test subtraction without negating k, which can be i64 minimum.
+    if n.integer == T_MINUS {
+        if k.value < 0 && span.high > 9223372036854775807 + k.value { return PerfBounds {}; }
+        span.low -= k.value;
+        span.high -= k.value;
+    } else {
+        if k.value > 0 && span.high > 9223372036854775807 - k.value { return PerfBounds {}; }
+        span.low += k.value;
+        span.high += k.value;
+    }
+    return span;
+}
+
+// Two adjacent reads of the same stable place have a common length.
+// Each offset is a closed constant that cannot overflow the length.
+// Cancel the common term for comparison only.
+// Equal types, capacities or fields of different owners do not suffice.
+fn perf_endpoints(
+    p: Program&,
+    c: Checker&,
+    left: i64,
+    right: i64
+) -> PerfBounds, PerfBounds {
+    var a = perf_bounds(p, c, left);
+    var b = perf_bounds(p, c, right);
+    if a.receiver >= 0 && b.receiver >= 0 && perf_same_place(p, a.receiver, b.receiver) {
+        a.high = a.low;
+        b.high = b.low;
+    }
+    return a, b;
+}
+
+fn perf_relation(
+    p: Program&,
+    c: Checker&,
+    n: Node
+) -> i64 {
+    if n.kind != N_BINARY ||
+        n.type_id != TYPE_BOOL ||
+        n.left < 0 ||
+        n.right < 0 ||
+        (n.flags & (F_SYNTHETIC | F_DISPATCH)) != 0 ||
+        p.nodes[n.left].type_id != TYPE_I64 ||
+        p.nodes[n.right].type_id != TYPE_I64 ||
+        (perf_length_operand(p, n.left) < 0 && perf_length_operand(p, n.right) < 0) {
+        return -1;
+    }
+    let op = n.integer;
+    let reverse = op == T_GT || op == T_GTEQ;
+    let a, b = perf_endpoints(
+        p,
+        c,
+        if reverse { n.right } else { n.left },
+        if reverse { n.left } else { n.right }
+    );
+    if a.low > a.high || b.low > b.high { return -1; }
+    if op == T_EQ || op == T_NEQ {
+        if a.high < b.low || b.high < a.low {
+            return if op == T_EQ { 0 } else { 1 };
+        }
+        if a.low == a.high && b.low == b.high {
+            return if op == T_EQ { 1 } else { 0 };
+        }
+    } else if op == T_LT || op == T_GT {
+        if a.high < b.low { return 1; }
+        if a.low >= b.high { return 0; }
+    } else if op == T_LTEQ || op == T_GTEQ {
+        if a.high <= b.low { return 1; }
+        if a.low > b.high { return 0; }
+    }
+    return -1;
+}
+
+fn perf_condition(
     p: Program&,
     c: Checker&,
     id: i64
@@ -96,19 +241,32 @@ fn perf_truth(
     if value.valid {
         return if value.value == 0 { 0 } else { 1 };
     }
+    return perf_relation(p, c, p.nodes[id]);
+}
+
+// -1 means unknown. A single known operand can settle a short circuit
+// even when the complete expression isn't a compile-time constant.
+fn perf_truth(
+    p: Program&,
+    c: Checker&,
+    id: i64
+) -> i64 {
+    if id < 0 { return -1; }
+    let known = perf_condition(p, c, id);
+    if known >= 0 { return known; }
     let n = p.nodes[id];
     if n.kind == N_BINARY && (n.integer == T_ANDAND || n.integer == T_OROR) {
         let stop = if n.integer == T_ANDAND { 0 } else { 1 };
         for part in [n.left, n.right] {
-            let v = perf_constant(p, c, part);
-            if v.valid && v.value == stop { return stop; }
+            if perf_condition(p, c, part) == stop { return stop; }
         }
     }
     return -1;
 }
 
-// 0 or 1 for known short iterables, 2 if multiple visits are possible.
-// Compare endpoints without subtracting arbitrary signed or unsigned values.
+// 0 for an empty iterable, 1 for at most one visit, 2 if multiple visits
+// are possible. Use the least start and greatest end without subtracting
+// arbitrary signed or unsigned values.
 fn perf_trips(
     p: Program&,
     c: Checker&,
@@ -117,23 +275,20 @@ fn perf_trips(
     if id < 0 { return 2; }
     let n = p.nodes[id];
     if n.kind == N_RANGE {
-        let a = perf_constant(p, c, n.left);
-        let b = perf_constant(p, c, n.right);
+        let a, b = perf_endpoints(p, c, n.left, n.right);
         let signed = n.type_id >= 0 &&
             p.types[n.type_id].kind == TY_INT &&
             (p.types[n.type_id].flags & TF_UNSIGNED) == 0;
-        if a.valid &&
-            b.valid &&
-            (signed ||
-                a.value >= 0 &&
-                b.value >= 0) {
-            if a.value > b.value { return 0; }
+        if a.low <= a.high &&
+            b.low <= b.high &&
+            (signed || a.low >= 0 && b.low >= 0) {
+            if a.low > b.high { return 0; }
             if (n.flags & F_INCLUSIVE) != 0 {
-                return if a.value == b.value { 1 } else { 2 };
+                return if a.low == b.high { 1 } else { 2 };
             }
-            if a.value == b.value { return 0; }
-            // Strictly ordered, so a + 1 fits even at signed extrema.
-            return if a.value + 1 == b.value { 1 } else { 2 };
+            if a.low == b.high { return 0; }
+            // Strictly ordered, so a.low + 1 fits even at signed extrema.
+            return if a.low + 1 == b.high { 1 } else { 2 };
         }
         if perf_same_place(p, n.left, n.right) {
             return if (n.flags & F_INCLUSIVE) == 0 { 0 } else { 1 };
@@ -142,25 +297,17 @@ fn perf_trips(
     }
     if n.type_id < 0 { return 2; }
     let t = p.types[n.type_id];
-    if t.kind == TY_ARRAY && t.array_kind == A_FIXED {
-        return min(2, t.count);
+    if t.kind == TY_ARRAY || t.kind == TY_REF {
+        let span = perf_extent(p, perf_receiver(p, id));
+        if span.high >= 0 { return min(2, span.high); }
     }
     if n.kind == N_STRING && n.token >= 0 && token_text(p, n.token).len <= 3 {
         return max(0, token_text(p, n.token).len - 2);
     }
-    if perf_builtin(p, id, 21) {
-        let src = p.nodes[n.first];
-        if src.type_id >= 0 {
-            let ty = p.types[src.type_id];
-            if ty.kind == TY_ARRAY && ty.array_kind == A_FIXED {
-                return min(2, ty.count);
-            }
-        }
-    }
     if t.kind != TY_INT { return 2; }
-    let count = perf_constant(p, c, id);
-    if count.valid && (count.value >= 0 || (t.flags & TF_UNSIGNED) == 0) {
-        return max(0, min(2, count.value));
+    let count = perf_bounds(p, c, id);
+    if count.low <= count.high && (count.low >= 0 || (t.flags & TF_UNSIGNED) == 0) {
+        return max(0, min(2, count.high));
     }
     return 2;
 }
