@@ -1,0 +1,113 @@
+"""Matched direct Wasm/AOT samples. Run after ./build.sh from the repository root."""
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import tempfile
+import time
+
+TOOL = Path("bin/goose-tools").resolve()
+GOOSEW = os.environ.get("GOOSEW", "goosew")
+WTIME = os.environ.get("WTIME_AOT", "wtime-aot")
+WAT = os.environ.get("WASM2WAT")
+ENV = dict(os.environ, GOOSEW_DAEMON="0")
+
+# Isolate the same growable-buffer sizes and work in each pair. The generated
+# harnesses are local, stand-alone programs. Never execute a corpus entry.
+PAIRS = {
+    "fill-loop": ("""
+fn fill_pixels(dst: u8[>..]&) {
+    for i in 1440000 { dst.push(255); }
+}
+fn main() {
+    var pixels: u8[>..] = [];
+    var total = 0;
+    for frame in 8 {
+        pixels.clear();
+        pixels.push(frame as! u8);
+        fill_pixels(pixels);
+        total += pixels.len + pixels[0] + pixels[frame + 1] + pixels[1440000];
+    }
+    for x in pixels { total += x; }
+    print(total);
+}
+""", "for i in 1440000 { dst.push(255); }", "dst.resize(dst.len + 1440000, 255);"),
+    "indexed-append": ("""
+fn extend(dst: u8[>..]&, src: const u8[:]) {
+    for i in src.len { dst.push(src[i]); }
+}
+fn main() {
+    var src: u8[>..] = [];
+    src.resize(262144, 9);
+    var dst: u8[>..] = [];
+    var total = 0;
+    for k in 24 {
+        dst.clear();
+        src[k] = k as! u8;
+        extend(dst, src);
+        total += dst.len + dst[k];
+    }
+    for x in dst { total += x; }
+    print(total);
+}
+""", "for i in src.len { dst.push(src[i]); }", "dst.append(src);"),
+}
+
+
+def run(args, ok=(0,)):
+    r = subprocess.run(args, capture_output=True, timeout=180, env=ENV)
+    if r.returncode not in ok:
+        raise RuntimeError(args, r.returncode, r.stdout[:500], r.stderr[:500])
+    return r.stdout, r.stderr
+
+
+def compile_one(path, source, opt, rule):
+    src = path.with_suffix(".goose")
+    wasm = path.with_suffix(".wasm")
+    elf = path.with_suffix(".elf")
+    src.write_bytes(source)
+    raw, errors = run([TOOL, "lint", "--advice", "--json", src], (0, 1))
+    rows = json.loads(raw)
+    assert not errors and [r["rule"] for r in rows] == ([rule] if rule else []), rows
+    run([GOOSEW, src, "--target", "wasm-direct", "--wasm-bundled-host",
+         "--wasm-names", opt, "-o", wasm])
+    run([WTIME, wasm, "--backend", "x64", "-o", elf])
+    if WAT:
+        wat = run([WAT, "--enable-all", wasm])[0]
+        print(path.name, opt, "loop/copy/fill", len(re.findall(rb"\bloop\s+;;", wat)),
+              wat.count(b"memory.copy"), wat.count(b"memory.fill"))
+    return elf
+
+
+def compare(pair):
+    times = [[], []]
+    wanted = None
+    for i in range(10):
+        for j in (i % 2, 1 - i % 2):
+            start = time.perf_counter_ns()
+            result = run([pair[j]])
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            if wanted is None:
+                wanted = result
+            assert wanted[0] and not wanted[1] and result == wanted, (wanted, result)
+            if i:
+                times[j].append(elapsed)
+    print("stdout", wanted[0].strip(), "median ms (9 alternating pairs, including start)",
+          [round(statistics.median(t), 3) for t in times], flush=True)
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir="build") as directory:
+        root = Path(directory).resolve()
+        for rule, (source, old, new) in PAIRS.items():
+            assert source.count(old) == 1
+            for opt in ("-O0", "-O2"):
+                print(rule, opt, flush=True)
+                compare([compile_one(root / "before", source.encode(), opt, rule),
+                         compile_one(root / "after", source.replace(old, new).encode(), opt, None)])
+
+
+if __name__ == "__main__":
+    main()

@@ -86,19 +86,47 @@ fn perf_grow(p: const Program&, ty: i64) -> bool {
         t.array_kind == A_GROW &&
         t.storage == 0 &&
         !t.holds_linear &&
-        t.element >= TYPE_I8 &&
+        t.element >= TYPE_BOOL &&
         t.element <= TYPE_F64;
 }
 
-// Preserve complete field identity, including the receiver, for adjacent
-// operations. Reject dereferences, indexing and effectful receivers.
+// The checker expresses implicit dereferences on field receivers with a
+// synthetic unary *. Accept only a nonoptional, non-linear reference to
+// exactly the checked type. Keep the receiver's full symbol and field path.
+fn perf_unwrap(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let n = p.nodes[id];
+    if n.kind != N_UNARY ||
+        n.integer != T_MUL ||
+        (n.flags & F_SYNTHETIC) == 0 ||
+        n.left < 0 { return id; }
+    let ty = p.nodes[n.left].type_id;
+    if ty < 0 { return -1; }
+    let t = p.types[ty];
+    if t.kind != TY_REF ||
+        (t.flags & (TF_OPTIONAL | TF_LINEAR)) != 0 ||
+        t.element != n.type_id { return -1; }
+    return n.left;
+}
+
+// Collection builtins may take a named reference directly.
+fn perf_receiver(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let ty = p.nodes[id].type_id;
+    if ty < 0 { return -1; }
+    let t = p.types[ty];
+    if t.kind != TY_REF { return ty; }
+    if (t.flags & (TF_OPTIONAL | TF_LINEAR)) != 0 { return -1; }
+    return t.element;
+}
+
 fn perf_same_place(
     p: const Program&,
     a: i64,
     b: i64
 ) -> bool {
-    var i = a;
-    var j = b;
+    var i = perf_unwrap(p, a);
+    var j = perf_unwrap(p, b);
     while i >= 0 && j >= 0 {
         let x = p.nodes[i];
         let y = p.nodes[j];
@@ -110,8 +138,73 @@ fn perf_same_place(
         if x.kind != N_MEMBER {
             return x.kind == N_NAME;
         }
-        i = x.left;
-        j = y.left;
+        i = perf_unwrap(p, x.left);
+        j = perf_unwrap(p, y.left);
     }
     return false;
+}
+
+// The receiver must be a stable place, not a call or an indexed expression.
+fn perf_place(p: const Program&, id: i64) -> bool {
+    var at = perf_unwrap(p, id);
+    while at >= 0 && p.nodes[at].kind == N_MEMBER {
+        at = perf_unwrap(p, p.nodes[at].left);
+    }
+    return at >= 0 && p.nodes[at].kind == N_NAME;
+}
+
+// An ordinary scalar value known independently of a push loop. A loop
+// binding has flags 0 too, so require a variable declaration or parameter.
+fn perf_scalar(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    let n = p.nodes[id];
+    if n.type_id < TYPE_BOOL ||
+        n.type_id > TYPE_F64 ||
+        (n.flags & (F_LINEAR_MOVE | F_SYNTHETIC)) != 0 { return false; }
+    if n.kind == N_INTEGER || n.kind == N_FLOAT || n.kind == N_BOOL { return true; }
+    if n.kind == N_UNARY && n.integer == T_MINUS && n.left >= 0 {
+        return p.nodes[n.left].kind == N_INTEGER ||
+            p.nodes[n.left].kind == N_FLOAT;
+    }
+    if n.kind != N_NAME || n.symbol < 0 { return false; }
+    let s = p.symbols[n.symbol];
+    if s.type_id != n.type_id || s.node < 0 { return false; }
+    return s.flags == S_PARAMETER ||
+        s.flags == 0 &&
+        p.nodes[s.node].kind == N_VARIABLE &&
+        (p.nodes[s.node].flags & (F_VAR | F_REFERENCE | F_REUSABLE)) == 0;
+}
+
+fn perf_equal_value(
+    p: const Program&,
+    i: i64,
+    j: i64
+) -> bool {
+    if i < 0 || j < 0 { return false; }
+    let a = p.nodes[i];
+    let b = p.nodes[j];
+    if a.type_id < 0 || a.type_id != b.type_id || a.kind != b.kind { return false; }
+    if a.kind == N_INTEGER || a.kind == N_BOOL {
+        return a.integer == b.integer;
+    }
+    return perf_same_place(p, i, j);
+}
+
+fn perf_raw_sequence(
+    p: const Program&,
+    id: i64,
+    elem: i64
+) -> bool {
+    if id < 0 || p.nodes[id].type_id < 0 { return false; }
+    let t = p.types[p.nodes[id].type_id];
+    return (t.kind == TY_ARRAY ||
+            t.kind == TY_SLICE) &&
+        t.element == elem &&
+        !t.holds_linear &&
+        t.storage == 0;
+}
+
+fn perf_second(p: const Program&, id: i64) -> i64 {
+    if id < 0 || p.nodes[id].first < 0 { return -1; }
+    return p.nodes[p.nodes[id].first].next;
 }

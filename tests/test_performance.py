@@ -141,6 +141,33 @@ class Performance(unittest.TestCase):
         self.entry.write_bytes(edit(self.entry.read_bytes(), [row["fix"]]))
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
+    def catalogue(self, name, expected):
+        path = COSTS.with_name(name + ".goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 0, "--advice")
+        self.assertEqual(self.rows(path, 0), [])
+        self.assertEqual([r["rule"] for r in rows], [rule for rule, token in expected])
+        for r, (rule, token) in zip(rows, expected):
+            self.assertEqual(r["severity"], "advice")
+            self.assertNotIn("fix", r)
+            self.assertGreater(len(r["message"]), 55, rule)
+            self.assertEqual(r["path"], str(path))
+            a, b = r["range"]["start"], r["range"]["end"]
+            self.assertEqual(a["line"], b["line"])
+            actual = before.splitlines()[a["line"]][a["character"]:b["character"]]
+            self.assertEqual(actual, token.encode(), rule)
+        self.assertEqual(self.rows(path, 0, "--advice"), rows)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.rows(COSTS.with_name(name + "_controls.goose"), 0, "--advice"), [])
+
+    def test_builders(self):
+        self.catalogue("builders", [
+            ("fill-loop", "push"), ("indexed-append", "push"), ("indexed-append", "push"),
+            ("byte-pushes", "push"), ("literal-appends", "append"), ("contiguous-appends", "append"),
+            ("pop-loop", "pop"), ("drain-loop", "pop"),
+            ("front-insertion", "insert_at"), ("front-removal", "remove_at"),
+        ])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

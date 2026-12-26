@@ -1,4 +1,5 @@
-import performance.flow;
+import performance.loops;
+import performance.builders;
 
 // Exactly two direct parameters of this function. Byte slices are views,
 // never owned array copies. No effectful argument, callback, capture, global,
@@ -189,118 +190,6 @@ fn perf_length(
             n.token,
             "copy-length",
             "copy constructs a separate growable array before len. Consider reading the original length if the copy and its possible failures are unnecessary."
-        );
-    }
-}
-
-// The receiver must be a stable place, not a call or an indexed expression.
-fn perf_place(p: const Program&, id: i64) -> bool {
-    var at = id;
-    while at >= 0 && p.nodes[at].kind == N_MEMBER {
-        at = p.nodes[at].left;
-    }
-    return at >= 0 && p.nodes[at].kind == N_NAME;
-}
-
-fn perf_loop(
-    p: const Program&,
-    lib: i64,
-    loop_id: i64,
-    rows: LintRow[>..]&
-) {
-    let n = p.nodes[loop_id];
-    if n.right < 0 || n.left < 0 { return; }
-    let seq = p.nodes[n.left];
-    if seq.kind == N_INTEGER &&
-        seq.integer <= 1 ||
-        seq.kind == N_BOOL &&
-        seq.integer == 0 { return; }
-    if n.kind == N_FOR {
-        let name = perf_std(p, lib, n.left);
-        if name == "split" {
-            perf_note(
-                p,
-                rows,
-                seq.token,
-                "split-iteration",
-                "split builds the entire array of views before iteration. Consider each_split if the body cannot change input, separator or control flow."
-            );
-        } else if name == "words" {
-            perf_note(
-                p,
-                rows,
-                seq.token,
-                "word-iteration",
-                "words stores all word views before iteration. Consider each_word if input stays stable and control flow permits streaming."
-            );
-        }
-    }
-    let body = p.nodes[n.right];
-    if body.kind != N_BLOCK ||
-        body.first < 0 ||
-        p.nodes[body.first].next >= 0 { return; }
-    let call = p.nodes[body.first];
-    let name = perf_std(p, lib, body.first);
-    if name == "remove_at" || name == "insert_at" {
-        let index = p.nodes[call.first].next;
-        if index < 0 ||
-            p.nodes[index].kind != N_INTEGER ||
-            p.nodes[index].integer != 0 { return; }
-        if name == "remove_at" {
-            perf_note(
-                p,
-                rows,
-                call.token,
-                "front-removal",
-                "Each remove_at at index zero shifts the remaining suffix. For repeated removals consider a head cursor or a queue if the intermediate array is unobserved."
-            );
-        } else {
-            perf_note(
-                p,
-                rows,
-                call.token,
-                "front-insertion",
-                "Each insert_at at zero shifts the existing elements. Consider batching in reverse order if intermediate states and failure order permit."
-            );
-        }
-        return;
-    }
-    if n.kind != N_FOR || n.first < 0 || !perf_builtin(p, body.first, 24) { return; }
-    let dst = p.nodes[call.first];
-    if !perf_grow(p, dst.type_id) || dst.next < 0 || !perf_place(p, call.first) {
-        return;
-    }
-    let x = p.nodes[dst.next];
-    if x.kind != N_NAME ||
-        x.symbol < 0 ||
-        x.type_id != p.types[dst.type_id].element ||
-        x.next >= 0 ||
-        seq.type_id < 0 { return; }
-    let ty = p.types[seq.type_id];
-    if (ty.kind == TY_ARRAY ||
-            ty.kind == TY_SLICE) &&
-        ty.element == x.type_id &&
-        p.nodes[n.first].symbol == x.symbol &&
-        perf_place(p, n.left) &&
-        (ty.kind == TY_SLICE ||
-                ty.array_kind != A_FIXED ||
-                ty.count > 1) {
-        perf_note(
-            p,
-            rows,
-            call.token,
-            "push-loop",
-            "The sole loop operation pushes each unchanged scalar with a length update per element. Consider append after checking overlap, capacity visibility and failure order."
-        );
-    } else if seq.kind == N_NAME &&
-        ty.kind == TY_INT &&
-        p.symbols[x.symbol].flags == S_PARAMETER {
-        perf_note(
-            p,
-            rows,
-            call.token,
-            "fill-loop",
-            "The loop pushes one unchanged scalar parameter per iteration. Consider a single resize with fill after checking count sign, new length overflow and growth semantics."
         );
     }
 }
@@ -507,6 +396,19 @@ fn performance_checks(
                 visits = 0;
             }
             if seen[n.token] == 1 {
+                if advice && n.kind == N_CALL {
+                    if step.repeated {
+                        perf_front(
+                            p,
+                            lib,
+                            id,
+                            rows
+                        );
+                    }
+                    if p.nodes[step.parent].kind == N_BLOCK && n.next >= 0 {
+                        perf_batch(p, step, rows);
+                    }
+                }
                 if n.kind == N_VARIABLE && single_thread {
                     if n.next >= 0 &&
                         p.nodes[n.next].token >= 0 &&
