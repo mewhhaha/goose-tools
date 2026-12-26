@@ -129,7 +129,7 @@ def main():
                 assert a == b, (name, opt, a, b)
                 # Check the resource targeted by each edit on this
                 # particular fixture. Manual alternatives can trade costs.
-                if rule == "drain-loop":
+                if rule in ("drain-loop", "bounded-truncate"):
                     assert changed["loop"] < before["loop"], (name, opt, before, changed)
                 elif rule in ("resize-zero", "guarded-pop", "bounded-fill", "bounded-append"):
                     if rule == "bounded-append":

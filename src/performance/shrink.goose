@@ -4,6 +4,7 @@
 // All three operations rewind that same cursor and publish the new length.
 // No capacity change, allocation or element destructor is involved.
 import performance.flow;
+import performance.cursor;
 import performance.reuse;
 import performance.buffers;
 
@@ -321,7 +322,7 @@ fn perf_drain(
     if test.kind != N_BINARY ||
         test.integer != T_GT ||
         (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
-        !perf_number(p, test.right, 0) ||
+        test.right < 0 ||
         !perf_builtin(p, test.left, 21) ||
         p.nodes[test.left].type_id != TYPE_I64 ||
         !perf_plain_buffer(p, call.first) ||
@@ -338,6 +339,35 @@ fn perf_drain(
         !token_is(p, call.token, "pop") ||
         p.tokens[n.token].source != p.tokens[call.token].source ||
         p.tokens[n.token].end > p.tokens[call.token].start { return false; }
+    if !perf_number(p, test.right, 0) {
+        // The loop cannot run immediately after saving this very length.
+        // Consume the match here so the advisory pass also stays silent.
+        let limit = p.nodes[test.right];
+        if step.previous >= 0 &&
+            limit.kind == N_NAME &&
+            limit.symbol >= 0 &&
+            p.symbols[limit.symbol].node == step.previous {
+            let init = p.nodes[step.previous].right;
+            if perf_builtin(p, init, 21) &&
+                perf_same_place(p, call.first, p.nodes[init].first) { return true; }
+        }
+        let e = perf_nonnegative_cut(p, step, test.right);
+        if e.token < 0 { return false; }
+        perf_note(
+            p,
+            rows,
+            n.token,
+            "bounded-truncate",
+            "Each discarded pop repeats a length check and update. The stable limit is nonnegative, so a guarded resize can shrink once. For very short tails the extra resize checks may cost more.",
+            false,
+            call.token,
+            call.token + 4,
+            step.id
+        );
+        rows[rows.len - 1].evidence = e;
+        rows[rows.len - 1].evidence.receiver = call.first;
+        return true;
+    }
     perf_note(
         p,
         rows,

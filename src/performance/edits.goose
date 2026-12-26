@@ -51,6 +51,21 @@ fn perf_replacement(
         );
         return;
     }
+    if row.rule == "bounded-truncate" {
+        let loop_node = p.nodes[row.expression];
+        let limit = p.nodes[p.nodes[loop_node.left].right].token;
+        let open = p.tokens[row.reuse + 1].end;
+        format(
+            out,
+            "if",
+            p.text[p.tokens[loop_node.token].end..p.tokens[row.reuse].start],
+            "resize",
+            p.text[p.tokens[row.reuse].end..open],
+            token_text(p, limit),
+            p.text[open..p.tokens[row.reuse + 4].end]
+        );
+        return;
+    }
     if row.rule == "drain-loop" {
         let start = p.tokens[p.nodes[row.expression].token].end;
         let end = p.tokens[row.reuse].start;

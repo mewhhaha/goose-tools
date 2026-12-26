@@ -11,7 +11,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 24 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 25 warnings below affect the exit
 status. The 89 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -47,6 +47,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
+| `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
 | `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
 | `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
@@ -205,6 +206,24 @@ once in a block surrounding the loop. Only the query is substituted. Any use of 
 in the replaced tokens blocks this edit. The block keeps the new binding out of later code.
 Edits preserve line boundaries so patches may retain compact statements. Use `fmt` separately
 to reflow them. Unknown trip counts and other unsupported layouts can still receive advice.
+
+### Truncation to a checked limit
+
+`while a.len > cursor { a.pop(); }` becomes `if a.len > cursor { a.resize(cursor); }` only
+for ordinary growable scalar storage and a stable, nonnegative i64 limit. With the guard true
+the requested length is strictly smaller, so no fill, allocation or new failure can occur.
+The empty path stays untouched. This removes a loop, with a tradeoff on very short tails.
+In the one-element `tails.goose` case the general resize adds a branch and a multiplication.
+
+Evidence can come from a positive literal, an immutable saved size, a fresh branch test or
+a locally tracked cursor. For the last case the compiler establishes a nonnegative literal or
+length. A bounded walk checks all intervening statements in the same list. Within nested
+branches and loops, `cursor < limit` with a signed i64 limit proves room for one unit
+increment even at the upper extreme. That permission is consumed by a write and discarded
+at a join. An unguarded increment, second increment, non-strict comparison, opaque call,
+alias, negative seed or exhausted analysis budget blocks the edit. The original scan stays
+in place with its reads and traps. A possibly negative limit could make the old loop pop an
+empty buffer, so it remains ineligible.
 
 ## Opt-in suggestions
 

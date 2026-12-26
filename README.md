@@ -109,10 +109,10 @@ test "$status" -eq 1 && git apply --check build/review.patch
 
 ### Performance
 
-After type and lifetime checking, 24 rules warn about repeated searches, loop-invariant queries, reductions, comparisons,
+After type and lifetime checking, 25 rules warn about repeated searches, loop-invariant queries, reductions, comparisons,
 trims, avoidable whole-slice scans, buffer shrinks, repeated pushes with known space and redundant
 dictionary probes.
-All 24 can supply a JSON `fix` with a source `range` and
+All 25 can supply a JSON `fix` with a source `range` and
 `newText`. For example, a test of `position(s, q) == 0` on checked immutable byte parameters
 can use `s.len > 0 && s[0] == q`. The length check protects empty slices.
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order

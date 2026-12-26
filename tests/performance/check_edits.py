@@ -12,7 +12,8 @@ from test_performance import COSTS, edit
 
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8}
+         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
+         "cursor": 5, "tails": 1}
 
 
 def fix_rows(path):

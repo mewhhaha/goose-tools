@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (24, 89, 24, 54))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (25, 89, 25, 60))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -844,9 +844,64 @@ class Performance(unittest.TestCase):
     def test_encoded_bytes(self):
         self.catalogue("encoding", [("byte-pushes", "push")] * 3)
 
+    def test_truncate_proofs(self):
+        path = COSTS.with_name("cursor.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual(self.rows(path, 1, "--advice"), rows)
+        self.assertEqual([r["rule"] for r in rows], ["bounded-truncate"] * 5)
+        self.assertEqual([r["evidence"]["fact"] for r in rows],
+                         ["nonnegative cursor with checked increments", "saved nonnegative limit",
+                          "positive integer limit"] + ["nonnegative limit on this branch"] * 2)
+        self.assertEqual([before[slice(*span(before, r["evidence"]["range"]))] for r in rows],
+                         [b"len", b"len", b"2", b">=", b"<"])
+        for row, limit in zip(rows, ["cursor", "start", "2", "n", "n"]):
+            self.assertEqual(row["range"], row["fix"]["range"])
+            self.assertIn(f"a.resize({limit});", row["fix"]["newText"])
+        self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
+        src = b"fn main(){var x:u8[>..] = [];x.resize(20,1);\r\nwhile x.len>3 { // why\r\n x.pop(/*discard*/); }\r\nprint(x,src_line());}"
+        self.entry.write_bytes(src)
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(edit(src, [row["fix"]]),
+                         src.replace(b"while", b"if").replace(b"pop(", b"resize(3"))
+
+    def test_cursor_invalidations(self):
+        for setup in [
+            "var k = n;",
+            "var k = -1;",
+            "var k = 0; k-=1;",
+            "var k = 0; k+=n;",
+            "var k = 9223372036854775807; k+=1;",
+            "var k = 0; if k<=n { k+=1; }",
+            "var k = 0; while k<n { k+=1; k+=1; }",
+            "var k = 0; while k<n { k+=2; }",
+            "var k = 0; while n>0 { k+=1; }",
+            "var k = 0; if k<n || n>0 { k+=1; }",
+            "var k = 0; if k<n { if n>1 { k+=1; } k+=1; }",
+            "var k = 0; if k<n { k=n; }",
+            "var k = 0; change(k);",
+            "var k = 0; while k<a.len { if change(k) { k+=1; } }",
+            "var k = n; if k<0 {print(k);}",
+            "var k = n; if k<0 {return;} k-=1;",
+            "var k = n; if k<0 {return;} else {k-=1;}",
+            "var k = n; if n<0 {return;}",
+            "var k = n; if k<0 && n>0 {return;}",
+        ]:
+            with self.subTest(setup=setup):
+                self.entry.write_text("fn change(x:i64&)->bool{x= -1;return true;}"
+                                      "fn f(n:i64){var a:u8[>..] = []; a.resize(8,3);" + setup +
+                                      "while a.len>k {a.pop();} print(a);}fn main(){f(2);}")
+                self.assertEqual(self.rows(self.entry, 0), [])
+                self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--advice")))
+        self.entry.write_text("fn main(){var a:u8[>..] = []; let k=a.len;while a.len>k {a.pop();}print(a);}")
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
     def test_tail_operations(self):
         self.catalogue("tails", [("resize-tail-copy", "resize")] * 2 +
-                       [("truncate-loop", "pop")] * 3)
+                       [("truncate-loop", "pop")] * 2 +
+                       [("bounded-truncate", "while b.data.len > 1 {\n        b.data.pop();\n    }",
+                         "if b.data.len > 1 {\n        b.data.resize(1);\n    }")])
 
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
