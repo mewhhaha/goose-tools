@@ -180,6 +180,23 @@ class Performance(unittest.TestCase):
             ("print-copy", "copy"), ("print-concat", "concat"), ("append-filter", "filter"),
         ])
 
+    def test_storage(self):
+        self.catalogue("storage", [
+            ("dictionary-reserve", "insert"), ("dictionary-get", "get"),
+            ("dictionary-remove", "remove"), ("dictionary-insert-missing", "insert"),
+            ("dictionary-replace", "insert"), ("dictionary-get", "get"),
+            ("resize-copy", "resize"), ("resize-fill", "resize"),
+        ])
+
+    def test_dictionary_contract(self):
+        std = ROOT / "build/stdlib"
+        for changed in ("dictionary.goose", "std.goose"):
+            for name in ("dictionary.goose", "std.goose"):
+                prefix = b"// local changes\n" if name == changed else b""
+                self.entry.with_name(name).write_bytes(prefix + (std / name).read_bytes())
+            rows = self.rows(COSTS.with_name("storage.goose"), 0, "--advice", "--stdlib", self.entry.parent)
+            self.assertEqual([r["rule"] for r in rows], ["resize-copy", "resize-fill"])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

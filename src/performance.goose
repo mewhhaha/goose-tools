@@ -1,6 +1,7 @@
 import performance.loops;
 import performance.builders;
 import performance.materials;
+import performance.dictionaries;
 
 // Exactly two direct parameters of this function. Byte slices are views,
 // never owned array copies. No effectful argument, callback, capture, global,
@@ -253,10 +254,13 @@ fn performance_checks(
     rows: LintRow[>..]&
 ) {
     var lib = -1;
+    var dict = -1;
     for s, i in p.sources {
         if s.library && s.text_len > 0 && source_text(p, i) == PERF_STD {
             lib = i;
-            break;
+        }
+        if s.library && s.text_len > 0 && source_text(p, i) == PERF_DICTIONARY {
+            dict = i;
         }
     }
     var seen: u8[>..] = [];
@@ -276,7 +280,8 @@ fn performance_checks(
                     n.kind == N_FOR ||
                     n.kind == N_WHILE ||
                     n.kind == N_BINARY ||
-                    n.kind == N_INDEX) {
+                    n.kind == N_INDEX ||
+                    n.kind == N_IF) {
             if seen[n.token] < 2 {
                 seen[n.token]++;
             }
@@ -327,6 +332,19 @@ fn performance_checks(
                 visits = 0;
             }
             if seen[n.token] == 1 {
+                if advice &&
+                    lib >= 0 &&
+                    dict >= 0 &&
+                    single_thread &&
+                    (n.kind == N_IF ||
+                            n.kind == N_VARIABLE) {
+                    perf_dictionary(
+                        p,
+                        dict,
+                        id,
+                        rows
+                    );
+                }
                 if advice && n.kind == N_CALL {
                     if step.repeated {
                         perf_front(
@@ -338,6 +356,7 @@ fn performance_checks(
                     }
                     if p.nodes[step.parent].kind == N_BLOCK && n.next >= 0 {
                         perf_batch(p, step, rows);
+                        perf_overwrite(p, step, rows);
                     }
                 }
                 if n.kind == N_VARIABLE && single_thread {

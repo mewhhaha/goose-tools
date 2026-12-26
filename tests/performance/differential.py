@@ -8,6 +8,7 @@ from measure import GOOSEW, WTIME, TOOL, WAT, run
 # All pairs see both inputs. They are chosen for these programs' success
 # paths and do not establish equivalence for arbitrary user programs.
 PRE = """import std;
+import dictionary;
 fn sample(s: const u8[:], t: const u8[:], n: i64) {
     var values: u8[>..] = [];
     values.append(s);
@@ -22,6 +23,23 @@ fn main() {
 }
 """
 CASES = {
+    "dictionary-reserve": (
+        "var d = dictionary<i64,i64>{}; for i in 32 { d.insert(i,i); } print(d.count);",
+        "var d = dictionary<i64,i64>{}; d.reserve(32); for i in 32 { d.insert(i,i); } print(d.count);"),
+    "dictionary-get": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { let p = d.get(n); if p { print(p); } }",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { print(p); }"),
+    "dictionary-remove": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.remove(n); } print(d.count);",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); d.remove(n); print(d.count);"),
+    "dictionary-insert-missing": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if !d.contains(n) { d.insert(n,3); } print(d.count,d.get(n));",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); d.get_or_insert(n,3); print(d.count,d.get(n));"),
+    "dictionary-replace": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.insert(n,3); } print(d.get(n));",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { p = 3; } print(d.get(n));"),
+    "resize-copy": ("dst.resize(n,0); for i in n { dst[i] = s[i]; }", "dst.append(s[..n]);"),
+    "resize-fill": ("dst.resize(n,0); for i in n { dst[i] = 3; }", "dst.resize(n,3);"),
     "append-copy": ("dst.append(copy(values));", "dst.append(values);"),
     "copy-index": ("print(copy(values)[0]);", "print(values[0]);"),
     "copy-search": ("print(position(copy(values), 'd'));", "print(position(values, 'd'));"),

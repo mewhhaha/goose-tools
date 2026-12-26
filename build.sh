@@ -64,6 +64,12 @@ else
     : >build/lint-std.txt
 fi
 
+if echo "fb39f896731faf3799e81727f7261849a62bdfbdc92d5fdbc36405a85830f322  $stdlib/dictionary.goose" | sha256sum --check --status; then
+    cp "$stdlib/dictionary.goose" build/lint-dictionary.txt
+else
+    : >build/lint-dictionary.txt
+fi
+
 # The front end's tables outgrow the default 64 MiB a stack on programs of
 # about 100,000 lines. This is address space, not memory.
 "$goosew_bin" src/main.goose --target wasm-direct --wasm-bundled-host \
