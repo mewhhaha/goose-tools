@@ -1,8 +1,9 @@
 # Working here
 
-- `./build.sh`, then both files in `tests/`, at `GOOSE_OPT=-O0` and `-O2`. Format with the tool itself.
-- `src/syntax` must agree with upstream's formatter byte for byte. After a change there, compare on every Goose file at
-  hand, and on copies with their spacing and brackets mangled.
+- `./build.sh`, then each `tests/test_*.py`, at `GOOSE_OPT=-O0` and `-O2`. Format with the tool itself.
+- `src/syntax` follows STYLE.md. Verify the same layout in the CLI and editor, stable second passes, and exact
+  token and comment preservation. Compare with upstream for parse and documentation agreement on all available
+  Goose files and copies with spacing and brackets mangled. Layout differences are intentional.
 - `src/frontend` is generated. Change `frontend.sh` instead. Its edits fail loudly if the pinned source moved on.
 - `src/syntax` is namespace `syn`, because the front end declares `T_*` and more outside any.
 - Read standard input at most 4096 bytes a call: goosew v2026.6-18 can lose data beyond that.

@@ -6,7 +6,7 @@ them without an upstream Goose installation.
 
 ```sh
 ./build.sh                          # Linux x86-64; fetches pinned tools
-bin/goose-tools fmt src             # rewrite files in the standard layout
+bin/goose-tools fmt src             # rewrite files in the project layout
 bin/goose-tools fmt --check src     # list the files that are not
 bin/goose-tools lint src/main.goose # check a program and its imports
 bin/goose-tools lsp                 # for an editor to start
@@ -17,9 +17,13 @@ bin/goose-tools lsp                 # for an editor to start
 
 ## Formatter
 
-`fmt` takes the options of upstream `goose format`: files, directories, `-` for standard input, `--check` and
-`--verify`. Its output is byte for byte upstream's, as of commit `6a4acbf`. It exits 0 for formatted, 1 where `--check`
-found a file that is not, and 2 for an error.
+There is [one layout for review](STYLE.md) in the CLI and editor. It keeps field names and comments
+independent of neighboring lines, splits long conditions and keeps expanded lists vertical.
+Formatting never runs lint.
+
+`fmt` accepts files, directories, `-` for standard input, `--check` and `--verify`. It exits 0 for
+formatted, 1 when `--check` finds differences, and 2 for an error. When migrating a repository, make
+the initial formatting pass a separate commit so reviewers can skip it.
 
 With `GOOSE_UPSTREAM` set to `bin/goose-tools`, `goosew fmt` uses it:
 
@@ -27,9 +31,9 @@ With `GOOSE_UPSTREAM` set to `bin/goose-tools`, `goosew fmt` uses it:
 GOOSE_UPSTREAM=$PWD/bin/goose-tools goosew fmt src
 ```
 
-Where it differs from upstream:
+Compatibility and limits
 
-- It accepts `x[n as i64..m]`, as goosew does.
+- The layout differs from upstream Goose. It accepts `x[n as i64..m]`, as goosew does.
 - It checks syntax only. A few files that upstream refuses for their meaning, such as two types of one name, format.
 - Code nested more than about 2,000 brackets deep is an error.
 - It does not write through a symbolic link, and cannot see that writing standard output failed.

@@ -1055,25 +1055,20 @@ fn formatting(place: Place&, from: i64, to: i64, out: u8[>..]&) -> bool {
     var why: u8[>..] = [];
     var w = FmtWork { text: text, lexed: lexed, tree: tree, layout: layout, out: result, again: again };
     if !format_text(w, input, why) { return false; }
+    // The verified output has exactly the same ordered tokens and comments.
+    // The renderer can split a line but never joins two nonblank lines. Match
+    // these anchors instead of guessing where runs of similar lines align.
+    var original = syn::Layout {};
+    syn::collect(text, lexed, original);
+    if original.items.len != layout.items.len { return false; }
     out.push('[');
     var c = LineCursor { text: input };
     var a = 0;
     var b = 0;
     var line = 0;
     var first = true;
-    while a < input.len || b < result.len {
-        let a1 = next_line(input, a);
-        let b1 = next_line(result, b);
-        if input[a..a1] == result[b..b1] { a = a1; b = b1; line++; continue; }
-        // One line's spacing, or lines up to where three in a row (or the
-        // ends) are alike again.
-        var x = a;
-        var y = b;
-        if a < input.len && b < result.len && alike(input[a..a1], result[b..b1]) { x = a1; y = b1; }
-        else { meet(input, result, x, y); }
-        var lines = 0;
-        for ch in input[a..x] { if ch == '\n' { lines++; } }
-        if line <= to && line + max(lines, 1) > from {
+    fn emit(x: i64, y: i64) {
+        if line >= from && line <= to && input[a..x] != result[b..y] {
             if !first { out.push(','); }
             first = false;
             out.append("{\"range\":");
@@ -1082,62 +1077,26 @@ fn formatting(place: Place&, from: i64, to: i64, out: u8[>..]&) -> bool {
             put_string(out, result[b..y]);
             out.push('}');
         }
-        line += lines;
         a = x;
         b = y;
     }
+    for it, i in original.items {
+        if it.nl == 0 { continue; }
+        let next = syn::line_of(lexed, it.start);
+        // Positions in the editor count the BOM and both bytes of CRLF.
+        var x = a;
+        var n = line;
+        while n < next && x < input.len {
+            if input[x] == '\n' { n++; }
+            x++;
+        }
+        let target = syn::line_of(again, layout.items[i].start);
+        emit(x, again.lines[target]);
+        line = next;
+    }
+    emit(input.len, result.len);
     out.push(']');
     return true;
-}
-fn next_line(text: const u8[:], at: i64) -> i64 {
-    var p = at;
-    while p < text.len && text[p] != '\n' { p++; }
-    return min(p + 1, text.len);
-}
-// Whether two lines differ in their spacing only.
-fn alike(a: const u8[:], b: const u8[:]) -> bool {
-    var i = 0;
-    var j = 0;
-    loop {
-        while i < a.len && (a[i] == '\n' || syn::is_blank(a[i])) { i++; }
-        while j < b.len && (b[j] == '\n' || syn::is_blank(b[j])) { j++; }
-        if i == a.len || j == b.len { return i == a.len && j == b.len; }
-        if a[i] != b[j] { return false; }
-        i++;
-        j++;
-    }
-}
-fn agree(a: const u8[:], b: const u8[:], x: i64, y: i64) -> bool {
-    var p = x;
-    var q = y;
-    for _ in 3 {
-        if p >= a.len || q >= b.len { return p >= a.len && q >= b.len; }
-        let p1 = next_line(a, p);
-        let q1 = next_line(b, q);
-        if !alike(a[p..p1], b[q..q1]) { return false; }
-        p = p1;
-        q = q1;
-    }
-    return true;
-}
-// Moves x and y on to the nearest lines from which the texts agree.
-fn meet(a: const u8[:], b: const u8[:], x: i64&, y: i64&) {
-    var from: i64[>..] = [];
-    var to:   i64[>..] = [];
-    from.push(x);
-    to.push(y);
-    for step in 1..200 {
-        let p = from[from.len - 1];
-        let q = to[to.len - 1];
-        from.push(next_line(a, p));
-        to.push(next_line(b, q));
-        for i in 0..step + 1 {
-            if agree(a, b, from[i], to[step]) { x = from[i]; y = to[step]; return; }
-            if agree(a, b, from[step], to[i]) { x = from[step]; y = to[i]; return; }
-        }
-    }
-    x = a.len;
-    y = b.len;
 }
 
 // ---- Completion ----
@@ -1910,7 +1869,9 @@ fn request(v: Server&, id: json::Node?, method: const u8[:], params: json::Node?
         var to = 1 << 40;
         if what == "rangeFormatting" {
             from = int_member(json::member(range, "start"), "line", 0);
-            to = int_member(json::member(range, "end"), "line", 0);
+            let end = json::member(range, "end");
+            to = int_member(end, "line", 0);
+            if to > from && int_member(end, "character", 0) == 0 { to--; }
         }
         if !formatting(place, from, to, out) { refuse(id, E_FAILED, "the file does not parse, so it cannot be formatted"); return; }
     } else { refuse(id, E_METHOD, str("unknown method ", method)); return; }

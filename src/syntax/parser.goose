@@ -12,14 +12,23 @@ import syntax.tokens;
 import syntax.lexer;
 
 // Roles of a token (Tok.roles).
-const R_ANGLE_OPEN:   u8 = 1;   // `<` opening a generic list.
-const R_ANGLE_CLOSE:  u8 = 2;   // `>` closing one; twice for a `>>` closing two.
-const R_GLUE:         u8 = 4;   // `>`, `..` and `<` inside `[>..<]`.
-const R_TYPE_POSTFIX: u8 = 8;   // `&`, `?` and `..` after a type.
-const R_UNARY:        u8 = 16;  // A prefix operator, `yield` among them.
-const R_GLUE_LEFT:    u8 = 32;  // The `!` of `as!`.
-const R_LIST:         u8 = 64;  // A bracket whose list may end in a comma.
-const R_FUNVAL:       u8 = 128; // The `{` of a trailing block.
+const R_ANGLE_OPEN:   u16 = 1;   // `<` opening a generic list.
+const R_ANGLE_CLOSE:  u16 = 2;   // `>` closing one; twice for a `>>` closing two.
+const R_GLUE:         u16 = 4;   // `>`, `..` and `<` inside `[>..<]`.
+const R_TYPE_POSTFIX: u16 = 8;   // `&`, `?` and `..` after a type.
+const R_UNARY:        u16 = 16;  // A prefix operator, `yield` among them.
+const R_GLUE_LEFT:    u16 = 32;  // The `!` of `as!`.
+const R_LIST:         u16 = 64;  // A bracket whose list may end in a comma.
+const R_FUNVAL:       u16 = 128; // The `{` of a trailing block.
+
+// Layout boundaries are recorded by the parser, including during tentative
+// parses. Backtracking discards them along with the other roles.
+const R_STATEMENT: u16 = 256;
+const R_ARMS: u16 = 512;
+const R_ARM: u16 = 1024;
+const R_FIELDS: u16 = 2048;
+const R_PARAMS: u16 = 4096;
+const R_BRANCH: u16 = 8192;
 
 const D_FUNCTION:  u8 = 0;
 const D_STRUCT:    u8 = 1;
@@ -36,7 +45,7 @@ const D_IMPORT:    u8 = 8;
 // declaration it is a member of, or -1.
 struct Decl { kind: u8, name: i32, first: i32, last: i32, header: i32, parent: i32 }
 
-struct Role { tok: i32, role: u8 }
+struct Role { tok: i32, role: u16 }
 
 root struct Tree {
     roles: Role[>..] = [],
@@ -92,10 +101,10 @@ inline fn advance(p: Parser&) {
     p.half = false;
     if p.at + 1 < p.l.toks.len { p.at++; }
 }
-fn role(p: Parser&, r: u8) {
+fn role(p: Parser&, r: u16) {
     if !p.failed { p.t.roles.push(Role { tok: p.at as i32, role: r }); }
 }
-fn role_at(p: Parser&, i: i64, r: u8) {
+fn role_at(p: Parser&, i: i64, r: u16) {
     if !p.failed { p.t.roles.push(Role { tok: i as i32, role: r }); }
 }
 fn fail(p: Parser&, message: const u8[:]) {
@@ -587,10 +596,12 @@ recursive fn if_inner(p: Parser&) {
     loop {
         advance(p);
         scrutinee(p);
+        role(p, R_BRANCH);
         parse_block(p, "if body");
         if !accept(p, T_ELSE) { return; }
         if tok(p) != T_IF { break; }
     }
+    role(p, R_BRANCH);
     parse_block(p, "else body");
 }
 
@@ -628,8 +639,10 @@ recursive fn arm_list(p: Parser&, context: const u8[:]) {
     let open = p.at;
     expect(p, T_LCURLY, context);
     let c = enter_bracket(p);
+    role_at(p, open, R_ARMS);
     var last = E_PLAIN;
     while tok(p) != T_RCURLY && !p.failed {
+        role(p, R_ARM);
         last = E_PLAIN;
         if tok(p) == T_CONST && ahead(p, 1) == T_FOR { const_for(p, 2); }
         else if tok(p) == T_CONST && ahead(p, 1) == T_IF { const_if(p, 2); }
@@ -1035,6 +1048,7 @@ recursive fn block_body_inner(p: Parser&) {
         if accept(p, T_RCURLY) { break; }
         if p.ended { break; }
         let first = p.at;
+        role(p, R_STATEMENT);
         let more = statement(p);
         if p.failed {
             // A tentative parse backtracks over the whole block.
@@ -1210,6 +1224,7 @@ recursive fn parse_struct(p: Parser&) {
     let d = add_decl(p, D_STRUCT, first, named);
     generics(p);
     end_header(p, d);
+    role(p, R_FIELDS);
     open_list(p, T_LCURLY, "struct declaration");
     p.parent = d as i32;
     field_list(p, "struct body");
@@ -1225,6 +1240,7 @@ recursive fn parse_enum(p: Parser&) {
     let d = add_decl(p, D_ENUM, first, named);
     generics(p);
     end_header(p, d);
+    role(p, R_FIELDS);
     open_list(p, T_LCURLY, "enum declaration");
     while tok(p) != T_RCURLY && !p.failed {
         p.parent = d as i32;
@@ -1273,6 +1289,7 @@ recursive fn parse_fn(p: Parser&, nested: bool, isextern: bool) {
     let parent = p.parent;
     p.parent = d as i32;
     generics(p);
+    role(p, R_PARAMS);
     open_list(p, T_LPAREN, "function declaration");
     while tok(p) != T_RPAREN && !p.failed {
         accept(p, T_VAR);

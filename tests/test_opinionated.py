@@ -1,0 +1,144 @@
+"""Exercise the installed entry point, with no editor or lint options."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_format import fmt
+
+
+class Opinionated(unittest.TestCase):
+    def render(self, src):
+        code, text, err = fmt(stdin=src)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(fmt("-", stdin=text), (0, text, ""))
+        return text
+
+    def test_signatures_calls_literals_blocks(self):
+        src = ("struct Item{x:i64,y:i64,z:i64}\n"
+               "fn run(a:i64,b:i64,c:i64){let xs=[1,2,3];if a>b{print(a,b,c);}else{print(0);}}")
+        self.assertEqual(self.render(src), """struct Item {
+    x: i64,
+    y: i64,
+    z: i64
+}
+
+fn run(
+    a: i64,
+    b: i64,
+    c: i64
+) {
+    let xs = [
+        1,
+        2,
+        3
+    ];
+    if a > b {
+        print(a, b, c);
+    } else {
+        print(0);
+    }
+}
+""")
+
+    def test_width_boundary_and_grouping(self):
+        # Four spaces, f(, the argument and ). Width excludes the semicolon.
+        for n in (81, 82):
+            out = self.render("fn f(){f(" + "x"*n + ");}")
+            self.assertEqual("    f(\n" in out, n == 82)
+        out = self.render("fn f(){let x=(1+g(" + "x"*76 + ",2));}")
+        self.assertIn("let x = (1 + g(\n", out)
+        self.assertIn("\n    ));", out)
+
+    def test_nested_and_trailing(self):
+        out = self.render("fn f(){a(1,2,);b(g(1,2,3,4),2);let y=[0;8];}")
+        self.assertIn("    a(\n        1,\n        2,\n    );\n", out)
+        self.assertIn("    b(\n        g(\n            1,\n            2,\n            3,\n            4\n        ),\n        2\n    );", out)
+        self.assertIn("    let y = [0; 8];", out)
+
+    def test_continuations_match_and_return(self):
+        out = self.render("fn f(){if a &&\nb {return;}else{}let n=match a {1=>2,_=>3};return\n42;}")
+        self.assertIn("    if a &&\n        b { return; } else {}", out)
+        self.assertIn("match a {\n        1 => 2,\n        _ => 3\n    };", out)
+        self.assertIn("return\n        42;", out)
+
+    def test_comments_and_literals(self):
+        literal = '"""\n     /* text */ // 🪿\n     """'
+        out = self.render("// doc\nfn f(){let s=" + literal + ";foo(a, // note  \nb, /* c /* d */ */ c);}")
+        self.assertTrue(out.startswith("// doc\nfn f() {\n"))
+        self.assertIn(literal, out)
+        self.assertIn("a, // note  \n        b, /* c /* d */ */\n        c\n", out)
+        self.assertEqual(self.render("// alone  "), "// alone  \n")
+        self.assertEqual(self.render("\ufefffn f(){}\r\n"), "fn f() {}\n")
+
+    def test_extensions_and_lexical_glue(self):
+        src = "fn f(a:u8[:],n:u32){var xs:u8[>..]=[];let v=a[n as i64..n as i64+1];let y=n- -n;}"
+        out = self.render(src)
+        for part in ["u8[>..]", "a[n as i64..n as i64 + 1]", "n - -n"]:
+            self.assertIn(part, out)
+
+    def test_review_locality(self):
+        for source, old, new in [
+            ("struct X{a:i64,b:u8,c:i64,}", "b:", "much_longer_field:"),
+            ("fn f(){let x:i64=0;let y:u8=1;let z:i64=2;}", "y:", "long_variable:"),
+            ("fn f(){let code=match x {1,2=>3,4=>5,_=>6};}", "4 => 5", "4 => 50"),
+            ("fn f(){let x=a&&b&&c&&d;}", "b &&", "longer_condition &&"),
+            ("fn f(){g(1,2,3,4);}", "2,", "200,"),
+        ]:
+            with self.subTest(source):
+                before = self.render(source)
+                self.assertEqual(before.count(old), 1)
+                after = before.replace(old, new)
+                self.assertEqual(self.render(after), after)
+                self.assertEqual(sum(a != b for a,b in zip(before.splitlines(), after.splitlines())), 1)
+
+    def test_add_and_remove_one_line(self):
+        for src, anchor, added in [
+            ("fn g(x:i64,y:i64,z:i64,){}", ") {", "    extra: i64,"),
+            ("fn f(){g(x,y,z,);}", "    );", "        extra,"),
+            ("struct X{a:i64,b:u8,}", "}", "    extra: i64,"),
+            ("fn f(){let x=[a,b,c,];}", "    ];", "        extra,"),
+            ("fn f(){let y=match x{1,2=>3,_=>0};}", "        _ =>", "        4 => 5,"),
+        ]:
+            with self.subTest(src):
+                original = self.render(src)
+                self.assertEqual(original.count(anchor), 1)
+                expanded = original.replace(anchor, added+"\n"+anchor)
+                self.assertEqual(self.render(expanded), expanded)
+                self.assertEqual(self.render(expanded.replace(added+"\n","")), original)
+
+    def test_grouping_and_sticky_breaks(self):
+        out = self.render("fn f(){let a=match x{1,2=>3,_=>4};let b=x&&y&&z&&q;}")
+        self.assertIn("1, 2 => 3,\n        _ => 4", out)
+        self.assertIn("x &&\n        y &&\n        z &&\n        q;", out)
+        out = self.render("fn f(){g(1,2,3,4);}")
+        shortened = out.replace("        4\n", "").replace("3,\n", "3\n")
+        self.assertEqual(self.render(shortened), shortened)
+        self.assertIn("return; }", self.render("fn f(){if ready{return;}}"))
+
+    def test_cli_and_default(self):
+        src = "fn f(){a;}"
+        self.assertEqual(fmt(stdin=src), (0, "fn f() {\n    a;\n}\n", ""))
+        self.assertEqual(fmt("--check", stdin=src), (1, "<stdin>\n", ""))
+        self.assertEqual(fmt("--verify", stdin=src), (0, "", ""))
+        self.assertEqual(fmt("--check", stdin=self.render(src)), (0, "", ""))
+        for flags in [("--style",), ("--style", "fast"), ("--style", "opinionated"), ("--check", "--verify")]:
+            self.assertEqual(fmt(*flags, stdin=src)[0], 2)
+
+    def test_file_and_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "x.goose"
+            p.write_text("fn f(){a;}")
+            self.assertEqual(fmt("--check", folder), (1, str(p)+"\n", ""))
+            self.assertEqual(p.read_text(), "fn f(){a;}")
+            self.assertEqual(fmt(folder), (0, "", ""))
+            self.assertEqual(p.read_text(), "fn f() {\n    a;\n}\n")
+            self.assertEqual(fmt("--check", folder), (0, "", ""))
+            p.write_text("fn f( {")
+            code, out, err = fmt(p)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(str(p)+":1:", err)
+            self.assertEqual(p.read_text(), "fn f( {")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,4 @@
-// `goose-tools fmt`: the command line of upstream `goose format`.
+// `goose-tools fmt`: one layout for the CLI and editor.
 import std;
 import os;
 import syntax.format;
@@ -8,7 +8,7 @@ const FMT_USAGE: const u8[:] = """
     usage: goose-tools fmt [--check | --verify] [path...]
            goose-tools fmt [--check | --verify] [-]
 
-    Rewrites Goose files in the standard layout. A directory stands for the
+    Rewrites Goose files in the project layout. A directory stands for the
     .goose files under it. With no path, or -, formats standard input to
     standard output.
 
@@ -41,7 +41,15 @@ fn format_text(w: FmtWork&, input: const u8[:], why: u8[>..]&) -> bool {
     syn::parse(w.text, w.lexed, w.tree);
     if w.lexed.diags.len > 0 { return false; }
     syn::layout(w.text, w.lexed, w.layout, w.out);
-    why.append(syn::check_same(w.text, w.lexed, w.out, w.again, w.tree));
+    syn::check_same(w.text, w.lexed, w.out, w.again, w.tree, why);
+    if why.len > 0 { return false; }
+    var second: u8[>..] = [];
+    syn::layout(w.out, w.again, w.layout, second);
+    if second != w.out {
+        var i = 0;
+        while i < min(second.len, w.out.len) && second[i] == w.out[i] { i++; }
+        format(why, "unstable layout at output byte ", i);
+    }
     return why.len == 0;
 }
 
@@ -246,7 +254,6 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
     }
     var verified = 0;
     var skipped = 0;
-    var first: u8[>..] = [];
     for s in files.spans {
         let path = files.text[s.start..s.end];
         input.clear();
@@ -268,12 +275,6 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
             continue;
         }
         if verify {
-            first.clear();
-            first.append(w.out);
-            if !format_text(w, first, why) || first != w.out {
-                fmt_error("formatting the result again changes it: ", path);
-                code = 2;
-            }
             verified++;
             continue;
         }
