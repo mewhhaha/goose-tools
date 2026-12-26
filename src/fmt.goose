@@ -28,6 +28,176 @@ struct FmtWork {
     layout: syn::Layout&,
     out: u8[>..]&, // The formatted text.
     again: syn::Lexed&,
+    refused: bool = false,
+}
+
+// Source observations across the files supplied to a single invocation.
+// Preflight possible observers before the first write, regardless of path order.
+// We have no module resolution here. When names collide, err on the safe side.
+struct FmtReferences {
+    embedded: Paths&,
+    callers: Paths&,
+    computed: bool = false,
+}
+
+fn fmt_contains(names: const Paths&, key: const u8[:]) -> bool {
+    for s in names.spans {
+        if names.text[s.start..s.end] == key { return true; }
+    }
+    return false;
+}
+
+// Only plain double-quoted paths have an unambiguous spelling here.
+fn fmt_embedded_path(
+    src: const u8[:],
+    l: const syn::Lexed&,
+    i: i64
+) -> const u8[:] {
+    if i + 3 >= l.toks.len ||
+        l.toks[i + 2].kind != syn::T_STR ||
+        l.toks[i + 3].kind != syn::T_RPAREN { return ""; }
+    let arg = l.toks[i + 2];
+    let path = src[arg.start..arg.end];
+    if path.len < 3 ||
+        path[0] != '"' ||
+        path[1] == '"' ||
+        position(path, '\\') >= 0 { return ""; }
+    return path[1..path.len - 1];
+}
+
+fn fmt_references(files: const Paths&, refs: FmtReferences&) {
+    if files.spans.len < 2 { return; }
+    var raw: u8[>..] = [];
+    var src: u8[>..] = [];
+    var l = syn::Lexed {};
+    var tree = syn::Tree {};
+    for s in files.spans {
+        let path = files.text[s.start..s.end];
+        raw.clear();
+        if !read_file(path, raw) || find(raw, "src_line") < 0 && find(raw, "embed_file") < 0 {
+            continue;
+        }
+        src.clear();
+        syn::normalize(raw, src);
+        syn::lex(src, l);
+        syn::parse(src, l, tree);
+        if l.diags.len > 0 { continue; }
+        for t, i in l.toks {
+            if t.kind != syn::T_IDENT || l.toks[i + 1].kind != syn::T_LPAREN {
+                continue;
+            }
+            let name = src[t.start..t.end];
+            if name == "embed_file" {
+                let key = fmt_embedded_path(src, l, i);
+                if key.len == 0 {
+                    refs.computed = true;
+                    continue;
+                }
+                var joined: u8[>..] = [];
+                if key[0] != '/' {
+                    var here: u8[>..] = [];
+                    if !absolute_path(path, here) {
+                        refs.computed = true;
+                        continue;
+                    }
+                    joined.append(directory_of(here));
+                    joined.push('/');
+                }
+                joined.append(key);
+                var abs: u8[>..] = [];
+                if !absolute_path(joined, abs) {
+                    refs.computed = true;
+                    continue;
+                }
+                add_path(refs.embedded, abs, "");
+            } else if name == "src_line" {
+                for d in tree.decls {
+                    if d.kind == syn::D_FUNCTION &&
+                        d.name >= 0 &&
+                        i > d.name &&
+                        i <= d.header {
+                        let f = l.toks[d.name];
+                        add_path(refs.callers, src[f.start..f.end], "");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fmt_observed(
+    path: const u8[:],
+    refs: const FmtReferences&,
+    w: FmtWork&
+) -> bool {
+    if refs.computed || refs.embedded.spans.len > 0 {
+        var abs: u8[>..] = [];
+        if refs.computed || !absolute_path(path, abs) || fmt_contains(
+            refs.embedded,
+            abs
+        ) {
+            fmt_error(
+                path,
+                ": error: formatting could change bytes read by embed_file() in this input set"
+            );
+            return true;
+        }
+    }
+    if refs.callers.spans.len == 0 { return false; }
+    for t, i in w.lexed.toks {
+        if t.kind == syn::T_IDENT && fmt_contains(refs.callers, w.text[t.start..t.end]) &&
+            syn::line_of(w.lexed, t.start) != syn::line_of(
+                w.again,
+                w.again.toks[i].start
+            ) {
+            syn::report(
+                w.lexed,
+                t.start,
+                t.end,
+                "formatting could change a src_line() parameter default in this input set"
+            );
+            print_diags(path, w.text, w.lexed);
+            return true;
+        }
+    }
+    return false;
+}
+
+// These builtins make otherwise invisible layout changes observable.
+// A src_line() in a parameter default denotes the caller's line. Test all
+// token lines, including call sites, and ignore comments and string contents.
+fn format_observer(
+    src: const u8[:],
+    before: const syn::Lexed&,
+    after: const syn::Lexed&
+) -> i64, bool {
+    var line = -1;
+    for t, i in before.toks {
+        if t.kind != syn::T_IDENT || before.toks[i + 1].kind != syn::T_LPAREN {
+            continue;
+        }
+        let name = src[t.start..t.end];
+        if name == "src_line" {
+            line = i;
+        } else if name == "embed_file" {
+            // A plain data path is common. A computed path may name this
+            // very source, even if its value comes from another module.
+            let path = fmt_embedded_path(src, before, i);
+            if path.len > 0 && !ends_with(path, ".goose") { continue; }
+            return i, false;
+        }
+    }
+    if line >= 0 {
+        for t, i in before.toks {
+            if t.kind != syn::T_EOF && syn::line_of(before, t.start) != syn::line_of(
+                after,
+                after.toks[i].start
+            ) {
+                return line, true;
+            }
+        }
+    }
+    return -1, false;
 }
 
 // Formats `input` into w.out. False where it does not parse, which
@@ -37,6 +207,7 @@ fn format_text(
     input: const u8[:],
     why: u8[>..]&
 ) -> bool {
+    w.refused = false;
     w.text.clear();
     w.out.clear();
     why.clear();
@@ -59,6 +230,24 @@ fn format_text(
         why
     );
     if why.len > 0 { return false; }
+    if input != w.out {
+        let at, line = format_observer(w.text, w.lexed, w.again);
+        if at >= 0 {
+            let t = w.lexed.toks[at];
+            syn::report(
+                w.lexed,
+                t.start,
+                t.end,
+                if line {
+                    "formatting could change a line number observed by src_line()"
+                } else {
+                    "cannot rule out a source file read by embed_file()"
+                }
+            );
+            w.refused = true;
+            return false;
+        }
+    }
     var second: u8[>..] = [];
     syn::layout(
         w.out,
@@ -384,6 +573,13 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
             code = 2;
         }
     }
+    var embedded = Paths {};
+    var callers = Paths {};
+    var refs = FmtReferences {
+        embedded: embedded,
+        callers: callers
+    };
+    fmt_references(files, refs);
     var verified = 0;
     var skipped = 0;
     for s in files.spans {
@@ -399,7 +595,7 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
                 fmt_error("internal error formatting ", path, ": ");
                 fmt_error(why, "; file left unchanged");
                 code = 2;
-            } else if verify {
+            } else if verify && !w.refused {
                 write_stdout("skip ");
                 write_stdout(path);
                 write_stdout(": does not parse\n");
@@ -408,6 +604,10 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
                 print_diags(path, w.text, w.lexed);
                 code = 2;
             }
+            continue;
+        }
+        if input != w.out && fmt_observed(path, refs, w) {
+            code = 2;
             continue;
         }
         if verify {

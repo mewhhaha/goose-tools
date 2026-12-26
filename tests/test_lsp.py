@@ -442,6 +442,19 @@ class Server(unittest.TestCase):
         self.assertEqual([s["label"] for s in answer["signatures"]], ["fn add(a: Vec&, k: i64) -> i64"])
         self.assertEqual(answer["activeParameter"], 1)
 
+    def test_formatting_protects_source_observations(self):
+        c = self.client
+        c.open(self.main, 'fn main(){print(src_line());}')
+        for method in ('formatting', 'rangeFormatting'):
+            params = c.place(self.main, 0, 0)
+            params['range'] = {'start': {'line': 0, 'character': 0},
+                               'end': {'line': 0, 'character': 8}}
+            failure = c.ask('textDocument/' + method, params, error=True)
+            self.assertIn('line 1', failure['message'])
+            self.assertIn('src_line()', failure['message'])
+        c.edit(self.main, 'fn main(){print("src_line()");}')
+        self.assertTrue(c.ask('textDocument/formatting', c.place(self.main, 0, 0)))
+
     def test_formatting(self):
         c = self.client
         messy = "fn a(){print(1,2,3);}\n\n\nfn b(){\nlet x=1;\n  let y = 2;\n}\n"

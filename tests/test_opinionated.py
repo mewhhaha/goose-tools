@@ -135,6 +135,47 @@ fn run(
         for flags in [("--style",), ("--style", "fast"), ("--style", "opinionated"), ("--check", "--verify")]:
             self.assertEqual(fmt(*flags, stdin=src)[0], 2)
 
+    def test_source_sensitive_layout(self):
+        for call, src in [
+            ('src_line', 'fn main(){print(src_line());}'),
+            ('src_line', 'fn log(n:i64=src_line()){print(n);}\nfn main(){log();}'),
+            ('embed_file', 'const C=embed_file("case.goose");fn main(){print(C.len);}'),
+            ('embed_file', 'const F="case.goose";const C=embed_file(F);fn main(){print(C.len);}'),
+        ]:
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'case.goose'
+                path.write_text(src)
+                for args in ([], ['--check'], ['--verify']):
+                    code, out, err = fmt(*args, path)
+                    self.assertEqual(code, 2)
+                    if not args or args[0] != '--verify':
+                        self.assertEqual(out, '')
+                    self.assertIn(f'{path}:1:{src.index(call)+1}: error:', err)
+                    self.assertIn(call, err)
+                    self.assertEqual(path.read_text(), src)
+        self.assertIn('print(src_line());', self.render('fn main(){\nprint(src_line());\n}\n'))
+        self.assertIn('embed_file("data.bin")', self.render('const C=embed_file("data.bin");'))
+        self.assertIn('"src_line()"', self.render('// src_line()\nfn f(){print("src_line()");}'))
+        self.assertIn('es.src_line', self.render('fn f(){print(es.src_line);}'))
+
+    def test_observers_in_another_input(self):
+        for other, main, why in [
+            ('const CODE:const u8[:]=embed_file("./main.goose");', 'fn main(){print(CODE);}', 'embed_file'),
+            ('fn trace(n:i64=src_line()){print(n);}', 'fn main(){trace();}', 'src_line'),
+        ]:
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                a, b = root / 'main.goose', root / 'observer.goose'
+                a.write_text('import observer;\n' + main)
+                b.write_text(other)
+                original = a.read_bytes()
+                for args in [(a, b), (b, a), (root,), (a.name, b.name)]:
+                    code, _, err = fmt(*args, cwd=root)
+                    self.assertEqual(code, 2)
+                    self.assertIn(a.name + ':', err)
+                    self.assertIn(why, err)
+                    self.assertEqual(a.read_bytes(), original)
+
     def test_file_and_error(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / "x.goose"

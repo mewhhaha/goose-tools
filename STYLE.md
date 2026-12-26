@@ -78,3 +78,16 @@ After BOM removal and CRLF normalization, the renderer changes whitespace betwee
 only. It reparses, compares exact token bytes, parser roles, closing brackets, comment bytes and comment
 positions, then verifies a second render. A failed check leaves that file unchanged. Use `--check`
 in CI to fail on invalid syntax. Directory `--verify` reports and skips unparseable files.
+
+## Source that observes itself
+
+The formatter refuses a layout that moves tokens in a document containing `src_line()`. A default
+argument can observe the caller’s line. When formatting multiple paths together, the CLI checks
+supplied files for such defaults and protects matching names in the other inputs. It also checks
+for `embed_file` calls that could read Goose source, including literal paths to another input.
+Computed paths can conservatively block the set. The diagnostic explains the refusal and the
+affected file stays unchanged. `--verify` treats a refusal as an error.
+
+These are syntax checks. The formatter does not resolve imports or inspect callers outside the
+input set. The editor and standard input see one document. Keep generated or externally observed
+source out of a formatting run. Source locations in traps and debugger traces can move.

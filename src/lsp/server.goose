@@ -1854,7 +1854,19 @@ fn formatting(
         out: result,
         again: again
     };
-    if !format_text(w, input, why) { return false; }
+    if !format_text(w, input, why) {
+        if w.refused {
+            let d = lexed.diags[0];
+            format(
+                out,
+                "line ",
+                syn::line_of(lexed, d.start) + 1,
+                ": ",
+                lexed.messages[d.text..d.text + d.len]
+            );
+        }
+        return false;
+    }
     // The verified output has exactly the same ordered tokens and comments.
     // The renderer can split a line but never joins two nonblank lines. Match
     // these anchors instead of guessing where runs of similar lines align.
@@ -3529,7 +3541,13 @@ fn request(
             to,
             out
         ) {
-            refuse(id, E_FAILED, "the file does not parse, so it cannot be formatted");
+            refuse(
+                id,
+                E_FAILED,
+                if out.len > 0 { out[..] } else {
+                    "the file does not parse, so it cannot be formatted"
+                }
+            );
             return;
         }
     } else {
