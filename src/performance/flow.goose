@@ -231,37 +231,61 @@ fn perf_relation(
     return -1;
 }
 
-fn perf_condition(
+// Truth on completion, with -1 for unknown. A decisive right operand can
+// settle the result even when the left one calls user code. The walk below
+// still visits the left operand, and skips the right only on a short circuit.
+recursive fn perf_logic(
     p: Program&,
     c: Checker&,
-    id: i64
+    id: i64,
+    budget: i64&
 ) -> i64 {
-    if id < 0 { return -1; }
+    if id < 0 || budget <= 0 { return -1; }
+    budget--;
+    let n = p.nodes[id];
+    let plain = n.type_id == TYPE_BOOL &&
+        (n.flags & (F_SYNTHETIC | F_DISPATCH)) == 0 &&
+        n.left >= 0;
+    if plain &&
+        n.kind == N_UNARY &&
+        n.integer == T_NOT &&
+        p.nodes[n.left].type_id == TYPE_BOOL {
+        let v = perf_logic(p, c, n.left, budget);
+        return if v < 0 { -1 } else { 1 - v };
+    }
+    if plain && n.kind == N_BINARY && n.right >= 0 {
+        if n.integer == T_ANDAND || n.integer == T_OROR {
+            let stop = if n.integer == T_ANDAND { 0 } else { 1 };
+            let a = perf_logic(p, c, n.left, budget);
+            if a == stop { return stop; }
+            let b = perf_logic(p, c, n.right, budget);
+            if b == stop { return stop; }
+            return if a < 0 || b < 0 { -1 } else { 1 - stop };
+        }
+        if (n.integer == T_EQ || n.integer == T_NEQ) &&
+            p.nodes[n.left].type_id == TYPE_BOOL &&
+            p.nodes[n.right].type_id == TYPE_BOOL {
+            let a = perf_logic(p, c, n.left, budget);
+            if a < 0 { return -1; }
+            let b = perf_logic(p, c, n.right, budget);
+            if b < 0 { return -1; }
+            return if (a == b) == (n.integer == T_EQ) { 1 } else { 0 };
+        }
+    }
     let value = perf_constant(p, c, id);
     if value.valid {
         return if value.value == 0 { 0 } else { 1 };
     }
-    return perf_relation(p, c, p.nodes[id]);
+    return perf_relation(p, c, n);
 }
 
-// -1 means unknown. A single known operand can settle a short circuit
-// even when the complete expression isn't a compile-time constant.
 fn perf_truth(
     p: Program&,
     c: Checker&,
     id: i64
 ) -> i64 {
-    if id < 0 { return -1; }
-    let known = perf_condition(p, c, id);
-    if known >= 0 { return known; }
-    let n = p.nodes[id];
-    if n.kind == N_BINARY && (n.integer == T_ANDAND || n.integer == T_OROR) {
-        let stop = if n.integer == T_ANDAND { 0 } else { 1 };
-        for part in [n.left, n.right] {
-            if perf_condition(p, c, part) == stop { return stop; }
-        }
-    }
-    return -1;
+    var budget = 64;
+    return perf_logic(p, c, id, budget);
 }
 
 // 0 for an empty iterable, 1 for at most one visit, 2 if multiple visits

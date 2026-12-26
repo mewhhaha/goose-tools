@@ -556,6 +556,13 @@ uses the checker's reachable declarations. It cannot prove arbitrary reachabilit
 or purity. It can miss indirect calls, closures, dispatch, generic specializations, other library
 versions, complicated control flow and user-defined equivalents. These are deliberate limits.
 
+The walk tracks true, false and unknown through built-in boolean negation,
+short circuits and boolean equality. It inspects at most 64 logical nodes per
+query. For example, on `a: u8[..1]&`, `!(a.len <= 1)` is false. In
+`(ask() && a.len > 1) && retry()` the first call still runs, but the second
+cannot. The analysis never assumes two calls have the same result. It keeps
+both paths when the outcome remains unknown.
+
 For a checked array length, a fixed array has one exact length. A limited array
 can have any length from zero through its capacity. Capacity cannot establish a
 positive lower bound. A slice or growable array supplies only the ordinary

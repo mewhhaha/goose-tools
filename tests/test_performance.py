@@ -439,6 +439,58 @@ class Performance(unittest.TestCase):
         self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows],
                          [("word-count", 1), ("word-count", 6), ("word-count", 7)])
 
+    def test_nested_capacity_logic(self):
+        # Independent owners admit all four pairs of zero and one. For each
+        # condition keep precisely the arms reached by at least one pair.
+        from itertools import product
+
+        def facts(owner):
+            return [(f"({owner}.len > 1)", (False, False)),
+                    (f"({owner}.len <= 1)", (True, True)),
+                    (f"({owner}.len == 1)", (False, True))]
+
+        cases = [
+            ("!({a} && {b})", lambda x, y: not (x and y)),
+            ("!({a} || {b})", lambda x, y: not (x or y)),
+            ("!{a} && !{b}", lambda x, y: not x and not y),
+            ("!{a} || !{b}", lambda x, y: not x or not y),
+            ("{a} == {b}", lambda x, y: x == y),
+            ("{a} != {b}", lambda x, y: x != y),
+            ("!({a} != !{b})", lambda x, y: x != y),
+            ("({a} && {b}) == false", lambda x, y: not (x and y)),
+            ("({a} || {b}) != true", lambda x, y: not (x or y)),
+        ]
+        lines = ["import std;", "fn f(a:u8[..1]&, b:u8[..1]&, s:const u8[:]) {"]
+        expected = []
+        for (expr, fn), (a, xs), (b, ys) in product(cases, facts("a"), facts("b")):
+            lines.append("if " + expr.format(a=a, b=b) + " {")
+            possible = {fn(x, y) for x, y in product(xs, ys)}
+            for arm in (True, False):
+                if arm in possible:
+                    expected.append(("word-count", len(lines)))
+                lines.extend(["print(words(s).len);", "} else {" if arm else "}"])
+        lines.extend(["}", 'fn main(){var a:u8[..1] = []; var b:u8[..1] = [1]; f(a,b,"one two");}'])
+        self.entry.write_text("\n".join(lines))
+        rows = self.rows(self.entry, 0, "--performance-only", "--advice")
+        self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows], expected)
+
+    def test_nested_logic_preserves_condition_work(self):
+        self.entry.write_text(
+            'import std;\n'
+            'fn f(a:u8[..1]&, s:const u8[:], x:bool, n:i64, buf:u8[>..]&) {\n'
+            'if (words(s).len > n && a.len > 1) && x { buf.resize(0); }\n'
+            'if !(a.len <= 1) && words(s).len > n { buf.resize(0); }\n'
+            'if !(a.len > 1) || words(s).len > n { buf.resize(0); }\n'
+            'if !(a.len <= 1) == (words(s).len > n) { buf.resize(0); }\n'
+            'while (a.len > 1 || a.len < 0) && x { buf.resize(0); }\n'
+            'if !(a.len > 1 && x) { return; } buf.resize(0);\n'
+            '}\nfn main(){var a:u8[..1] = []; var b:u8[>..] = []; f(a,"one two",true,1,b);}')
+        rows = self.rows(self.entry, 1, "--performance-only", "--advice")
+        self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows],
+                         [("word-count", 2), ("resize-zero", 4), ("word-count", 5), ("resize-zero", 5)])
+        self.entry.write_bytes(edit(self.entry.read_bytes(), [r["fix"] for r in rows if "fix" in r]))
+        self.assertEqual(self.rows(self.entry, 0, "--performance-only"), [])
+
     def test_limited_copy_bounds(self):
         for kind, size, start, offered in [
             ("u8", 1, 1, False), ("u8", 10, 9, False), ("u8", 32, 32, False),
