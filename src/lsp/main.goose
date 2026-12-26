@@ -1,29 +1,40 @@
-// The server's command line and the storage of its two programs. The lifetime
+// Command lines for lint and lsp. The server needs two programs. The lifetime
 // checker follows a program's tables apart only where each is a local here:
 // through a struct or a function that makes a program, clearing one table
 // counts as clearing them all.
 import std;
 import os;
 import lsp.server;
+import lint;
 
-fn lsp_main(arguments: u8[:][:]) -> i64 {
+fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
+    let name = if lint { "goose-tools lint: " } else { "goose-tools lsp: " };
+    var entry: u8[>..] = [];
+    var machine = false;
     var i = 0;
     while i < arguments.len {
         let a = arguments[i];
         i++;
-        if a == "--stdio" { continue; }
-        if a == "--help" || a == "-h" { write_stdout(LSP_USAGE); return 0; }
+        if lint && a == "--json" { machine = true; continue; }
+        if !lint && a == "--stdio" { continue; }
+        if a == "--help" || a == "-h" { write_stdout(if lint { LINT_USAGE } else { LSP_USAGE }); return 0; }
         if a == "--stdlib" && i < arguments.len {
             standard_library.clear();
-            if !absolute_path(arguments[i], standard_library) { fmt_error("goose-tools lsp: give --stdlib an absolute path"); return 2; }
+            if !absolute_path(arguments[i], standard_library) { fmt_error(name, "give --stdlib an absolute path"); return 2; }
             i++;
             continue;
         }
-        fmt_error("goose-tools lsp: unknown option ", a);
+        if lint && a.len > 0 && a[0] != '-' {
+            if entry.len > 0 { fmt_error(name, "give one entry file"); return 2; }
+            if !absolute_path(a, entry) { fmt_error(name, "unknown working directory, give an absolute path"); return 2; }
+            continue;
+        }
+        fmt_error(name, "unknown option ", a);
         return 2;
     }
+    if lint && entry.len == 0 { write_stderr(LINT_USAGE); return 2; }
     if !file_exists(str(standard_library, "/std.goose")) {
-        fmt_error("goose-tools lsp: no standard library in ", if standard_library.len > 0 { standard_library[..] } else { "(no --stdlib)" });
+        fmt_error(name, "no standard library in ", if standard_library.len > 0 { standard_library[..] } else { "(no --stdlib)" });
         return 2;
     }
     var text_a:                u8[>..]                = [];
@@ -84,6 +95,7 @@ fn lsp_main(arguments: u8[:][:]) -> i64 {
         cache_probe_text:    cache_probe_text_a,
         coro:                coro_a,
     };
+    if lint { return lint_program(a, entry, machine); }
     var text_b:                u8[>..]                = [];
     var messages_b:            u8[>..]                = [];
     var sources_b:             Source[>..]            = [];

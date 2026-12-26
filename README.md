@@ -1,6 +1,6 @@
 # goose-tools
 
-A formatter, language server and [interactive worker debugger](#interactive-worker-debugger)
+A formatter, linter, language server and [interactive worker debugger](#interactive-worker-debugger)
 for [Goose](https://github.com/aardappel/goose), written in Goose. You can build
 them without an upstream Goose installation.
 
@@ -8,11 +8,12 @@ them without an upstream Goose installation.
 ./build.sh                          # Linux x86-64; fetches pinned tools
 bin/goose-tools fmt src             # rewrite files in the standard layout
 bin/goose-tools fmt --check src     # list the files that are not
+bin/goose-tools lint src/main.goose # check a program and its imports
 bin/goose-tools lsp                 # for an editor to start
 ```
 
 `goosew` compiles it to WebAssembly and `wtime-aot` that to one sandboxed executable. The pinned releases are in
-`build.sh`. The launcher gives the formatter and language server access to files and `$PWD`.
+`build.sh`. The launcher gives the formatter, linter and language server access to files and `$PWD`.
 
 ## Formatter
 
@@ -33,6 +34,41 @@ Where it differs from upstream:
 - Code nested more than about 2,000 brackets deep is an error.
 - It does not write through a symbolic link, and cannot see that writing standard output failed.
 - It follows links to directories. One that leads back up is skipped.
+
+## Linter
+
+`bin/goose-tools lint [--json] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
+goosew front end as the language server, including lifetime checks after a successful type check. It never writes
+fixes or fetches packages. The wrapper supplies the standard library unless you override it.
+
+| Rule ID | What the checker found |
+| --- | --- |
+| `redundant-cast` | A cast whose operand already has the type or converts implicitly in context |
+| `redundant-reference` | An explicit `&` initializing a field that already binds by reference |
+| `constant-comparison` | An ordering comparison decided by the range of an integer type |
+| `goose-warning` | Any other front-end warning, such as a deprecated call |
+| `goose-error` | A source, syntax, type or lifetime error |
+
+Library warnings are omitted. Use the rule IDs for CI. The checker supplies the message wording, which can change
+with a compiler update. Exit status is **0** for clean, **1** for warnings and **2** for errors, including bad
+arguments and unreadable input. Errors take precedence. Usage and setup failures go to stderr.
+
+Diagnostics go to stdout in order of absolute path, start, end, severity (errors first) and message.
+Text output uses one-based positions, for example
+
+```text
+/project/main.goose:7:20-7:22: warning[redundant-cast]: redundant `as i64`: n converts implicitly to i64
+```
+
+`--json` emits an array of objects with `path`, `rule`, `severity` (`warning` or `error`), `range` and `message`.
+The range has LSP-style `start` and `end` positions with zero-based `line` and `character`. Both formats count UTF-8
+bytes and exclude the end. A clean run prints nothing in text mode and `[]` in JSON mode.
+
+```sh
+bin/goose-tools lint tests/lint/clean.goose              # exits 0
+bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits 1
+```
 
 ## Language server
 
@@ -256,6 +292,7 @@ Debug guests always use checked `-O0`.
 ```sh
 python3 tests/test_format.py
 python3 tests/test_lsp.py
+python3 tests/test_lint.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.

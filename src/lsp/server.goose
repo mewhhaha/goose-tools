@@ -295,15 +295,10 @@ fn put_diagnostic(c: LineCursor&, start: i64, end: i64, message: const u8[:], wa
 // Keeps the diagnostics of one source from the `from`th on.
 fn add_diagnostics(s: State&, p: const Program&, r: i64, source: i64, path: PathSpan, found: const Diagnostic[:], warning: bool, late: bool) {
     let text = source_text(p, source);
-    let base = p.sources[source].text_start;
     var c = LineCursor { text: text };
     for d in found {
         if d.source != source { continue; }
-        var start = d.start - base;
-        var end = d.end - base;
-        // One about code the compiler wrote itself has only a line.
-        if start < 0 || start > text.len { start = min(line_start(text, d.line - 1) + max(d.column - 1, 0), text.len); end = start; }
-        if end <= start && start < text.len && text[start] != '\n' { end = start + char_bytes(text[start]); }
+        let start, end = diagnostic_span(text, p.sources[source].text_start, d);
         var out: u8[>..] = [];
         put_diagnostic(c, start, end, p.messages[d.message_start..d.message_start + d.message_len], warning, out);
         let json = keep(s, out);

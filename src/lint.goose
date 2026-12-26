@@ -1,0 +1,108 @@
+// Check one entry and its imports with the same front end as the editor.
+import std;
+import os;
+import fmt;
+import lsp.analysis;
+import lsp.lookup;
+import lsp.text;
+
+const LINT_USAGE: const u8[:] = """
+    usage: goose-tools lint [--json] [--stdlib dir] entry.goose
+
+    Check an entry file and its imports without writing files.
+    Text positions are one-based. JSON uses zero-based LSP positions.
+    Columns count UTF-8 bytes and ranges exclude the end.
+
+      --json         Print an array of diagnostics, even when clean.
+      --stdlib dir   Override the bundled standard library.
+
+    Exit 0 if clean, 1 for warnings, 2 for errors or bad arguments.
+
+    """;
+
+fn lint_rule(message: const u8[:], warning: bool) -> const u8[:] {
+    if !warning { return "goose-error"; }
+    if is_redundant_cast(message) { return "redundant-cast"; }
+    if is_redundant_reference(message) { return "redundant-reference"; }
+    if starts_with(message, "comparison is always ") { return "constant-comparison"; }
+    return "goose-warning";
+}
+
+fn lint_message(p: const Program&, d: Diagnostic) -> const u8[:] {
+    return p.messages[d.message_start..d.message_start + d.message_len];
+}
+
+fn lint_less(p: const Program&, a: Diagnostic, b: Diagnostic) -> bool {
+    if a.source != b.source { return path_less(source_path(p, a.source), source_path(p, b.source)); }
+    if a.start != b.start { return a.start < b.start; }
+    if a.end != b.end { return a.end < b.end; }
+    if a.severity != b.severity { return a.severity > b.severity; }
+    return path_less(lint_message(p, a), lint_message(p, b));
+}
+
+fn print_lint(p: const Program&, found: Diagnostic[:], machine: bool) {
+    sort(found) { a, b => lint_less(p, a, b) };
+    utf8_columns = true;
+    if machine { write_stdout("["); }
+    var out: u8[>..] = [];
+    var source = -1;
+    var c = LineCursor { text: "" };
+    for d, i in found {
+        if d.source != source {
+            source = d.source;
+            c = LineCursor { text: source_text(p, source) };
+        }
+        let path = source_path(p, source);
+        let message = lint_message(p, d);
+        let severity = if d.severity == 0 { "warning" } else { "error" };
+        let rule = lint_rule(message, d.severity == 0);
+        out.clear();
+        if machine {
+            if i > 0 { out.push(','); }
+            out.append("{\"path\":");
+            put_string(out, path);
+            format(out, ",\"rule\":\"", rule, "\",\"severity\":\"", severity, "\",\"range\":");
+            put_range(out, c, d.start, d.end);
+            out.append(",\"message\":");
+            put_string(out, message);
+            out.push('}');
+        } else {
+            let start = seek_column(c, d.start);
+            format(out, path, ":", c.line + 1, ":", start + 1, "-");
+            let end = seek_column(c, d.end);
+            format(out, c.line + 1, ":", end + 1, ": ", severity, "[", rule, "]: ", message, "\n");
+        }
+        write_stdout(out);
+    }
+    if machine { write_stdout("]\n"); }
+}
+
+fn lint_program(p: Program&, entry: const u8[:], machine: bool) -> i64 {
+    if is_dir(entry) || !file_exists(entry) { fmt_error("goose-tools lint: cannot open file: ", entry); return 2; }
+    var scopes = Scopes {};
+    if analyze(p, entry, scopes) { analyze_lifetimes(p, scopes); }
+    if p.sources.len == 0 { fmt_error("goose-tools lint: cannot read ", entry); return 2; }
+
+    // source_main_thread_only keeps a malformed companion build file as
+    // the first source, with text but no path. Name it before sorting.
+    if p.sources[0].path_len == 0 && ends_with(entry, ".goose") {
+        p.sources[0].path_start = p.text.len;
+        p.text.append(entry[..entry.len - 6]);
+        p.text.append(".build");
+        p.sources[0].path_len = p.text.len - p.sources[0].path_start;
+    }
+
+    // Ignore library warnings like the editor, but never hide a failed check.
+    var found: Diagnostic[>..] = [];
+    found.append(p.diagnostics);
+    for d in p.warnings { if !p.sources[d.source].library { found.push(d); } }
+    for i in found.len {
+        let d = found[i];
+        let start, end = diagnostic_span(source_text(p, d.source), p.sources[d.source].text_start, d);
+        found[i].start = start;
+        found[i].end = end;
+    }
+    print_lint(p, found, machine);
+    if p.diagnostics.len > 0 { return 2; }
+    return if found.len > 0 { 1 } else { 0 };
+}
