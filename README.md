@@ -83,6 +83,18 @@ It keeps the same findings, evidence and exit status, omits replacements and ski
 pass on proposed edits. It can be combined with `--advice` or `--performance-only`. A patch
 request (`--diff`) is incompatible with both `--json` and `--no-fixes`.
 
+The rule catalogue is built into the executable. Lookups work without an entry file or a checkout.
+
+```sh
+bin/goose-tools lint --list-rules
+bin/goose-tools lint --explain shift-left
+bin/goose-tools lint --json --list-rules
+```
+
+In JSON, `--list-rules` returns a sorted array and `--explain RULE` returns one object.
+`enabledByDefault` distinguishes the opt-in suggestions. `canFix` describes a rule's capability.
+Check the actual finding for a `fix` before offering a replacement.
+
 ### Review a patch
 
 `--performance-only` hides compiler warnings and excludes them from the exit status. Parse, type and

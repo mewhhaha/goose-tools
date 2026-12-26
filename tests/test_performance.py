@@ -89,6 +89,12 @@ class Performance(unittest.TestCase):
                             edited.add(rule)
                             forms += 1
         self.assertEqual((len(warnings), len(advice), len(edited), forms), (27, 90, 27, 73))
+        rc, text, err = lint("--list-rules", "--json")
+        self.assertEqual((rc, err), (0, ""))
+        catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
+        self.assertCountEqual([r["rule"] for r in catalogue if r["enabledByDefault"]], warnings)
+        self.assertCountEqual([r["rule"] for r in catalogue if not r["enabledByDefault"]], advice)
+        self.assertCountEqual([r["rule"] for r in catalogue if r["canFix"]], edited)
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()

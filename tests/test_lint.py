@@ -189,6 +189,41 @@ class Lint(unittest.TestCase):
         self.assertIn('advice[', err)
         self.assertNotIn('replace with:', err)
 
+    def test_catalogue(self):
+        rc, text, err = lint("--list-rules", "--json", cwd=self.root)
+        self.assertEqual((rc, err), (0, ""))
+        rules = json.loads(text)
+        self.assertEqual(lint("--json", "--list-rules"), (rc, text, err))
+        self.assertEqual([r["rule"] for r in rules], sorted({r["rule"] for r in rules}))
+        self.assertEqual([r["rule"] for r in rules if r["category"] == "compiler"],
+                         ["constant-comparison", "goose-error", "goose-warning", "redundant-cast",
+                          "redundant-reference"])
+        rc, table, err = lint("--list-rules")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual([line.split() for line in table.splitlines()],
+                         [[r["rule"], r["severity"], r["category"]] for r in rules])
+        for r in rules:
+            with self.subTest(rule=r["rule"]):
+                # Lookup must not need the checkout or a working compiler.
+                rc, text, err = lint("--explain", r["rule"], "--json", cwd=self.root)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertEqual(json.loads(text), r)
+                self.assertTrue(r["description"])
+                self.assertEqual(r["enabledByDefault"], r["severity"] != "advice")
+                self.assertEqual(r["canFix"], "suggestion" in r)
+        for name, phrase in [("goose-error", "front end"), ("guarded-pop", "--diff"),
+                             ("loop-membership", "--advice")]:
+            rc, text, err = lint("--explain", name)
+            self.assertEqual((rc, err), (0, ""))
+            self.assertIn(name, text)
+            self.assertIn(phrase, text)
+        for args in [("--explain",), ("--explain", "--json"), ("--explain", "no-such-rule"),
+                     ("--explain", ""), ("--list-rules", CLEAN), ("--advice", "--list-rules"),
+                     ("--list-rules", "--explain", "shift-left"), ("--list-rules", "--diff")]:
+            rc, text, err = lint(*args)
+            self.assertEqual((rc, text), (2, ""))
+            self.assertTrue(err)
+
     def test_diagnostics_only(self):
         for path, status in [(CLEAN, 0), (WARNINGS, 1),
                              (ROOT / 'tests/performance/bounded.goose', 1),

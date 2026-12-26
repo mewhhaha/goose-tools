@@ -5,6 +5,8 @@ without executing the program, fetching packages or changing source. These check
 
 ```sh
 ./build.sh
+bin/goose-tools lint --list-rules
+bin/goose-tools lint --explain invariant-guard
 bin/goose-tools lint --json tests/performance/relations.goose    # four warnings, exit 1
 bin/goose-tools lint --advice tests/performance/buffers.goose    # suggestions, exit 0
 bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0

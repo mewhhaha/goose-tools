@@ -6,6 +6,7 @@ import lsp.main;
 const USAGE: const u8[:] = """
     usage: goose-tools fmt [--check | --diff | --verify] [path...]
            goose-tools lint [[--json] [--no-fixes] | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
+           goose-tools lint [--json] (--list-rules | --explain RULE)
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version

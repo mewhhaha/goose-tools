@@ -6,15 +6,34 @@ import std;
 import os;
 import lsp.server;
 import lint;
+import catalogue;
 
 fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
     let name = if lint { "goose-tools lint: " } else { "goose-tools lsp: " };
     var entry: u8[>..] = [];
     var options = LintOptions {};
+    var catalogue = false;
+    var explain = -1;
     var i = 0;
     while i < arguments.len {
         let a = arguments[i];
         i++;
+        if lint && (a == "--list-rules" || a == "--explain") {
+            if catalogue {
+                fmt_error(name, "give one rule lookup");
+                return 2;
+            }
+            catalogue = true;
+            if a == "--explain" {
+                if i >= arguments.len || arguments[i].len == 0 || arguments[i][0] == '-' {
+                    fmt_error(name, "--explain requires a rule ID");
+                    return 2;
+                }
+                explain = i;
+                i++;
+            }
+            continue;
+        }
         if lint && a == "--advice" {
             options.advice = true;
             continue;
@@ -62,6 +81,25 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
         }
         fmt_error(name, "unknown option ", a);
         return 2;
+    }
+    if catalogue {
+        if entry.len > 0 ||
+            options.diff ||
+            options.advice ||
+            options.no_fixes ||
+            options.performance_only {
+            fmt_error(
+                name,
+                "rule lookups accept --json and no entry file or checking options"
+            );
+            return 2;
+        }
+        return lint_catalogue(
+            options.json,
+            if explain >= 0 {
+                arguments[explain][..]
+            } else { "" }
+        );
     }
     if options.diff && options.no_fixes {
         fmt_error(name, "--diff cannot be combined with --no-fixes");

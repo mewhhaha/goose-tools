@@ -13,6 +13,8 @@ import lsp.text;
 const LINT_USAGE: const u8[:] = """
     usage: goose-tools lint [[--json] [--no-fixes] | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
 
+           goose-tools lint [--json] (--list-rules | --explain RULE)
+
     Check an entry file and its imports without writing files.
     Text positions are one-based. JSON uses zero-based LSP positions.
     Columns count UTF-8 bytes and ranges exclude the end.
@@ -23,6 +25,8 @@ const LINT_USAGE: const u8[:] = """
       --performance-only
                      Omit compiler warnings. Errors still fail the check.
       --advice       Include conditional performance suggestions (no exit penalty).
+      --list-rules   List stable IDs, severity and category without opening a project.
+      --explain RULE Describe a rule, its action and when it runs.
       --stdlib dir   Override the bundled standard library.
 
     Exit 0 if clean, 1 for warnings, 2 for errors or bad arguments.
