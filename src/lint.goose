@@ -128,7 +128,9 @@ fn print_lint(
                     d.end
                 );
                 out.append(",\"newText\":");
-                put_string(out, token_text(p, row.reuse));
+                var replacement: u8[>..] = [];
+                perf_replacement(p, row, replacement);
+                put_string(out, replacement);
                 out.push('}');
             }
             out.push('}');

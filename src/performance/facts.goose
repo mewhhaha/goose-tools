@@ -12,6 +12,7 @@ struct LintRow {
     detail: const u8[:] = "",
     advice: bool = false,
     reuse: i64 = -1,
+    call: i64 = -1,
 }
 
 fn perf_note(
@@ -22,7 +23,8 @@ fn perf_note(
     detail: const u8[:],
     advice: bool = true,
     reuse: i64 = -1,
-    last: i64 = -1
+    last: i64 = -1,
+    call: i64 = -1
 ) {
     let t = p.tokens[at];
     let d = Diagnostic {
@@ -36,7 +38,8 @@ fn perf_note(
         rule: rule,
         detail: detail,
         advice: advice,
-        reuse: reuse
+        reuse: reuse,
+        call: call
     });
 }
 

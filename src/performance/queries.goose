@@ -289,9 +289,12 @@ fn perf_pair(
     ) { return; }
     let a = p.nodes[first.right];
     let b = p.nodes[second.right];
-    if a.symbol != b.symbol || a.type_id != b.type_id { return; }
     let size = if p.nodes[a.first].next < 0 { 8 } else { 10 };
     if first.token + size != second.token { return; }
+    // Ordinary reuse needs the identical specialization. The only other
+    // candidates derive a boolean from a preceding signed byte position.
+    let same = a.symbol == b.symbol && a.type_id == b.type_id;
+    if !same && (a.type_id != TYPE_I64 || b.type_id != TYPE_BOOL) { return; }
     let name = perf_query(
         p,
         scopes,
@@ -299,21 +302,59 @@ fn perf_pair(
         first.right,
         owner
     );
-    if name.len == 0 || perf_query(
+    if name.len == 0 { return; }
+    let next_name = perf_query(
         p,
         scopes,
         lib,
         second.right,
         owner
-    ) != name { return; }
+    );
+    if next_name.len == 0 { return; }
     var x = a.first;
     var y = b.first;
-    while x >= 0 && y >= 0 {
-        if p.nodes[x].symbol != p.nodes[y].symbol { return; }
-        x = p.nodes[x].next;
-        y = p.nodes[y].next;
+    let reversed = same &&
+        name == "compare" &&
+        p.nodes[x].symbol != p.nodes[y].symbol &&
+        p.nodes[x].symbol == p.nodes[p.nodes[y].next].symbol &&
+        p.nodes[y].symbol == p.nodes[p.nodes[x].next].symbol;
+    if !reversed {
+        while x >= 0 && y >= 0 {
+            if p.nodes[x].symbol != p.nodes[y].symbol { return; }
+            x = p.nodes[x].next;
+            y = p.nodes[y].next;
+        }
+        if x >= 0 || y >= 0 { return; }
     }
-    if x >= 0 || y >= 0 { return; }
+    if !same || reversed {
+        var related: const u8[:] = "";
+        var why: const u8[:] = "";
+        if reversed {
+            related = "reverse-comparison";
+            why = "The second byte comparison reads the same parameters in reverse. The pinned comparator returns only -1, 0 or 1. Negate the preceding result.";
+        } else if name == "find" && next_name == "starts_with" {
+            related = "reuse-prefix";
+            why = "The prefix check compares the same bytes just searched by find. Test the preceding index for zero, including the empty needle.";
+        } else if name == "rfind" && next_name == "ends_with" {
+            related = "reuse-suffix";
+            why = "The suffix check compares the same bytes just searched by rfind. Test whether a successful match ends at the input length.";
+        } else if name == "position" && next_name == "contains" {
+            related = "reuse-membership";
+            why = "The membership test searches again for the same byte as position. Test the preceding index for a nonnegative result.";
+        } else { return; }
+        perf_note(
+            p,
+            rows,
+            b.token,
+            related,
+            why,
+            false,
+            first.token,
+            b.token + size - 5,
+            second.right
+        );
+        return;
+    }
     var rule: const u8[:] = "duplicate-scan";
     var detail: const u8[:] = "Adjacent immutable bindings run the same byte search on the same parameters twice. Reuse the preceding i64 result.";
     if name == "contains" {
@@ -453,6 +494,40 @@ fn perf_prefix(
             p.nodes[n.left].token,
             "first-byte-search",
             "position can scan the whole byte input but the comparison only tests offset zero. Consider a nonempty check and first-byte comparison, negating the whole test for !=."
+        );
+    }
+}
+
+// The complete RHS is a plain checked call, so these replacements cannot
+// bind to a surrounding operator. Names come from checked source tokens.
+fn perf_replacement(
+    p: const Program&,
+    row: LintRow,
+    out: u8[>..]&
+) {
+    let name = token_text(p, row.reuse);
+    if row.rule == "reverse-comparison" {
+        out.push('-');
+    }
+    out.append(name);
+    if row.rule == "reuse-membership" {
+        out.append(" >= 0");
+    } else if row.rule == "reuse-prefix" {
+        out.append(" == 0");
+    } else if row.rule == "reuse-suffix" {
+        let s = p.nodes[row.call].first;
+        let t = p.nodes[s].next;
+        // For a successful rfind, 0 <= last <= s.len - t.len. Addition
+        // cannot overflow. The -1 sentinel short circuits the length test.
+        format(
+            out,
+            " >= 0 && ",
+            name,
+            " + ",
+            token_text(p, p.nodes[t].token),
+            ".len == ",
+            token_text(p, p.nodes[s].token),
+            ".len"
         );
     }
 }

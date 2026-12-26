@@ -286,6 +286,29 @@ class Performance(unittest.TestCase):
             ("resize-tail", "resize"), ("resize-zero", "resize"),
         ])
 
+    def test_related_byte_queries(self):
+        path = COSTS.with_name("relations.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual(self.rows(path, 1, "--advice"), rows)
+        self.assertEqual([r["rule"] for r in rows], [
+            "reuse-prefix", "reuse-suffix", "reuse-membership", "reverse-comparison"
+        ])
+        self.assertEqual([r["fix"]["newText"] for r in rows], [
+            "first == 0", "last >= 0 && last + t.len == s.len", "byte >= 0", "-order"
+        ])
+        calls = ["starts_with(s, t)", "ends_with(s, t)", "contains(s, q)", "compare(t, s)"]
+        for row, call in zip(rows, calls):
+            self.assertEqual((row["severity"], row["range"]), ("warning", row["fix"]["range"]))
+            a, b = row["range"]["start"], row["range"]["end"]
+            self.assertEqual(before.splitlines()[a["line"]][a["character"]:b["character"]], call.encode())
+        fixes = [r["fix"] for r in rows]
+        for subset in [[f] for f in fixes] + [fixes]:
+            self.entry.write_bytes(edit(before, subset))
+            after = self.rows(self.entry, int(len(subset) < len(rows)), "--advice")
+            self.assertEqual(len(after), len(rows) - len(subset))
+        self.assertEqual(self.rows(COSTS.with_name("relations_controls.goose"), 0, "--advice"), [])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

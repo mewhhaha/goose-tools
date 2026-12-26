@@ -54,8 +54,34 @@ def check(path, label, src, count, trap):
 def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         path = Path(directory).resolve() / "case.goose"
-        for name, count in (("costs", 3), ("queries", 8)):
+        for name, count in (("costs", 3), ("queries", 8), ("relations", 4)):
             check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
+        # Every pair of zero/one byte sequences through length four,
+        # with both values and a third absent needle. Reuse the same
+        # program and printed observations for all 31 * 31 * 3 cases.
+        prefix = COSTS.with_name("relations.goose").read_bytes().split(b"fn main()")[0]
+        check(path, "binary-2883", prefix + b"""
+fn sequence(n: i64) -> u8[>..] {
+    var i = n;
+    var out: u8[>..] = [];
+    while i > 1 {
+        out.push((i & 1) as! u8);
+        i = i >> 1;
+    }
+    return out;
+}
+fn main() {
+    for i in 1..32 {
+        let s = sequence(i);
+        for j in 1..32 {
+            let t = sequence(j);
+            for k in 3 {
+                answer(s, t, k as! u8);
+            }
+        }
+    }
+}
+""", 4, False)
         for fn in ("min", "max"):
             src = f'''import std;
 fn sample(s: const u8[:]) {{

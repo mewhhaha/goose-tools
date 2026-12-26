@@ -24,7 +24,7 @@ fn query(
     print(n);
     let k = hash(s);
     let l = compare(s, t);
-    let m = compare(t, s);
+    let m = compare(t, t);
     let x = contains(s, q);
     let y = contains(t, q);
     var total: u64 = 0;
