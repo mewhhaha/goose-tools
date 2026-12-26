@@ -4,6 +4,8 @@
 // All three operations rewind that same cursor and publish the new length.
 // No capacity change, allocation or element destructor is involved.
 import performance.flow;
+import performance.reuse;
+import performance.buffers;
 
 fn perf_plain_buffer(p: const Program&, receiver: i64) -> bool {
     let ty = perf_receiver(p, receiver);
@@ -61,24 +63,93 @@ fn perf_at_least(
         count == 1;
 }
 
+// If this checked scalar read traps, it stays exactly where it is. If
+// control reaches the following shrink, index j was inside this buffer.
+// For b[b.len-k] that implies b.len >= k. Only stable index expressions
+// qualify. A call in a subscript could invalidate the receiver.
+fn perf_read_bound(
+    p: const Program&,
+    access: i64,
+    root: i64,
+    count: i64
+) -> bool {
+    if access < 0 { return false; }
+    let n = p.nodes[access];
+    if n.kind != N_INDEX ||
+        n.right < 0 ||
+        (n.flags & (F_CHECKED | F_REACHABLE | F_FROM_END | F_REFERENCE_CONTEXT | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != (F_CHECKED | F_REACHABLE) ||
+        !perf_same_place(p, root, n.left) ||
+        p.types[perf_receiver(p, root)].element != n.type_id { return false; }
+    let i = p.nodes[n.right];
+    if i.type_id != TYPE_I64 { return false; }
+    if i.kind == N_INTEGER {
+        return i.integer >= count - 1;
+    }
+    if count == 1 && perf_scalar(p, n.right) { return true; }
+    if i.kind != N_BINARY ||
+        i.integer != T_MINUS ||
+        (i.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
+        i.right < 0 ||
+        !perf_builtin(p, i.left, 21) ||
+        p.nodes[i.left].type_id != TYPE_I64 ||
+        !perf_same_place(p, root, p.nodes[i.left].first) { return false; }
+    let k = p.nodes[i.right];
+    return k.kind == N_INTEGER &&
+        k.type_id == TYPE_I64 &&
+        k.integer >= count &&
+        k.integer <= 2147483647;
+}
+
 fn perf_has_tail(
     p: const Program&,
     step: PerfStep,
     root: i64,
     count: i64
-) -> bool {
+) -> PerfEvidence {
+    let no = PerfEvidence {};
     if step.previous >= 0 {
         let prev = p.nodes[step.previous];
-        if count == 1 &&
-            perf_builtin(p, step.previous, 24) &&
-            perf_scalar(p, perf_second(p, step.previous)) {
-            return perf_same_place(p, root, prev.first);
+        if perf_builtin(p, step.previous, 24) {
+            let item = perf_second(p, step.previous);
+            if count == 1 &&
+                perf_scalar(p, item) &&
+                perf_same_place(p, root, prev.first) {
+                return PerfEvidence {
+                    token: prev.token,
+                    fact: "preceding push"
+                };
+            }
+            // A successful load into a distinct, directly owned sibling
+            // also proves a lower bound. No user call may intervene.
+            if perf_plain_buffer(p, prev.first) &&
+                perf_independent(p, root, prev.first) &&
+                perf_read_bound(
+                    p,
+                    item,
+                    root,
+                    count
+                ) {
+                return PerfEvidence {
+                    token: p.nodes[item].token,
+                    fact: "successful indexed read"
+                };
+            }
+            return no;
         }
-        // A bare early return leaves only the false edge. Reject else
-        // arms and any intervening statement, even another read.
-        if prev.kind != N_IF || prev.third >= 0 || prev.right < 0 { return false; }
+        if perf_let(p, prev) && perf_read_bound(
+            p,
+            prev.right,
+            root,
+            count
+        ) {
+            return PerfEvidence {
+                token: p.nodes[prev.right].token,
+                fact: "successful indexed read"
+            };
+        }
+        if prev.kind != N_IF || prev.third >= 0 || prev.right < 0 { return no; }
         let then = p.nodes[prev.right];
-        return then.kind == N_BLOCK &&
+        if then.kind == N_BLOCK &&
             then.first >= 0 &&
             p.nodes[then.first].kind == N_RETURN &&
             perf_at_least(
@@ -87,19 +158,53 @@ fn perf_has_tail(
                 root,
                 count,
                 false
-            );
+            ) {
+            return PerfEvidence {
+                token: prev.token,
+                fact: "early return on a short buffer"
+            };
+        }
+        return no;
     }
-    if step.enclosing < 0 { return false; }
+    if step.enclosing < 0 { return no; }
     let parent = p.nodes[step.enclosing];
-    return (parent.kind == N_IF || parent.kind == N_WHILE) &&
-        parent.right == step.parent &&
-        perf_at_least(
+    if (parent.kind != N_IF && parent.kind != N_WHILE) ||
+        parent.right != step.parent ||
+        parent.left < 0 { return no; }
+    var test = p.nodes[parent.left];
+    if test.kind == N_BINARY && test.integer == T_ANDAND && test.right >= 0 {
+        test = p.nodes[test.right];
+    }
+    if perf_at_least(
+        p,
+        parent.left,
+        root,
+        count,
+        true
+    ) {
+        return PerfEvidence {
+            token: test.token,
+            fact: "length test"
+        };
+    }
+    if test.kind == N_BINARY &&
+        test.type_id == TYPE_BOOL &&
+        test.integer >= T_EQ &&
+        test.integer <= T_GTEQ &&
+        (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) == (F_CHECKED | F_REACHABLE) &&
+        perf_scalar(p, test.right) &&
+        perf_read_bound(
             p,
-            parent.left,
+            test.left,
             root,
-            count,
-            true
-        );
+            count
+        ) {
+        return PerfEvidence {
+            token: p.nodes[test.left].token,
+            fact: "successful indexed read"
+        };
+    }
+    return no;
 }
 
 // Array member builtins take precedence over user functions in goosew
@@ -157,13 +262,15 @@ fn perf_shrink(
         amount.token + 1 >= p.tokens.len ||
         p.tokens[amount.token].kind != T_INTLIT ||
         p.tokens[amount.token + 1].kind != T_RPAREN ||
-        !perf_has_tail(
-            p,
-            step,
-            n.first,
-            amount.integer
-        ) ||
         !perf_flat_tokens(p, at, amount.token + 1) { return false; }
+    var evidence = perf_has_tail(
+        p,
+        step,
+        n.first,
+        amount.integer
+    );
+    if evidence.token < 0 { return false; }
+    evidence.receiver = n.first;
     // Only the unparenthesized form a.b.len - k. A closing parenthesis
     // inside this expression must never be mistaken for the call end.
     if x.token != amount.token - 1 ||
@@ -180,11 +287,12 @@ fn perf_shrink(
         rows,
         at,
         "guarded-pop",
-        "The preceding check or push guarantees this many elements in the same buffer. Use pop_n to avoid the explicit length subtraction and general resize growth checks.",
+        "The proven length covers the entire removal. Use pop_n to avoid the explicit length subtraction and general resize growth checks.",
         false,
         amount.token,
         amount.token + 1
     );
+    rows[rows.len - 1].evidence = evidence;
     return true;
 }
 

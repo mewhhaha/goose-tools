@@ -87,7 +87,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (19, 86, 19, 36))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (19, 86, 19, 40))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -444,9 +444,65 @@ class Performance(unittest.TestCase):
         self.assertEqual([r["rule"] for r in rows], ["indexed-conversion", "redundant-cast"])
         self.assertEqual(self.rows(self.entry, 0, "--performance-only", "--advice"), rows[:1])
 
+    def test_shrink_read_must_still_prove_the_lower_bound(self):
+        for body in [
+            "let x=a[0]; a.resize(a.len-2); print(x);",
+            "let x=a[a.len-1]; a.resize(a.len-2); print(x);",
+            "let x=b[b.len-1]; a.resize(a.len-1); print(x);",
+            "let x=a[b.len-1]; a.resize(a.len-1); print(x);",
+            "let x=a[a.len-1]; a.pop(); a.resize(a.len-1); print(x);",
+            "let x=a[a.len-1]; ready(a); a.resize(a.len-1); print(x);",
+            "if a[a.len-1]==0 && ready(a) {a.resize(a.len-1);}",
+            "if a[a.len-1]==0 || ready(a) {a.resize(a.len-1);}",
+            "if a[a.len-1]==0 {a.resize(a.len-2);}",
+            "if a[a.len-1]==other(a) {a.resize(a.len-1);}",
+            "if a.len>0 && a[a.len-1]==0 {a.resize(a.len-2);}",
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text("fn ready(a:i64[>..]&) -> bool {a.clear();return true;} "
+                                      "fn other(a:i64[>..]&) -> i64 {a.clear();return 5;} "
+                                      "fn main(){var a:i64[>..] = [];var b:i64[>..] = []; "
+                                      "a.resize(4,0); b.resize(4,0); " + body + "}")
+                self.assertEqual(self.rows(self.entry, 0), [])
+                self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--advice")))
+
+    def test_evidence_and_static_counts(self):
+        self.entry.write_text("fn build(n:i64,pixels:u8[>..]&) {\n"
+                              "  /* π */ for i in 1440000 { pixels.push(255); }\n"
+                              "  for i in n { pixels.push(9); }\n"
+                              "  for i in 2..6 { pixels.push(2); }\n"
+                              "  pixels.push(1);pixels.push(2);pixels.push(3);\n"
+                              "}\nfn main(){var b:u8[>..] = []; build(5,b);}")
+        rows = self.rows(self.entry, 0, "--advice")
+        self.assertEqual([r["rule"] for r in rows], ["fill-loop"] * 3 + ["byte-pushes"])
+        facts = [r["evidence"] for r in rows]
+        self.assertEqual(facts[0], {"fact": "loop", "receiver": "pixels", "elementBytes": 1,
+                                    "iterations": 1440000,
+                                    "range": {"start": {"line": 1, "character": 11},
+                                              "end": {"line": 1, "character": 14}}})
+        self.assertNotIn("iterations", facts[1])
+        self.assertEqual(facts[2]["iterations"], 4)
+        self.assertEqual(facts[3]["operations"], 3)
+        self.assertFalse(any("fix" in r for r in rows))
+        status, out, err = lint("--advice", self.entry)
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("loop at 2:12, receiver pixels, 1440000 iterations if completed, 1 byte per element", out)
+        shrink = COSTS.with_name("shrink.goose")
+        tails = [r["evidence"] for r in self.rows(shrink, 1) if r["rule"] == "guarded-pop"]
+        self.assertEqual([e["fact"] for e in tails],
+                         ["length test"] * 2 + ["preceding push", "early return on a short buffer"] +
+                         ["successful indexed read"] * 4)
+        self.assertTrue(all(e["receiver"] == "b.data" for e in tails))
+        data = COSTS.read_bytes()
+        for row, name in zip(self.rows(COSTS, 1)[:3], (b"first", b"last", b"byte")):
+            a, b = span(data, row["evidence"]["range"])
+            self.assertEqual(data[a:b], name)
+
     def test_guarded_shrinks(self):
-        self.catalogue("shrink", [("guarded-pop", f"resize(b.data.len - {n})", f"pop_n({n})")
-                                  for n in (1, 2, 1, 3)] + [("resize-zero", "resize(0)", "clear()")])
+        def pops(*counts):
+            return [("guarded-pop", f"resize(b.data.len - {n})", f"pop_n({n})") for n in counts]
+        self.catalogue("shrink", pops(1, 2, 1, 3) + [("resize-zero", "resize(0)", "clear()")] +
+                       pops(1, 3, 1, 1))
         # Include both truth directions, a final fresh test after a call
         # and a loop where the test is re-evaluated at the top.
         cases = [

@@ -154,6 +154,19 @@ fn perf_batch(
             "Two adjacent appends copy contiguous slices with separate growth checks. Consider one slice only if bounds, overlap and partial failures permit."
         );
     }
+    var end = a.next;
+    var run = 2;
+    while p.nodes[end].next >= 0 &&
+        perf_batch_kind(p, end, p.nodes[end].next) == kind {
+        run++;
+        end = p.nodes[end].next;
+    }
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[end].token,
+        fact: "end of run",
+        receiver: a.first,
+        operations: run
+    };
 }
 
 // A resize growth still initializes the new slots even if cg_bulk_loop

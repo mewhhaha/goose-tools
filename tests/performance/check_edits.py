@@ -12,7 +12,7 @@ from test_performance import COSTS, edit
 
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 5, "storage": 1}
+         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1}
 
 
 def fix_rows(path):
@@ -47,7 +47,8 @@ def check(path, label, src, count, trap):
         assert len(options) == count, options
         baseline, stats = execute(path, opt)
         if trap:
-            assert baseline[0] != 0 and b"assert" in baseline[2].lower(), baseline
+            expected = trap if isinstance(trap, bytes) else b"assert"
+            assert baseline[0] != 0 and expected in baseline[2].lower(), baseline
         else:
             assert baseline[0] == 0 and baseline[1] and not baseline[2], baseline
         for subset in [[f] for f in options] + ([options] if count > 1 else []):
@@ -130,6 +131,14 @@ fn main(){
     trial("\r\t\n \x0b\x0c");trial("\x80 \xff");trial("   a\0b  ");
 }
 """, 5, False)
+        check(path, "failed-read", b"""
+fn top(a:i64[>..]&) {
+    let v=a[a.len-1];
+    a.resize(a.len-1);
+    print(v);
+}
+fn main(){var a:i64[>..] = []; print("before"); top(a);}
+""", 1, b"index out of bounds")
         for fn in ("min", "max"):
             src = f'''import std;
 fn sample(s: const u8[:]) {{

@@ -456,5 +456,11 @@ fn perf_remove_once(
         close,
         if flat { close - 1 } else { close }
     );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: p.nodes[call].token,
+        fact: "same integer-key probe",
+        receiver: perf_borrowed_place(p, call),
+        input: other
+    };
     return true;
 }

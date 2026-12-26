@@ -1,4 +1,5 @@
 import performance.loops;
+import performance.evidence;
 import performance.shrink;
 import performance.builders;
 import performance.materials;
@@ -408,10 +409,17 @@ fn performance_checks(
                     visits > 1 &&
                     (n.kind == N_FOR ||
                         n.kind == N_WHILE) {
+                    let before = rows.len;
                     perf_loop(
                         p,
                         c,
                         id,
+                        rows
+                    );
+                    perf_loop_evidence(
+                        p,
+                        id,
+                        before,
                         rows
                     );
                 } else if n.kind == N_CALL {

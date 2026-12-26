@@ -387,7 +387,14 @@ fn perf_bindings(
                 prev,
                 q,
                 rows
-            ) { break; }
+            ) {
+                rows[rows.len - 1].evidence = PerfEvidence {
+                    token: prev.binding,
+                    fact: "earlier result",
+                    input: p.nodes[prev.call].first
+                };
+                break;
+            }
         }
         if q.test != 0 && q.name.len > 0 {
             if rows.len == count &&

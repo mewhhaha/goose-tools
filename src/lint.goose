@@ -80,6 +80,99 @@ fn lint_less(
     return path_less(x.detail, y.detail);
 }
 
+// Related source positions follow exactly the same byte conventions as
+// the finding. The text view is deliberately compact for terminal use.
+fn lint_evidence(
+    p: const Program&,
+    row: LintRow,
+    machine: bool,
+    c: LineCursor&,
+    out: u8[>..]&
+) {
+    let e = row.evidence;
+    if e.token < 0 || e.token >= p.tokens.len { return; }
+    let t = p.tokens[e.token];
+    let s = p.sources[row.d.source];
+    if t.source != row.d.source ||
+        t.start < s.text_start ||
+        t.end <= t.start ||
+        t.end > s.text_start + s.text_len { return; }
+    let receiver = perf_label(p, e.receiver, row.d.source);
+    let input = perf_label(p, e.input, row.d.source);
+    if machine {
+        out.append(",\"evidence\":{\"fact\":");
+        put_string(out, e.fact);
+        out.append(",\"range\":");
+        put_range(
+            out,
+            c,
+            t.start - s.text_start,
+            t.end - s.text_start
+        );
+        if receiver.len > 0 {
+            out.append(",\"receiver\":");
+            put_string(out, receiver);
+        }
+        if input.len > 0 {
+            out.append(",\"input\":");
+            put_string(out, input);
+        }
+        if e.iterations >= 0 {
+            format(out, ",\"iterations\":", e.iterations);
+        }
+        if e.operations >= 0 {
+            format(out, ",\"operations\":", e.operations);
+        }
+        if e.element_bytes > 0 {
+            format(out, ",\"elementBytes\":", e.element_bytes);
+        }
+        out.push('}');
+    } else {
+        let column = seek_column(c, t.start - s.text_start);
+        format(
+            out,
+            "  ",
+            e.fact,
+            " at ",
+            c.line + 1,
+            ":",
+            column + 1
+        );
+        if receiver.len > 0 {
+            format(out, ", receiver ", receiver);
+        }
+        if input.len > 0 {
+            format(out, ", input ", input);
+        }
+        if e.iterations >= 0 {
+            format(
+                out,
+                ", ",
+                e.iterations,
+                " iterations if completed"
+            );
+        }
+        if e.operations >= 0 {
+            format(
+                out,
+                ", ",
+                e.operations,
+                " operations"
+            );
+        }
+        if e.element_bytes > 0 {
+            format(
+                out,
+                ", ",
+                e.element_bytes,
+                if e.element_bytes == 1 { " byte" } else { " bytes" },
+                " per element"
+            );
+        }
+        out.push('\n');
+    }
+}
+
 fn print_lint(
     p: const Program&,
     found: const LintRow[:],
@@ -128,6 +221,13 @@ fn print_lint(
             );
             out.append(",\"message\":");
             put_string(out, message);
+            lint_evidence(
+                p,
+                row,
+                machine,
+                c,
+                out
+            );
             if row.reuse >= 0 {
                 out.append(",\"fix\":{\"range\":");
                 put_range(
@@ -167,6 +267,13 @@ fn print_lint(
                 "]: ",
                 message,
                 "\n"
+            );
+            lint_evidence(
+                p,
+                row,
+                machine,
+                c,
+                out
             );
         }
         if !machine && row.reuse >= 0 {

@@ -1,6 +1,7 @@
 // These builtin-only checks also work in entries with no std import.
 root struct Owner {
     data: i64[>..] = [],
+    seen: i64[>..] = [],
 }
 
 fn reduce(b: Owner&, n: i64) {
@@ -20,10 +21,27 @@ fn reduce(b: Owner&, n: i64) {
     print(b.data.len);
 }
 
+fn stack(b: Owner&) {
+    b.data.resize(9, 0);
+    let value = b.data[b.data.len - 1];
+    b.data.resize(b.data.len - 1);
+    print(value);
+    let other = b.data[2];
+    b.data.resize(b.data.len - 3);
+    print(other);
+    b.seen.push(b.data[b.data.len - 1]);
+    b.data.resize(b.data.len - 1);
+    while b.data.len > 0 && b.data[b.data.len - 1] == 0 {
+        b.data.resize(b.data.len - 1);
+    }
+    print(b.data.len, b.seen[0]);
+}
+
 fn main() {
     var b = Owner {};
     reduce(b, 0);
     reduce(b, 2);
     reduce(b, 4);
     reduce(b, 8);
+    stack(b);
 }

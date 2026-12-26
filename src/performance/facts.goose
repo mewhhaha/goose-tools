@@ -6,6 +6,19 @@ import lsp.lookup;
 
 const PERF_STD: const u8[:] = embed_file("../../build/lint-std.txt");
 
+// Optional supporting location in the same source. Only measurements
+// proven by the checked tree are filled in. A loop's iterations are a
+// static trip count on completion, never a claim about a sampled run.
+struct PerfEvidence {
+    token: i64 = -1,
+    fact: const u8[:] = "",
+    receiver: i64 = -1,
+    input: i64 = -1,
+    iterations: i64 = -1,
+    element_bytes: i64 = -1,
+    operations: i64 = -1,
+}
+
 struct LintRow {
     d: Diagnostic,
     rule: const u8[:] = "",
@@ -14,6 +27,7 @@ struct LintRow {
     reuse: i64 = -1,
     expression: i64 = -1,
     negate: bool = false,
+    evidence: PerfEvidence = PerfEvidence {},
 }
 
 fn perf_note(

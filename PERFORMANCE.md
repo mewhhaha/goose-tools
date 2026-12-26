@@ -16,6 +16,12 @@ status. The 86 suggestions require `--advice`, carry severity `advice`, never in
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
+Some findings include an `evidence` object. Its `range` points to a supporting token in the same file.
+The `fact` explains its role. Simple paths can supply `receiver` and `input`. For example, on
+`for i in 1440000 { pixels.push(255); }` the loop supplies `iterations: 1440000` and
+`elementBytes: 1`. A variable trip count stays absent. These are counts if the loop completes.
+Adjacent calls can show `operations` and the end of the run. No count estimates time or hotness.
+
 ## Default warnings
 
 | Rule | Checked evidence | Replacement or action |
@@ -117,6 +123,10 @@ resolve to array member builtins, which have priority over same-named functions 
 - `resize-zero` accepts the literal with no fill. Even a discarded fill expression could have effects.
 - `guarded-pop` needs a fresh proof from the first statement of a true branch, a preceding early
   return on the opposite condition or an immediately preceding push of an ordinary scalar.
+  A completed read of `a[j]` proves at least `j+1` elements for a nonnegative literal index.
+  A completed read of `a[a.len-k]` proves at least `k`. The read stays in place, including its
+  bounds trap. This fact can also come from the final comparison in a guard, or an indexed
+  value pushed into an independently owned sibling buffer.
   An intervening call invalidates the proof. Only the last operand of a conjunction can establish
   a fresh bound. When the bound is unknown, the resize and pop traps may differ.
 - `drain-loop` changes `while` to `if` and `pop` to `clear`. It keeps the initial guard so an empty array
