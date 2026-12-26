@@ -47,6 +47,65 @@ fn main(){
             "while i > low { a[i] = a[i-1]; if low >= 0 { a[low + 1..i].move_from(a[low..i - 1]); i = low; } else { i -= 1; } }")
 
 
+def record_shift(words, size=2048, count=1024):
+    """Use the same indexed shift with a packed record of known width."""
+    names = "abcdefghijklmnop"[:words]
+    assert 1 <= words == len(names)
+    return ("""
+struct Record { FIELDS }
+fn shift(items:Record[>..]&, low:i64) -> i64 {
+    var i = items.len - 1;
+    while i > low { items[i] = items[i-1]; i -= 1; }
+    return i;
+}
+fn main(){
+    var data:Record[>..] = [];
+    data.resize(SIZE, Record {INITIAL});
+    var total=0;
+    for n in CALLS {
+        let start=n%32;
+        data[start].a=n;
+        total += shift(data, start);
+        total += data[start+1].a;
+    }
+    for x in data { total += SUM; }
+    print(total);
+}
+""".replace("FIELDS", ", ".join(k + ":i64" for k in names))
+        .replace("INITIAL", ",".join(str(i + 1) for i in range(words)))
+        .replace("SUM", "+".join("x." + k for k in names))
+        .replace("SIZE", str(size)).replace("CALLS", str(count)),
+        "while i > low { items[i] = items[i-1]; i -= 1; }",
+        "while i > low { items[i] = items[i-1]; if low >= 0 { items[low + 1..i].move_from(items[low..i - 1]); i = low; } else { i -= 1; } }")
+
+
+def known_shift(width, grow, signed, count=2097152):
+    """Single fixed upper index, two storage kinds and two limit forms."""
+    init = "var a:u8[>..] = []; a.resize(33,7);" if grow else "var a:u8[33] = [7; 33];"
+    body = "while i > low { a[i] = a[i-1]; i -= 1; }"
+    if signed:
+        edit = ("while i > low { a[i] = a[i-1]; if low >= 0 { "
+                "a[low + 1..i].move_from(a[low..i - 1]); i = low; } else { i -= 1; } }")
+    else:
+        body = body.replace("low", "0")
+        edit = "if i > 0 { a[i] = a[i-1]; a[1..i].move_from(a[0..i - 1]); i = 0; }"
+    return (f"""fn move(low:i64) {{
+    {init}
+    var total=0;
+    for n in {count} {{
+        a[0] = n as! u8;
+        var i = {width};
+        {body}
+        total += a[1];
+        total += i;
+    }}
+    for v in a {{ total+=v; }}
+    print(total);
+}}
+fn main() {{move(0);}}
+""", body, edit)
+
+
 def left_shift(size, count, start):
     return ("""
 fn shift(data: u8[:], at: i64) {
@@ -182,28 +241,7 @@ fn main() {
     "resize-zero": tail(False, "resize(0)", "clear()"),
     "shift-right": right_shift(131072, 64, "n * 3"),
     "shift-right/short": right_shift(33, 262144, "31 - n%4"),
-    "shift-right/records": ("""
-struct Record { a:i64, b:i64, c:i64, d:i64, e:i64, f:i64 }
-fn shift(items:Record[>..]&, low:i64) -> i64 {
-    var i = items.len - 1;
-    while i > low { items[i] = items[i-1]; i -= 1; }
-    return i;
-}
-fn main(){
-    var data:Record[>..] = [];
-    data.resize(2048, Record {1,2,3,4,5,6});
-    var total=0;
-    for n in 1024 {
-        let start=n%32;
-        data[start].a=n;
-        total += shift(data, start);
-        total += data[start+1].a;
-    }
-    for x in data { total += x.a+x.b+x.c+x.d+x.e+x.f; }
-    print(total);
-}
-""", "while i > low { items[i] = items[i-1]; i -= 1; }",
-        "while i > low { items[i] = items[i-1]; if low >= 0 { items[low + 1..i].move_from(items[low..i - 1]); i = low; } else { i -= 1; } }"),
+    "shift-right/records": record_shift(3),
     "counted-pop": ("""
 fn tail(a:u8[>..]&) {
     for k in 4..a.len {a.pop();}
@@ -666,15 +704,35 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     rules = {key.partition("/")[0] for key in PAIRS}
     parser.add_argument("workload", nargs="?", choices=sorted(PAIRS.keys() | rules))
-    parser.add_argument("--store-control", action="store_true",
-                        help="Measure the excluded write-before-read order for wide-byte-load.")
+    controls = parser.add_mutually_exclusive_group()
+    controls.add_argument("--store-control", action="store_true",
+                          help="Measure the excluded write-before-read order for wide-byte-load.")
+    controls.add_argument("--record-words", type=int, choices=range(1, 17), metavar="N",
+                          help="Measure shift-right on records with 1 to 16 i64 fields.")
+    controls.add_argument("--known-bytes", type=int, choices=range(1, 33), metavar="N",
+                          help="Measure shift-right with an upper index from 1 to 32.")
     args = parser.parse_args()
     selected = args.workload
     workloads = PAIRS
+    excluded = False
+    if args.known_bytes or args.record_words:
+        if selected != "shift-right":
+            parser.error("--known-bytes and --record-words require shift-right")
+        if args.record_words:
+            excluded = args.record_words > 4
+            workloads = {f"shift-right/{args.record_words * 8}-byte-record": record_shift(args.record_words)}
+        else:
+            excluded = args.known_bytes < 12
+            workloads = {
+                f"shift-right/{args.known_bytes}/{kind}/{limit}": known_shift(args.known_bytes, grow, signed)
+                for kind, grow in (("fixed", False), ("growable", True))
+                for limit, signed in (("zero", False), ("signed", True))
+            }
     if args.store_control:
         if selected != "wide-byte-load":
             parser.error("--store-control requires wide-byte-load")
-        workloads = {selected: store_control()}
+        workloads = {selected + "/store-control": store_control()}
+        excluded = True
     with tempfile.TemporaryDirectory(dir="build") as directory:
         root = Path(directory).resolve()
         for label, (source, old, new) in workloads.items():
@@ -683,8 +741,8 @@ def main():
                 continue
             assert source.count(old) == 1
             for opt in ("-O0", "-O2"):
-                print(label + ("/store-control" if args.store_control else ""), opt, flush=True)
-                expected_rule = None if args.store_control else rule
+                print(label + (" (manual control)" if excluded else ""), opt, flush=True)
+                expected_rule = None if excluded else rule
                 replacement = source.replace(old, new).encode()
                 compare([compile_one(root / "before", source.encode(), opt, expected_rule, replacement),
                          compile_one(root / "after", replacement, opt, None)])

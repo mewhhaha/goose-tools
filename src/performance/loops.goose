@@ -312,7 +312,7 @@ fn perf_loop(
             rows,
             call.token,
             "fill-loop",
-            "The loop pushes one invariant scalar with a length update per iteration. Consider resize with fill after checking the trip count, new length overflow and growth semantics."
+            "The loop pushes one invariant scalar with a length update per iteration. Consider resize with fill only after checking the trip count, length overflow, growth and failure order. A live slice can prevent resize."
         );
     }
 }

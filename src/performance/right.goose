@@ -35,7 +35,10 @@ fn perf_movable_element(p: const Program&, id: i64) -> bool {
     if id >= TYPE_I8 && id <= TYPE_U64 { return true; }
     if id < 0 { return false; }
     let t = p.types[id];
+    // A wide record can favor the compiler's copy of each individual
+    // slot even on long runs. Keep the edit to records up to 32 bytes.
     if t.kind != TY_STRUCT ||
+        t.size > 32 ||
         t.declaration < 0 ||
         t.first < 0 ||
         t.flags != 0 ||
@@ -97,10 +100,10 @@ fn perf_right_useful(
     let floor = if bound.valid { bound.value } else { 0 };
     if floor < 0 { return false; }
     let t = p.types[ty];
-    // A single transfer leaves no bulk work. For byte-sized slots the
-    // short-workload control also favors scalar shifts through four bytes.
-    // Use this as a conservative reporting cutoff, never a speed guarantee.
-    let cutoff = if p.types[t.element].size == 1 { 4 } else { 1 };
+    // A single transfer leaves no bulk work. With byte slots, the
+    // fixed and growable trials only consistently favored a move from
+    // twelve positions onward. Unknown lengths still need profiling.
+    let cutoff = if p.types[t.element].size == 1 { 11 } else { 1 };
     if t.array_kind == A_FIXED && floor >= t.count - 1 - cutoff { return false; }
     if site.previous != counter { return true; }
     let initial = p.nodes[counter].right;

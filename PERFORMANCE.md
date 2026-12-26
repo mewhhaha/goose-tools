@@ -328,14 +328,24 @@ if i > start {
   a rewrite. A descending loop that propagates earlier writes also fails the test.
 - Suppress known negative limits, impossible fixed-array starts and shifts known to
   move at most one element. For byte-sized slots, also skip shifts bounded above by
-  four elements. This conservative cutoff reflects the short-input benchmark. It is
-  not a break-even prediction. Use the fixed extent, checker’s constant evaluator
+  eleven elements. Skip records larger than 32 bytes. These reporting limits reflect
+  the paired array and record trials below. They cannot predict a break-even
+  point on another target. Use the fixed extent, checker’s constant evaluator
   and immediately preceding initializers only to suppress reports. The replacement
   does not depend on these estimates.
 
 The direct Wasm builtin uses overlapping `memory.copy`. For records, this can combine many
 small copies of exactly the same total byte count. The slice checks can cost more on short
 shifts. The actual edit preserves line breaks. Run `fmt` separately for the layout above.
+
+In a Linux x86-64 Wasm-AOT sweep, shifts of five through eight bytes lost time with
+both fixed and growable storage. At nine through eleven bytes the results varied.
+Twelve was the first tested length that consistently favored a move across the two
+storage kinds, literal and signed lower limits and both build profiles. For records
+with i64 fields, shifts of 48-byte records could lose even on long runs at `-O2`.
+The checker can see a record's size. It often cannot bound the number of transfers.
+In particular, a signed runtime limit can leave just the first checked assignment
+and a zero-length move. Check the actual distribution before taking an edit.
 
 ### Little-endian byte assembly
 
@@ -395,7 +405,7 @@ The mutation rules require review of all intermediate states and failure points.
 | `offset-append` | Each push reads a fixed base plus the loop counter. Check offset arithmetic and empty ranges before slicing. |
 | `indexed-conversion` | A counter reads consecutive elements, widens or wraps each integer, and grows the output on every push. Check the range, partial writes and initialization cost before pre-sizing. |
 | `convert-push` | An unsigned conversion also updates length per element. Benchmark pre-sizing and converting into slots against extra initialization. |
-| `fill-loop` | One invariant scalar is pushed for each integer iteration. Check a single resize with fill. |
+| `fill-loop` | One invariant scalar is pushed for each integer iteration. Check whether one resize with fill is legal. A live slice can prevent it. |
 | `multiple-fills` | Two independent buffers receive invariant values in one loop. Check separate bulk resizes. |
 | `bulk-push` | The actual `push_n` specialization loops over builtin push. Consider a checked final length and resize. |
 | `byte-pushes` | Adjacent byte pushes publish length separately. Includes wrapping casts of immutable integers, literal shifts and masks. Consider a fixed append of two to eight bytes. |
@@ -558,7 +568,15 @@ covers every default warning and selected manual alternatives. For one rule, run
 `python3 -B tests/performance/measure.py shift-right`. This includes long byte shifts,
 one-to-four-byte shifts and packed records. Use `shift-right/short` to isolate the small input.
 The tests require exact CLI replacements for warning cases and a clean result on every
-alternative. For the excluded store-before-read order, use
+alternative. Probe a known byte count with
+`python3 -B tests/performance/measure.py shift-right --known-bytes 8`.
+Repeat at 12 to cross the reporting threshold. Both storage kinds and both lower
+limits use identical inputs within each pair. To vary a record's number of i64
+fields use `python3 -B tests/performance/measure.py shift-right --record-words 6`.
+Repeat at 3 for a narrower record. Excluded cases measure a manual change and
+require a clean lint result on both versions.
+
+For the excluded store-before-read order, use
 `python3 -B tests/performance/measure.py wide-byte-load --store-control`. This control
 compares a manual change with the original on the same input. Both must be lint-clean.
 Wall-clock times are never test thresholds.

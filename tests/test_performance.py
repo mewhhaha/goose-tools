@@ -1249,6 +1249,9 @@ class Performance(unittest.TestCase):
             ("let lo = q.len; var i = lo;", "lo"),
             ("var i = 3 - 4;", "0"),
             ("var i = 4;", "0"),
+            ("var i = 11;", "0"),
+            ("let lo = 4; var i = 15;", "lo"),
+            ("var i = q.len - 1;", "4"),
             ("let lo = 7; var i = 11;", "lo"),
             ("var i = q.len - 1;", "11"),
             ("var i = 8 * 2;", "0"),
@@ -1258,15 +1261,43 @@ class Performance(unittest.TestCase):
                                        .replace(b"i>0", b"i>" + lo.encode()))
                 self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
-        # A five-byte shift remains eligible. The cutoff counts bytes for
-        # byte slots, not the number of transfers for larger elements.
-        for eligible in [src.replace(b"i=15", b"i=5"), src.replace(b"i>0", b"i>10"),
+        # The twelve-position threshold applies only to byte-sized slots.
+        for eligible in [src.replace(b"i=15", b"i=12"), src.replace(b"i>0", b"i>3"),
                          src.replace(b"u8[16]", b"i64[16]").replace(b"i=15", b"i=4")]:
             with self.subTest(eligible):
                 self.entry.write_bytes(eligible)
                 row, = self.rows(self.entry, 1)
                 self.assertEqual(row["rule"], "shift-right")
                 self.assertIn(".move_from(", row["fix"]["newText"])
+
+    def test_shift_reporting_boundaries(self):
+        # The benchmark cases are ordinary command-line inputs. Check the
+        # actual edit at the boundary, independently of any timing result.
+        import runpy
+        bench = runpy.run_path(str(COSTS.with_name("measure.py")))
+
+        def check(sample, offered):
+            source, old, new = sample
+            self.entry.write_text(source)
+            rows = self.rows(self.entry, int(offered), "--advice")
+            if not offered:
+                self.assertEqual(rows, [])
+                return
+            row, = rows
+            self.assertEqual(row["rule"], "shift-right")
+            fixed = edit(source.encode(), [row["fix"]])
+            self.assertEqual(fixed, source.replace(old, new).encode())
+            self.entry.write_bytes(fixed)
+            self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+        for width in (1, 4, 5, 8, 11, 12, 32):
+            for grow in (False, True):
+                for signed in (False, True):
+                    with self.subTest(width=width, grow=grow, signed=signed):
+                        check(bench["known_shift"](width, grow, signed), width >= 12)
+        for words in (1, 3, 4, 5, 6, 16):
+            with self.subTest(words=words):
+                check(bench["record_shift"](words), words <= 4)
 
     def test_truncate_proofs(self):
         path = COSTS.with_name("cursor.goose")
