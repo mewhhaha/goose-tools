@@ -6,7 +6,7 @@ namespace syn;
 import std;
 import syntax.tokens;
 
-struct Tok { start: i32, end: i32, kind: u8, roles: u8 = 0, closes: u8 = 0 }
+struct Tok { start: i32, end: i32, kind: u8, roles: u16 = 0, closes: u8 = 0 }
 
 // A comment and the token it comes before. The end of a line comment leaves
 // out trailing whitespace.
