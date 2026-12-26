@@ -48,6 +48,7 @@ fn show(eng: const wrt::Engine&, d: const wdebug::Session&, pos: i64, locals: bo
     let row = d.points[stop.point];
     var line: u8[>..] = [];
     format(line, "#", pos, " ");
+    if stop.tid >= 0 { format(line, "[T", stop.tid, "] "); }
     location(line, eng, row);
     if locals {
         for i in row.count {

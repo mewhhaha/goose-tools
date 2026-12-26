@@ -27,7 +27,7 @@ def debug(*commands, path=WORKER, value=7):
     )
 
 
-class PromptTest(unittest.TestCase):
+class PromptHarness:
     def open_session(self, path=WORKER, *, trace=False, extra=()):
         inputs = ["--open", path] if trace else [path, "--input", "7"]
         master, slave = pty.openpty()
@@ -71,6 +71,8 @@ class PromptTest(unittest.TestCase):
         self.assertRegex(self.banner, r"#\d+ ")
         return prompt, quit_session
 
+
+class PromptTest(PromptHarness, unittest.TestCase):
     def test_find_and_correct_wrong_dispatch(self):
         prompt, quit_session = self.open_session()
         self.assertIn("breakpoint set", prompt("break 14"))

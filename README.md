@@ -176,6 +176,33 @@ To investigate a failure, try
 lands on the last mapped statement. `locals` shows `load=32`. `back` returns
 to the estimate that produced it. `replay` verifies the same trap.
 
+### Debug concurrent workers
+
+Use the [worker schedule walkthrough](debug/worker-schedules.md) to
+find, rewind and fix a double dispatch. A bounded search runs independent
+schedules in parallel and opens the selected execution at the prompt.
+
+```sh
+bin/goose-tools debug --parallel tests/debug/claim.goose --input 7 \
+    --explore 1000 --jobs 4 --save build/claim.gtrace
+```
+
+Try `duplicate`, `back`, `locals` and `shared`. The worker saw a free job
+but another worker now owns it. `threads`, `thread 2`, `tstep`, `tback`
+and `races` let you follow the two workers. For a lock cycle, run the
+same command with `locks.goose`, `--explore 4096` and a new recording
+path, then use `deadlock` and `wait 1`.
+
+```sh
+bin/goose-tools debug --open build/claim.gtrace --compare tests/debug/claim-fixed.goose
+```
+
+The opt-in host schedules real Goose `thread_fn` instances at cooperative
+boundaries with private Wasm memories. The simulated shared slots and
+mutexes are explicit imports. Search requires Python 3 and uses a virtual
+clock and random stream. A direct run with `--schedule 0012` records live
+observations. Full replay starts every worker from scratch.
+
 ### Prompt reference
 
 | Command | Effect |
@@ -224,7 +251,7 @@ can go unseen.
   Seeks resume from the nearest eligible checkpoint or from the beginning.
   Full replay always starts fresh and checks ordered events, stops, locals,
   termination, globals and guest memory. See the
-  [runtime format and limits](https://github.com/mewhhaha/wtime/blob/a0ab5141045260caccb9cebdc090f9558d11631d/docs/worker-replay.md).
+  [runtime format and limits](https://github.com/mewhhaha/wtime/blob/a9a060d1ac264e8402381f0d0f8c84742daa1bf4/docs/worker-replay.md).
 
 ### Automation and measurements
 
@@ -235,6 +262,7 @@ prompt a bad command leaves the cursor unchanged.
 ```sh
 bin/goose-tools debug build/queue.wasm --input 7 goto=14 locals back locals replay
 python3 -B tests/test_debug.py
+python3 -B tests/test_parallel.py
 python3 -B tests/debug/measure.py
 ```
 

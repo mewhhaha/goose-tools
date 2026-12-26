@@ -7,10 +7,12 @@ if [ "${1-}" = debug ]; then
     shift
     if [ "$#" -eq 0 ] || [ "$1" = --help ]; then
         echo 'usage: goose-tools debug PROGRAM --input N [--save FILE] [--compare PATCH]'
+        echo '       goose-tools debug --parallel PROGRAM --input N [--schedule IDS] [--explore N [--jobs N]]'
         echo '       goose-tools debug --open FILE [--compare PATCH]'
         echo '       goose-tools debug MODULE.wasm --input N (--normal | --bench) ITERATIONS'
         echo 'PROGRAM and PATCH accept a single .goose source or an instrumented .wasm file.'
         echo 'Omit commands for an interactive prompt. Type help, or append commands for batch use.'
+        echo 'Parallel runs accept --save and --compare. Search uses virtual clock/random and Python 3.'
         echo 'A saved recording contains the module, mapped source excerpts and captured inputs.'
         exit 0
     fi
