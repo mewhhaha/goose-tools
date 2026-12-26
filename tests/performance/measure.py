@@ -17,6 +17,175 @@ ENV = dict(os.environ, GOOSEW_DAEMON="0")
 # Isolate the same growable-buffer sizes and work in each pair. The generated
 # harnesses are local, stand-alone programs. Never execute a corpus entry.
 PAIRS = {
+    "invariant-value": ("""
+import std;
+fn score(s: const u8[:], t: const u8[:]) -> i64 {
+    var total = 0;
+    for i in 64 { total += find(s,t) + i; }
+    return total;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(65536, 97);
+    var total = 0;
+    for n in 4 {
+        data[65535] = (98 + n) as! u8;
+        total += score(data, "b");
+    }
+    print(total);
+}
+""", "for i in 64 { total += find(s,t) + i; }",
+         "{ let cached_query = find(s,t); for i in 64 { total += cached_query + i; } }"),
+    "invariant-guard": ("""
+import std;
+fn tally(s: const u8[:], q: u8) -> i64 {
+    var total = 0;
+    for i in 64 { if contains(s,q) { total += i; } }
+    return total;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(65536, 1);
+    var total = 0;
+    for n in 4 {
+        data[65535] = (n+1) as! u8;
+        total += tally(data, 2);
+    }
+    print(total);
+}
+""", "for i in 64 { if contains(s,q) {", "if contains(s,q) { for i in 64 {"),
+    "shift-left": ("""
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(131072, 7);
+    var total = 0;
+    for n in 64 {
+        data[131071] = (n+1) as! u8;
+        for i in 1..data.len { data[i - 1] = data[i]; }
+        total += data[131070];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""", "for i in 1..data.len { data[i - 1] = data[i]; }",
+         "if data.len > 1 { data[..data.len - 1].move_from(data[1..]); }"),
+    "prefix-test": ("""
+import std;
+fn match_at_start(s: const u8[:], t: const u8[:]) -> bool {
+    return find(s,t) == 0;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    data[262143] = 98;
+    var total = 0;
+    for i in 96 {
+        data[1] = (i%3+97) as! u8;
+        if match_at_start(data,"ab") { total += i; }
+    }
+    print(total);
+}
+""", "find(s,t) == 0", "t.len <= s.len && s[..t.len] == t"),
+    "bounded-fill": ("""
+fn main() {
+    var data: u8[..4096] = [];
+    var total = 0;
+    for round in 2048 {
+        data.clear();
+        for i in 4096 { data.push(193); }
+        total += data[round] + data.len;
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""", "for i in 4096 { data.push(193); }", "data.resize(4096, 193);"),
+    "bounded-append": ("""
+fn build(input: u8[4096], round: i64) -> i64 {
+    var data: u8[..4096] = [];
+    for c in input { data.push(c); }
+    return data.len + data[round] + data[4095];
+}
+fn main() {
+    var input: u8[4096] = [3;4096];
+    var total = 0;
+    for i in 2048 {
+        input[i] = i as! u8;
+        total += build(input,i);
+    }
+    print(total);
+}
+""", "for c in input { data.push(c); }", "data.append(input);"),
+    "bounded-truncate": ("""
+fn main() {
+    var a:u8[>..] = [];
+    var total = 0;
+    for round in 64 {
+        a.resize(131072, 1);
+        while a.len > 8 { a.pop(); }
+        total += a.len + a[7];
+    }
+    print(total);
+}
+""", "while a.len > 8 { a.pop(); }", "if a.len > 8 { a.resize(8); }"),
+    "bounded-truncate/single": ("""
+fn main() {
+    var a:u8[>..] = [];
+    a.resize(8, 1);
+    var total = 0;
+    for round in 1048576 {
+        a.push(round as! u8);
+        while a.len > 8 { a.pop(); }
+        total += a.len + a[7];
+    }
+    print(total);
+}
+""", "while a.len > 8 { a.pop(); }", "if a.len > 8 { a.resize(8); }"),
+    "drain-loop": ("""
+fn main() {
+    var a:u8[>..] = [];
+    var total = 0;
+    for round in 64 {
+        a.resize(131072, 1);
+        total += a[round];
+        while a.len > 0 { a.pop(); }
+        total += a.len;
+    }
+    print(total);
+}
+""", "while a.len > 0 { a.pop(); }", "if a.len > 0 { a.clear(); }"),
+    "remove-loop": ("""
+import std;
+import dictionary;
+fn main() {
+    var d = dictionary<i64,i64>{};
+    var total = 0;
+    for n in 32 {
+        for i in 4096 { d.insert(i,n+i); }
+        var k = 0;
+        while d.contains(k) { d.remove(k); k+=1; }
+        total += k + d.count;
+    }
+    print(total,d.count);
+}
+""", "while d.contains(k) { d.remove(k);", "loop { if !d.remove(k) { break; }"),
+    "remove-once": ("""
+import std;
+import dictionary;
+fn erase(d: dictionary<i64,i64>&, k: i64) {
+    if d.contains(k) { d.remove(k); }
+    return;
+}
+fn main() {
+    var d = dictionary<i64,i64>{};
+    var total = 0;
+    for n in 32 {
+        for i in 4096 { d.insert(i,n+i); }
+        for i in 8192 { erase(d,(31*i)%8192); }
+        total += d.count;
+    }
+    print(total,d.count);
+}
+""", "if d.contains(k) { d.remove(k); }", "d.remove(k);"),
     "loop-membership": ("""
 import std;
 fn tally(s: const u8[:], q: u8, n: i64) -> i64 {
@@ -243,7 +412,8 @@ def compile_one(path, source, opt, rule, expected=None):
     raw, errors = run([TOOL, "lint", "--advice", "--json", src], (0, 1))
     rows = json.loads(raw)
     assert not errors and [r["rule"] for r in rows] == ([rule] if rule else []), rows
-    if rows and "fix" in rows[0]:
+    if rows and rows[0]["severity"] == "warning":
+        assert "fix" in rows[0], (rule, "benchmark requires an actual CLI edit")
         change = rows[0]["fix"]
         lo, hi = change["range"]["start"], change["range"]["end"]
         lines = source.splitlines(keepends=True)
