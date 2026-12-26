@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from client import Client
+from test_format import fmt
 
 GEO = """namespace geo;
 import lib.base;
@@ -270,13 +271,23 @@ class Server(unittest.TestCase):
                      ("push", "function", "defaultLibrary"), ("s", "variable", "declaration", "readonly"), ("match", "keyword"), ("3", "number")]:
             self.assertIn(want, words)
         c.edit(self.main, "/* two\nlines */\n" + MAIN.replace("x: 1", "x: 12345"))
-        change = c.ask("textDocument/semanticTokens/full/delta", {**document, "previousResultId": first["resultId"]})
         data = list(first["data"])
-        for e in change["edits"]:
-            data[e["start"]:e["start"] + e["deleteCount"]] = e["data"]
+
+        def apply_delta(previous):
+            change = c.ask("textDocument/semanticTokens/full/delta", {**document, "previousResultId": previous})
+            for e in change["edits"]:
+                data[e["start"]:e["start"] + e["deleteCount"]] = e["data"]
+            return change["resultId"]
+
+        early = apply_delta(first["resultId"])
         words = self.colours(self.main, data)
         self.assertEqual(words[:3], [("/* two", "comment"), ("lines */", "comment"), ("import", "keyword")])
         self.assertIn(("12345", "number"), words)
+        # A check may finish between requests. Apply the server's refresh
+        # before comparing incremental and full results for the checked text.
+        c.settle()
+        apply_delta(early)
+        self.assertIn(("circle", "enumMember", "declaration"), self.colours(self.main, data))
         self.assertEqual(data, c.ask("textDocument/semanticTokens/full", document)["data"])
 
     def test_inlay_hints(self):
@@ -441,9 +452,22 @@ class Server(unittest.TestCase):
         self.assertEqual([s["label"] for s in answer["signatures"]], ["fn add(a: Vec&, k: i64) -> i64"])
         self.assertEqual(answer["activeParameter"], 1)
 
+    def test_formatting_protects_source_observations(self):
+        c = self.client
+        c.open(self.main, 'fn main(){print(src_line());}')
+        for method in ('formatting', 'rangeFormatting'):
+            params = c.place(self.main, 0, 0)
+            params['range'] = {'start': {'line': 0, 'character': 0},
+                               'end': {'line': 0, 'character': 8}}
+            failure = c.ask('textDocument/' + method, params, error=True)
+            self.assertIn('line 1', failure['message'])
+            self.assertIn('src_line()', failure['message'])
+        c.edit(self.main, 'fn main(){print("src_line()");}')
+        self.assertTrue(c.ask('textDocument/formatting', c.place(self.main, 0, 0)))
+
     def test_formatting(self):
         c = self.client
-        messy = "fn a(){}\n\n\nfn b(){\nlet x=1;\n  let y = 2;\n}\n"
+        messy = "fn a(){print(1,2,3);}\n\n\nfn b(){\nlet x=1;\n  let y = 2;\n}\n"
         c.open(self.base, messy)
         def apply(edits):
             lines = messy.splitlines(True)
@@ -453,12 +477,32 @@ class Server(unittest.TestCase):
                 lines[start["line"]:end["line"]] = [e["newText"]]
             return "".join(lines)
         whole = apply(c.ask("textDocument/formatting", c.place(self.base, 0, 0)))
-        self.assertIn("fn a() {}\n", whole)
+        self.assertEqual(fmt(stdin=messy), (0, whole, ""))
+        self.assertIn("fn a() {\n    print(1, 2, 3);\n}\n", whole)
         self.assertIn("    let x = 1;\n    let y = 2;\n", whole)
         part = c.ask("textDocument/rangeFormatting", {**c.place(self.base, 0, 0), "range": {
             "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}})
-        self.assertIn("fn a() {}\n", apply(part))
+        self.assertIn("fn a() {\n    print(1, 2, 3);\n}\n", apply(part))
         self.assertIn("let x=1;", apply(part))
+
+    def test_format_range_after_repeated_lines(self):
+        # The old heuristic searched 200 lines for a resynchronization
+        # point, so one collapsed function could absorb the rest of a file.
+        c = self.client
+        messy = "fn f(){\r\n" + 'print("🪿",1,2,3,);\r\n'*225 + "}\r\n"
+        c.open(self.base, messy)
+        params = c.place(self.base, 0, 0)
+        edits = c.ask("textDocument/rangeFormatting", {**params, "range": {
+            "start": {"line": 202, "character": 0}, "end": {"line": 203, "character": 0}}})
+        item, = edits
+        self.assertEqual(item["range"], {"start": {"line": 202, "character": 0},
+                                        "end": {"line": 203, "character": 0}})
+        self.assertEqual(item["newText"], '    print(\n        "🪿",\n        1,\n        2,\n        3,\n    );\n')
+        lines = messy.splitlines(True)
+        for edit in reversed(c.ask("textDocument/formatting", params)):
+            r = edit["range"]
+            lines[r["start"]["line"]:r["end"]["line"]] = [edit["newText"]]
+        self.assertEqual(fmt(stdin=messy), (0, "".join(lines), ""))
 
     def test_folding(self):
         self.client.open(self.main)

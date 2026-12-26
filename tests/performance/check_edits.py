@@ -1,0 +1,333 @@
+"""Re-check and execute every published JSON edit on our own fixtures."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from measure import ENV, GOOSEW, WTIME, TOOL, WAT, run
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from test_performance import COSTS, edit
+
+
+EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
+         "buffers": 1, "builders": 1, "shrink": 12, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
+         "cursor": 5, "tails": 1, "shifts": 7, "heads": 7, "words": 6, "counted": 5, "right": 4}
+
+
+def fix_rows(path):
+    out, err = run([TOOL, "lint", "--json", path], (0, 1))
+    assert not err
+    return [r for r in json.loads(out) if "fix" in r]
+
+
+def fixes(path):
+    return [r["fix"] for r in fix_rows(path)]
+
+
+def execute(path, opt):
+    wasm, elf = path.with_suffix(".wasm"), path.with_suffix(".elf")
+    run([GOOSEW, path, "--check"])
+    run([GOOSEW, path, "--target", "wasm-direct", "--wasm-bundled-host",
+         "--wasm-names", opt, "-o", wasm])
+    run([WTIME, wasm, "--backend", "x64", "-o", elf])
+    stats = ()
+    if WAT:
+        wat = run([WAT, "--enable-all", wasm])[0]
+        stats = (len(re.findall(rb"\bloop\s+;;", wat)),
+                 len(re.findall(rb"\bcall \$(?:find|rfind|position|hash|compare|__goose_operation\w+)\b", wat)))
+    result = subprocess.run([elf], timeout=30, capture_output=True, env=ENV)
+    return (result.returncode, result.stdout, result.stderr), stats
+
+
+def check(path, label, src, count, trap):
+    for opt in ("-O0", "-O2"):
+        path.write_bytes(src)
+        options = fixes(path)
+        assert len(options) == count, options
+        baseline, stats = execute(path, opt)
+        if trap:
+            expected = trap if isinstance(trap, bytes) else b"assert"
+            assert baseline[0] != 0 and expected in baseline[2].lower(), baseline
+        else:
+            assert baseline[0] == 0 and baseline[1] and not baseline[2], baseline
+        for subset in [[f] for f in options] + ([options] if count > 1 else []):
+            path.write_bytes(edit(src, subset))
+            assert len(fixes(path)) == count - len(subset)
+            result, after = execute(path, opt)
+            assert result == baseline, (opt, label, subset, result, baseline)
+        print(opt, label, count, "individual and combined edits matched",
+              "trap" if trap else "output", "WAT loops/selected calls", stats, after, flush=True)
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir="build") as directory:
+        path = Path(directory).resolve() / "case.goose"
+        for name, count in EDITS.items():
+            check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
+        # Every pair of zero/one byte sequences through length four,
+        # with both values and a third absent needle. Reuse the same
+        # program and printed observations for all 31 * 31 * 3 cases.
+        exhaustive = b"""
+fn sequence(n: i64) -> u8[>..] {
+    var i = n;
+    var out: u8[>..] = [];
+    while i > 1 {
+        out.push((i & 1) as! u8);
+        i = i >> 1;
+    }
+    return out;
+}
+fn main() {
+    for i in 1..32 {
+        let s = sequence(i);
+        for j in 1..32 {
+            let t = sequence(j);
+            for k in 3 {
+                answer(s, t, k as! u8);
+            }
+        }
+    }
+}
+"""
+        for name in ("relations", "searches", "hoist", "heads"):
+            count = EDITS[name]
+            prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
+            check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+        # Exhaust the two-byte domain. Use the same values unaligned,
+        # at the ends of wider loads and on both sides of the top bit.
+        words = COSTS.with_name("words.goose").read_bytes().split(b"fn main()")[0]
+        check(path, "byte-words-65536", words + b"""
+fn main() {
+    var d = State {};
+    var b:u8[8]=[0;8];
+    var c:u8[5]=[0;5];
+    var total:u64=0;
+    for n in 65536 {
+        c[1] = n as! u8;
+        c[2] = (n>>8) as! u8;
+        c[3] = 255-c[1];
+        c[4] = 255-c[2];
+        let s=c[1..];
+        small(s[..2],true,d);
+        assert(d.size==n);
+        assert(pair(s)==n);
+        assert(word(s)==n+(65535-n)*65536);
+        assert(wide(s)==word(s));
+        for i in 4 {b[i]=s[i];b[i+4]=s[i];}
+        let x=wide(s) as u64;
+        assert(joined(b)==x+(x<<32));
+        total^=joined(b);
+    }
+    print(total,src_line());
+}
+""", EDITS["words"] - 1, False)
+        # Observe both the overlapping view and its full owner, including
+        # the untouched prefix, suffix and short inputs. The slice builtin
+        # has to win over an ordinary function with the same spelling.
+        check(path, "shift-overlap", b"""
+fn move_from(dst:i64[:],src:i64[:]) {print("wrong overload",dst.len,src.len);}
+fn trial(a:i64[:]) {
+    for i in 3..a.len {a[i-2]=a[i];}
+    for v in a { print(v); }
+    for i in a.len-4 {a[i]=a[i+4];}
+    for v in a { print(v); }
+    print(src_line());
+}
+fn main(){
+    var a:i64[>..] = [];
+    for n in 65 {
+        a.clear();
+        for j in n+2 { a.push(j*17-9); }
+        trial(a[1..n+1]);
+        print(a);
+    }
+}
+""", 2, False)
+        # Peeling the first checked assignment keeps the original failures.
+        # Compare all owner bytes around the overlapping subslice, including
+        # empty views, a singleton move, a longer suffix and a zero-trip start.
+        suffix = b"""
+fn trial(s:u8[:], at:i64) {
+    for j in at + 1..s.len {
+        s[j-1] = s[j];
+    }
+    print(src_line());
+}
+"""
+        check(path, "shift-offset", suffix + b"""
+fn main(){
+    var a:u8[>..] = [];
+    for n in 65 {
+        for k in n+3 {
+            a.clear();
+            for j in n+2 { a.push((j*13+1) as! u8); }
+            trial(a[1..n+1],k);
+            print(a);
+        }
+    }
+    trial(a[..],9223372036854775806);
+    print(a);
+}
+""", 1, False)
+        for k in ("-1", "-2", "9223372036854775807", "-9223372036854775807-1"):
+            check(path, "shift-trap-" + k, suffix + ("""
+fn main(){
+    var a:u8[>..] = [];
+    a.append("sentinel");
+    trial(a[..],%s);
+}
+""" % k).encode(), 1, b"array index out of bounds")
+        # Every legal pair of initial and final indices through length 48.
+        # Compare the entire array, both boundary values and the final counter.
+        backward = b"""
+fn move_from(dst:i64[:],src:i64[:]) {print("wrong overload",dst.len,src.len);}
+fn trial(a:i64[>..]&, high:i64, low:i64) {
+    var i=high;
+    while i>low {
+        a[i]=a[i-1];
+        i-=1;
+    }
+    print(a,i,low,src_line());
+}
+"""
+        check(path, "shift-right-indices", backward + b"""
+fn main(){
+    var a:i64[>..]=[];
+    for n in 49 {
+        for high in n+1 {
+            for low in n+1 {
+                a.clear();
+                for j in n { a.push(j*13+1); }
+                trial(a,high-1,low);
+            }
+        }
+    }
+    trial(a,-1,-1);
+    trial(a,9223372036854775807,9223372036854775807);
+}
+""", 1, False)
+        # Negative limits must retain all original stores leading up to
+        # the failed read. A bad initial destination must still trap first.
+        for high,low in [("7","-1"), ("7","-9223372036854775807-1"), ("8","1"),
+                         ("9223372036854775807","0"), ("-1","-2")]:
+            check(path, "right-trap-" + high + "-" + low, backward + ("""
+fn main(){
+    var a:i64[>..]=[];
+    for j in 8 { a.push(j+100); }
+    print(a,src_line());
+    trial(a,%s,%s);
+}
+""" % (high,low)).encode(), 1, b"array index out of bounds")
+        # The store may fail, and the original failure must precede the edit.
+        for mode,body in [
+            ("self", "a[2]=9; a.resize(a.len-3);"),
+            ("sibling", "let x=a[0]; b[x]=9; a.resize(a.len-1);"),
+        ]:
+            check(path, "failed-store-" + mode, ("""
+fn main(){
+    var a:i64[>..] = [];
+    var b:i64[>..] = [];
+    a.push(9);
+    b.push(5);
+    %s
+    print(a,b);
+}
+""" % body).encode(), 1, b"array index out of bounds")
+        # Keep line observability and outer bindings intact on both forms.
+        check(path, "hoist-scope", b"""
+import std;
+fn run(s:const u8[:],q:u8) {
+    let cached_query = 97;
+    var n=0;
+    for i in 8 {
+        n+=position(s,q);
+    }
+    var count=0;
+    for i in 8 { if !contains(s,q) { count+=i; } }
+    print(n, count, cached_query, src_line());
+}
+fn main(){run("",1);run("xyz", 'y');}
+""", 2, False)
+        # Even when pop_n fails the edit must not execute a write first.
+        check(path, "pop-underflow", b"""
+fn main() {
+    var a:u8[>..] = [];
+    a.pop_n(8);
+    for i in 8 { a.push(0); }
+    print(a);
+}
+""", 1, b"pop count out of bounds")
+        # Collisions, hits, misses and re-insertion. Observe every slot,
+        # not just the count, to detect changes in backward-shift deletion.
+        check(path, "remove-collisions", b"""
+import std;
+import dictionary;
+fn trial(skip:bool) {
+    var d = dictionary<i64,i64> {};
+    var keys:i64[>..] = [];
+    for i in 4096 {
+        if (hash(i) & 127) == 0 {d.insert(i,i+1);keys.push(i);}
+    }
+    assert(keys.len >= 16);
+    for pass in 2 {
+        for k, i in keys {
+            if i % 2 == 0 {
+                if d.contains(k) { let _o = d.remove(k); }
+            } else if skip { print(i); }
+            else if d.contains(k) { d.remove(k); }
+            print(pass,k,d.count,d.slots.len);
+            for slot in d.slots { print(slot.key,slot.val,slot.tag); }
+        }
+        d.insert(keys[0],pass);
+    }
+}
+fn main(){trial(true);trial(false);}
+""", 2, False)
+        check(path, "trim-views", br"""
+import std;
+fn trial(s:const u8[:]) {
+    print(trim(trim(s)),trim_start(trim(s)),trim_end(trim(s)),
+          trim_start(trim_start(s)),trim_end(trim_end(s)));
+}
+fn main(){
+    trial("");trial(" ");trial("a");trial("\0");trial("x \t \r");
+    trial("\r\t\n \x0b\x0c");trial("\x80 \xff");trial("   a\0b  ");
+}
+""", 5, False)
+        check(path, "failed-read", b"""
+fn top(a:i64[>..]&) {
+    let v=a[a.len-1];
+    a.resize(a.len-1);
+    print(v);
+}
+fn main(){var a:i64[>..] = []; print("before"); top(a);}
+""", 1, b"index out of bounds")
+        for fn in ("min", "max"):
+            src = f'''import std;
+fn sample(s: const u8[:]) {{
+    print("before");
+    let a = {fn}(s);
+    let b = {fn}(s);
+    print(a,b);
+}}
+fn main() {{ sample(""); }}
+'''
+            check(path, fn, src.encode(), 1, True)
+        check(path, "nested", b'''import std;
+fn sample(s: const u8[:], t: const u8[:], n: i64) {
+    for i in n {
+        if i > 0 {
+            let a = find(s,t);
+            let b = find(s,t);
+            print(a,b);
+        }
+    }
+}
+fn main() { sample("","",0); sample("abc","c",3); }
+''', 1, False)
+
+
+if __name__ == "__main__":
+    main()

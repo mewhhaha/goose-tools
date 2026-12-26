@@ -1,0 +1,207 @@
+"""Run controlled examples only. Rewrites here are examples, never CLI fixes."""
+import json
+from pathlib import Path
+import re
+import tempfile
+from measure import GOOSEW, WTIME, TOOL, WAT, run
+
+# All pairs see both inputs. They are chosen for these programs' success
+# paths and do not establish equivalence for arbitrary user programs.
+PRE = """import std;
+import dictionary;
+fn helper(d:const dictionary<i64,i64>&,k:i64,other:i64)->i64 {
+    let x=d.get(k); if x {return x;} return other;
+}
+fn sample(s: const u8[:], t: const u8[:], n: i64, q: u8) {
+    var values: u8[>..] = [];
+    values.append(s);
+    var dst: u8[>..] = [];
+"""
+POST = """
+    print(dst);
+}
+fn main() {
+    sample("ab cd", "ef", 2, 97);
+    sample("xx", "xy", 1, 120);
+}
+"""
+CASES = {
+    "loop-query-guard": (
+        "var k = 0; for i in n { if rfind(s,t)>=0 { k += i; } } print(k);",
+        "var k = 0; if n>0 && rfind(s,t)>=0 { for i in n { k += i; } } print(k);"),
+    "loop-membership": (
+        "var k = 0; for i in n { if contains(s,q) { k += i; } } print(k);",
+        "var k = 0; if n > 0 && contains(s,q) { for i in n { k += i; } } print(k);"),
+    "loop-boundary": (
+        "var k = 0; for i in n { if starts_with(s,t) { k += i; } } print(k);",
+        "var k = 0; if n > 0 && starts_with(s,t) { for i in n { k += i; } } print(k);"),
+    "map-length": ("print((map(s) { it ^ 1 }).len);", "print(s.len);"),
+    "map-index": ("print((map(s) { it ^ 1 })[1]);", "print(s[1] ^ 1);"),
+    "map-reduction": ("print(sum(map(s) { it & 15 }));",
+                      "var acc: u8 = 0; for x in s { acc += x & 15; } print(acc);"),
+    "map-iteration": ("for x in (map(s) { it ^ 1 }) { print(x); }", "for x in s { print(x ^ 1); }"),
+    "map-search": ("print(position(map(s) { it | 1 },q));", "print((find_index(s) { (it | 1) == q }));"),
+    "append-map": ("dst.append(map(s) { it ^ 1 });", "for x in s { dst.push(x ^ 1); }"),
+    "filter-existence": ("print((filter(s) { it > 0 }).len > 0);", "print((any(s) { it > 0 }));"),
+    "filter-all": ("print((filter(s) { it > 0 }).len == s.len);", "print((all(s) { it > 0 }));"),
+    "word-existence": ("print(words(s).len == 0);", "print((all(s) { is_space(it) }));"),
+    "split-existence": ("print(split(s,q).len > 1);", "print(contains(s,q));"),
+    "packed-bytes": ("for i in 4 { dst.push((n >> (8*i)) as! u8); }",
+                     "dst.append([n as! u8,(n>>8) as! u8,(n>>16) as! u8,(n>>24) as! u8]);"),
+    "literal-byte-loop": ("for c in [137,80,78,71,13,10,26,10] { dst.push(c as u8); }",
+                          "dst.append([137,80,78,71,13,10,26,10]);"),
+    "offset-append": ("for i in n { let c = s[1+i]; dst.push(c); }", "dst.append(s[1..1+n]);"),
+    "multiple-fills": ("for i in n { values.push(q); dst.push(0); } print(values);",
+                       "values.resize(values.len + n,q); dst.resize(n,0); print(values);"),
+    "resize-tail": ("values.resize(values.len - 1); print(values);", "values.pop_n(1); print(values);"),
+    "indexed-conversion": ("var a: u16[>..] = []; for i in 1..s.len { a.push(s[i]); } print(a);",
+                           "var a: u16[>..] = []; a.resize(s.len - 1,0); "
+                           "for i in 1..s.len { a[i-1] = s[i]; } print(a);"),
+    "convert-push": ("var a: u32[>..] = []; for c in s { a.push(c); } print(a);",
+                     "var a: u32[>..] = []; a.resize(s.len,0); for c,i in s { a[i] = c; } print(a);"),
+    "resize-push": ("values.resize(values.len + 1,q); print(values);", "values.push(q); print(values);"),
+    "repeat-sort": ("sort(values); sort(values); print(values);", "sort(values); print(values);"),
+    "double-reverse": ("reverse(values); reverse(values); print(values);", "print(values);"),
+    "repeat-case": ("to_upper(values); to_upper(values); print(values);", "to_upper(values); print(values);"),
+    "overwritten-fill": ("fill(values,0); fill(values,q); print(values);", "fill(values,q); print(values);"),
+    "repeat-dedup": ("dedup(values); dedup(values); print(values);", "dedup(values); print(values);"),
+    "bulk-push": ("push_n(dst,q,n);", "dst.resize(n,q);"),
+    "repeat-heap": ("make_heap(values); make_heap(values); print(values);", "make_heap(values); print(values);"),
+    "heap-extremum": ("var h = copy(values); make_heap(h); let v = h[0]; print(v);", "print(min(values));"),
+    "sort-extremum": ("var a = copy(values); stable_sort(a); let v = a[a.len-1]; print(v);", "print(max(values));"),
+    "loop-hash": ("var h: u64 = 0; for i in n { h ^= hash(s); } print(h);",
+                  "var h: u64 = 0; if n > 0 { let x = hash(s); for i in n { h ^= x; } } print(h);"),
+    "loop-reduction": ("var h: u8 = 0; for i in n { h += sum(s); } print(h);",
+                       "var h: u8 = 0; if n > 0 { let x = sum(s); for i in n { h += x; } } print(h);"),
+    "first-byte-search": ("print(position(s,q) == 0);", "print(s.len > 0 && s[0] == q);"),
+    "dictionary-reserve": (
+        "var d = dictionary<i64,i64>{}; for i in 32 { d.insert(i,i); } print(d.count);",
+        "var d = dictionary<i64,i64>{}; d.reserve(32); for i in 32 { d.insert(i,i); } print(d.count);"),
+    "dictionary-get": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { let p = d.get(n); if p { print(p); } }",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { print(p); }"),
+    "dictionary-seen": (
+        "var d=dictionary<i64,bool>{}; for i in 12 { let k=i%4; if d.contains(k) {continue;} "
+        "d.insert(k,true); print(k); } print(d.count);",
+        "var d=dictionary<i64,bool>{}; for i in 12 { let k=i%4; if !d.insert(k,true) {continue;} "
+        "print(k); } print(d.count);"),
+    "dictionary-helper": (
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) {let x=helper(d,n,0);print(x);}",
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); let x=d.get(n); if x {let y:i64=x;print(y);}"),
+    "dictionary-accumulate": (
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); var x=n; let prev=d.get(n); "
+        "if prev{x+=prev;} d.insert(n,x);print(d.count,d.get(n));",
+        "var d=dictionary<i64,i64>{}; d.insert(1,2); d.update(n,0){it+=n;};print(d.count,d.get(n));"),
+    "dictionary-remove": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.remove(n); print(n); } print(d.count);",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.remove(n) { print(n); } print(d.count);"),
+    "dictionary-insert-missing": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if !d.contains(n) { d.insert(n,3); } print(d.count,d.get(n));",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); d.get_or_insert(n,3); print(d.count,d.get(n));"),
+    "dictionary-upsert": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.update(n,3) { it = 3; }; } "
+        "else { d.insert(n,3); } print(d.count,d.get(n));",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); d.insert(n,3); print(d.count,d.get(n));"),
+    "dictionary-replace": (
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.insert(n,3); } print(d.get(n));",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { p = 3; } print(d.get(n));"),
+    "resize-copy": ("dst.resize(n,0); for i in n { dst[i] = s[i]; }", "dst.append(s[..n]);"),
+    "resize-fill": ("dst.resize(n,0); for i in n { dst[i] = 3; }", "dst.resize(n,3);"),
+    "append-copy": ("dst.append(copy(values));", "dst.append(values);"),
+    "copy-index": ("print(copy(values)[0]);", "print(values[0]);"),
+    "copy-search": ("print(position(copy(values), 'd'));", "print(position(values, 'd'));"),
+    "copy-iteration": ("for x in copy(values) { print(x); }", "for x in values { print(x); }"),
+    "word-first": ("print(words(s)[0]);", """let a = trim_start(s); var k = 0;
+        while k < a.len && !is_space(a[k]) { k += 1; } print(a[..k]);"""),
+    "filter-count": ("print((filter(s) { it > 0 }).len);", "print((count(s) { it > 0 }));"),
+    "count-existence": ("print((count(s) { it > 0 }) > 0);", "print((any(s) { it > 0 }));"),
+    "filter-iteration": ("for x in (filter(s) { it > 0 }) { print(x); }",
+                         "for x in s { if x > 0 { print(x); } }"),
+    "filter-first": ("print((filter(s) { it > 0 })[0]);",
+                     "for x in s { if x > 0 { print(x); break; } }"),
+    "nested-concat": ("let a = concat(concat(s,t), s); print(a);",
+                      "var a: u8[>..] = []; a.append(s); a.append(t); a.append(s); print(a);"),
+    "concat-index": ("print(concat(s,t)[n]);", "print(if n < s.len { s[n] } else { t[n - s.len] });"),
+    "concat-iteration": ("for x in concat(s,t) { print(x); }",
+                         "for x in s { print(x); } for x in t { print(x); }"),
+    "concat-reduction": ("print(sum(concat(s,t)));",
+                         "var acc: u8 = 0; for x in s { acc += x; } for x in t { acc += x; } print(acc);"),
+    "copy-reduction": ("print(sum(copy(values)));", "print(sum(values));"),
+    "append-str": ("dst.append(str(n));", "format(dst,n);"),
+    "print-str": ("print(str(n));", "print(n);"),
+    "nested-format": ("format(dst,str(n));", "format(dst,n);"),
+    "copy-slice-length": ("print(copy(values)[0..n].len);", "print(values[0..n].len);"),
+    "count-all": ("print((count(s) { it > 0 }) == s.len);", "print((all(s) { it > 0 }));"),
+    "filter-reduction": ("print(sum(filter(s) { it > 0 }));",
+                         "var acc: u8 = 0; for x in s { if x > 0 { acc += x; } } print(acc);"),
+    "concat-search": ("print(position(concat(s,t),'b'));", """var hit = position(s,'b');
+        if hit < 0 { let k = position(t,'b'); if k >= 0 { hit = k + s.len; } } print(hit);"""),
+    "print-copy": ("print(copy(values));", "print(values);"),
+    "print-concat": ("print(concat(s,t));", "print(s,t);"),
+    "append-filter": ("dst.append(filter(s) { it > 0 });", "for x in s { if x > 0 { dst.push(x); } }"),
+    "byte-pushes": ("dst.push(0x20); dst.push(0x21); dst.push(0x22);", "dst.append([0x20,0x21,0x22]);"),
+    "literal-appends": ('dst.append("x"); dst.append("yz");', 'dst.append("xyz");'),
+    "contiguous-appends": ("dst.append(s[..n]); dst.append(s[n..]);", "dst.append(s);"),
+    "pop-loop": ("for i in n { values.pop(); } print(values);", "values.pop_n(n); print(values);"),
+    "offset-shift": ("for i in n+2..values.len { values[i-2] = values[i]; } print(values);",
+                     "if values.len>n+2 { values[n..values.len-2].move_from(values[n+2..]); } print(values);"),
+    "truncate-loop": ("while values.len > n { values.pop(); } print(values);",
+                      "if values.len > n { values.pop_n(values.len - n); } print(values);"),
+    "resize-tail-copy": ("""let base = values.len;
+        values.resize(base + n,0);
+        values[base..base+n].copy_from(values[..n]);
+        print(values);""", "values.append(values[..n]); print(values);"),
+    "indexed-append": ("for i in s.len { dst.push(s[i]); }", "dst.append(s);"),
+    "push-loop": ("for x in s { dst.push(x); }", "dst.append(s);"),
+    "fill-loop": ("for i in n { dst.push(1); }", "dst.resize(n,1);"),
+    "concat-length": ("print(concat(s,t).len);", "print(s.len + t.len);"),
+    "copy-length": ("print(copy(values).len);", "print(values.len);"),
+    "append-concat": ("dst.append(concat(s,t));", "dst.append(s); dst.append(t);"),
+    "prefix-search": ("print(find(s,t) == 0);", "print(starts_with(s,t));"),
+    "split-first": ("print(split(s,' ')[0]);", "let x, _, _ = split_once(s,' '); print(x);"),
+    "word-count": ("print(words(s).len);", "var k = 0; each_word(s) { k += 1; }; print(k);"),
+    "split-count": ("print(split(s,' ').len);", "var k = 0; each_split(s,' ') { k += 1; }; print(k);"),
+    "word-iteration": ("for x in words(s) { print(x); }", "each_word(s) { print(it); };"),
+    "split-iteration": ("for x in split(s,' ') { print(x); }", "each_split(s,' ') { print(it); };"),
+    "front-removal": ("for i in n { remove_at(values,0); } print(values);", "print(values[n..]);"),
+    "front-insertion": ("for i in n { insert_at(values,0,'a'); } print(values);",
+                        "dst.resize(n,'a'); dst.append(s); print(dst); dst.clear();"),
+    "loop-scan": ("var k = 0; for i in n { k += find(s,t); } print(k);",
+                  "var k = 0; if n > 0 { let hit = find(s,t); for i in n { k += hit; } } print(k);"),
+}
+
+
+def execute(root, src, opt, expect):
+    path = root / "case.goose"
+    wasm = root / "case.wasm"
+    elf = root / "case.elf"
+    path.write_text(PRE + src + POST)
+    before, err = run([TOOL, "lint", "--advice", "--json", path], (0, 1))
+    found = [row["rule"] for row in json.loads(before)]
+    assert not err and found == ([expect] if expect else []), (expect, found, err)
+    run([GOOSEW, path, "--target", "wasm-direct", "--wasm-bundled-host",
+         "--wasm-names", opt, "-o", wasm])
+    run([WTIME, wasm, "--backend", "x64", "-o", elf])
+    if WAT:
+        wat = run([WAT, "--enable-all", wasm])[0]
+        stats = (len(re.findall(rb"\bloop\s+;;", wat)), wat.count(b"memory.copy"),
+                 wat.count(b"memory.fill"), wat.count(b"i32.store"), len(wat.splitlines()))
+    else:
+        stats = ()
+    return run([elf]), stats
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir="build") as directory:
+        root = Path(directory).resolve()
+        print("WAT counts are whole-module loop, memory.copy, memory.fill, i32.store, lines")
+        for opt in ("-O0", "-O2"):
+            for rule, (original, alternative) in CASES.items():
+                a, stats_a = execute(root, original, opt, rule)
+                b, stats_b = execute(root, alternative, opt, None)
+                assert a == b and a[0] and not a[1], (rule, a, b)
+                print(opt, rule, stats_a, stats_b, "matched", flush=True)
+
+
+if __name__ == "__main__":
+    main()

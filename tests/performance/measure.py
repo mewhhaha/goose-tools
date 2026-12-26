@@ -1,0 +1,675 @@
+"""Matched direct Wasm/AOT samples. Run after ./build.sh from the repository root.
+
+With no arguments, measure every warning rule and selected manual alternatives.
+Pass a rule ID for all of its workloads or a label such as shift-right/short for one.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import tempfile
+import time
+
+TOOL = Path("bin/goose-tools").resolve()
+GOOSEW = os.environ.get("GOOSEW", "goosew")
+WTIME = os.environ.get("WTIME_AOT", "wtime-aot")
+WAT = os.environ.get("WASM2WAT")
+ENV = dict(os.environ, GOOSEW_DAEMON="0")
+
+# Isolate the same growable-buffer sizes and work in each pair. The generated
+# harnesses are local, stand-alone programs. Never execute a corpus entry.
+def right_shift(size, count, low):
+    """Use exactly the CLI edit, including the fallback for a negative limit."""
+    return ("""
+fn shift(a:u8[>..]&, low:i64) -> i64 {
+    var i = a.len - 1;
+    while i > low { a[i] = a[i-1]; i -= 1; }
+    return i;
+}
+fn main(){
+    var data:u8[>..] = [];
+    data.resize(SIZE, 7);
+    var total=0;
+    for n in REPEATS {
+        let start = START;
+        data[start] = n as! u8;
+        total += shift(data, start);
+        total += data[start+1];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""".replace("SIZE", str(size)).replace("REPEATS", str(count)).replace("START", low),
+            "while i > low { a[i] = a[i-1]; i -= 1; }",
+            "while i > low { a[i] = a[i-1]; if low >= 0 { a[low + 1..i].move_from(a[low..i - 1]); i = low; } else { i -= 1; } }")
+
+
+def left_shift(size, count, start):
+    return ("""
+fn shift(data: u8[:], at: i64) {
+    for i in at + 1..data.len { data[i - 1] = data[i]; }
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(SIZE, 7);
+    var total = 0;
+    for n in REPEATS {
+        data[LAST] = (n+1) as! u8;
+        shift(data[..], START);
+        total += data[PREVIOUS];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""".replace("SIZE", str(size)).replace("LAST", str(size - 1))
+        .replace("PREVIOUS", str(size - 2)).replace("REPEATS", str(count)).replace("START", start),
+        "for i in at + 1..data.len { data[i - 1] = data[i]; }",
+        "if at + 1 < data.len { let i = at + 1; data[i - 1] = data[i]; data[i..data.len - 1].move_from(data[i + 1..]); }")
+
+
+def indexed_conversion(size, count):
+    return ("""
+fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
+    for i in start..src.len { dst.push(src[i]); }
+}
+fn main() {
+    var dst: u16[>..] = [];
+    var src: u8[>..] = [];
+    src.resize(SIZE, 97);
+    var total = 0;
+    for n in REPEATS {
+        dst.clear();
+        dst.push(7);
+        src[INDEX] = (n + 1) as! u8;
+        widen(dst,src,1);
+        for b in dst { total += b; }
+    }
+    print(total);
+}
+""".replace("SIZE", str(size)).replace("REPEATS", str(count))
+         .replace("INDEX", "n" if count <= size else f"n%{size}"),
+         "for i in start..src.len { dst.push(src[i]); }",
+         "let base = dst.len; dst.resize(base + src.len - start, 0); "
+         "for i in start..src.len { dst[base + i - start] = src[i]; }")
+
+
+def query(first, second, result, replacement, *, suffix=False):
+    """Change the last byte, or the first byte for a suffix, on alternating calls."""
+    source = """
+import std;
+fn widen(value: u8) -> i64 { return value; }
+fn read_pair(s: const u8[:], t: const u8[:], q: u8) -> i64 {
+    let a = FIRST;
+    let b = SECOND;
+    return RESULT;
+}
+fn main() {
+    var s: u8[>..] = [];
+    var t: u8[>..] = [];
+    s.resize(65536, 97);
+    t.resize(65536, 97);
+    var total = 0;
+    for i in 96 {
+        s[EDGE] = (96+i%2) as! u8;
+        total += read_pair(s, t, 96);
+    }
+    print(total);
+}
+""".replace('FIRST', first).replace('SECOND', second).replace('RESULT', result)
+    return (source.replace('EDGE', '0' if suffix else '65535'),
+            f"let b = {second};", f"let b = {replacement};")
+
+
+def tail(guard, old, new):
+    source = """
+fn release(data: u8[>..]&) {
+    ACTION
+}
+fn main() {
+    var s: u8[>..] = [];
+    var total = 0;
+    for i in 524288 {
+        s.push(i as! u8);
+        total += s[0];
+        release(s);
+        total += s.len;
+    }
+    print(total);
+}
+"""
+    statement = f"data.{old};"
+    if guard:
+        statement = "if data.len > 0 { " + statement + " }"
+    return (source.replace("ACTION", statement), old, new)
+
+
+BOTH = "(if a { 1 } else { 0 }) + (if b { 3 } else { 0 })"
+HIT = "a + (if b { 3 } else { 0 })"
+NUMBER = "widen(a) + widen(b)"
+PAIRS = {
+    "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
+    "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
+    "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
+    "duplicate-comparison": query("compare(s,t)", "compare(s,t)", "a + b*3", "a"),
+    "duplicate-membership": query("contains(s,q)", "contains(s,q)", BOTH, "a"),
+    "reuse-membership": query("position(s,q)", "contains(s,q)", HIT, "a >= 0"),
+    "reuse-prefix": query("find(s,t)", "starts_with(s,t)", HIT, "a == 0"),
+    "reuse-suffix": query("rfind(s,t)", "ends_with(s,t)", HIT, "a >= 0 && a + t.len == s.len", suffix=True),
+    "reverse-comparison": query("compare(s,t)", "compare(t,s)", "a + b*3", "-a"),
+    "reuse-prefix-test": query("starts_with(s,t)", "find(s,t) != 0", BOTH, "!a"),
+    "reuse-byte-test": query("contains(s,q)", "position(s,q) < 0", BOTH, "!a"),
+    "repeat-trim": ("""
+import std;
+fn length(s: const u8[:]) -> i64 {
+    let clean = trim_start(trim(s));
+    return clean.len;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(12, 97);
+    var total = 0;
+    for i in 393216 {
+        data[0] = (32+i%2) as! u8;
+        total += length(data);
+    }
+    print(total);
+}
+""", "trim_start(trim(s))", "trim(s)"),
+    "guarded-pop": tail(True, "resize(data.len - 1)", "pop_n(1)"),
+    "resize-zero": tail(False, "resize(0)", "clear()"),
+    "shift-right": right_shift(131072, 64, "n * 3"),
+    "shift-right/short": right_shift(33, 262144, "31 - n%4"),
+    "shift-right/records": ("""
+struct Record { a:i64, b:i64, c:i64, d:i64, e:i64, f:i64 }
+fn shift(items:Record[>..]&, low:i64) -> i64 {
+    var i = items.len - 1;
+    while i > low { items[i] = items[i-1]; i -= 1; }
+    return i;
+}
+fn main(){
+    var data:Record[>..] = [];
+    data.resize(2048, Record {1,2,3,4,5,6});
+    var total=0;
+    for n in 1024 {
+        let start=n%32;
+        data[start].a=n;
+        total += shift(data, start);
+        total += data[start+1].a;
+    }
+    for x in data { total += x.a+x.b+x.c+x.d+x.e+x.f; }
+    print(total);
+}
+""", "while i > low { items[i] = items[i-1]; i -= 1; }",
+        "while i > low { items[i] = items[i-1]; if low >= 0 { items[low + 1..i].move_from(items[low..i - 1]); i = low; } else { i -= 1; } }"),
+    "counted-pop": ("""
+fn tail(a:u8[>..]&) {
+    for k in 4..a.len {a.pop();}
+}
+fn main(){
+    var a:u8[>..]=[];
+    var sum=0;
+    for i in 64 {
+        a.resize(65536,i as! u8);
+        tail(a);
+        sum+=a.len+a[3];
+    }
+    print(sum);
+}
+""", "for k in 4..a.len {a.pop();}", "if a.len > 4 {a.resize(4);}"),
+    "wide-byte-load": ("""
+fn word(b: const u8[:]) -> u32 {
+    if b.len < 4 { return 0; }
+    return b[0] + (b[1] as u32)*256 + (b[2] as u32)*65536 + (b[3] as u32)*16777216;
+}
+fn main() {
+    var data:u8[>..] = [];
+    data.resize(65539, 13);
+    var total:u32 = 0;
+    for k in 64 {
+        for i in 65536 {
+            data[i] = (i+k) as! u8;
+            total ^= word(data[i..]);
+        }
+    }
+    print(total);
+}
+""", "b[0] + (b[1] as u32)*256 + (b[2] as u32)*65536 + (b[3] as u32)*16777216",
+         "b[0] | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)"),
+    "invariant-value": ("""
+import std;
+fn score(s: const u8[:], t: const u8[:]) -> i64 {
+    var total = 0;
+    for i in 64 { total += find(s,t) + i; }
+    return total;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(65536, 97);
+    var total = 0;
+    for n in 4 {
+        data[65535] = (98 + n) as! u8;
+        total += score(data, "b");
+    }
+    print(total);
+}
+""", "for i in 64 { total += find(s,t) + i; }",
+         "{ let cached_query = find(s,t); for i in 64 { total += cached_query + i; } }"),
+    "invariant-guard": ("""
+import std;
+fn tally(s: const u8[:], q: u8) -> i64 {
+    var total = 0;
+    for i in 64 { if contains(s,q) { total += i; } }
+    return total;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(65536, 1);
+    var total = 0;
+    for n in 4 {
+        data[65535] = (n+1) as! u8;
+        total += tally(data, 2);
+    }
+    print(total);
+}
+""", "for i in 64 { if contains(s,q) {", "if contains(s,q) { for i in 64 {"),
+    "shift-left/offset": left_shift(131072, 64, "n * 3"),
+    "shift-left/offset-short": left_shift(33, 262144, "31 - n%4"),
+    "shift-left": ("""
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(131072, 7);
+    var total = 0;
+    for n in 64 {
+        data[131071] = (n+1) as! u8;
+        for i in 1..data.len { data[i - 1] = data[i]; }
+        total += data[131070];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""", "for i in 1..data.len { data[i - 1] = data[i]; }",
+         "if data.len > 1 { data[..data.len - 1].move_from(data[1..]); }"),
+    "prefix-test": ("""
+import std;
+fn match_at_start(s: const u8[:], t: const u8[:]) -> bool {
+    return find(s,t) == 0;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    data[262143] = 98;
+    var total = 0;
+    for i in 96 {
+        data[1] = (i%3+97) as! u8;
+        if match_at_start(data,"ab") { total += i; }
+    }
+    print(total);
+}
+""", "find(s,t) == 0", "t.len <= s.len && s[..t.len] == t"),
+    "bounded-fill": ("""
+fn main() {
+    var data: u8[..4096] = [];
+    var total = 0;
+    for round in 2048 {
+        data.clear();
+        for i in 4096 { data.push(193); }
+        total += data[round] + data.len;
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""", "for i in 4096 { data.push(193); }", "data.resize(4096, 193);"),
+    "bounded-append": ("""
+fn build(input: u8[4096], round: i64) -> i64 {
+    var data: u8[..4096] = [];
+    for c in input { data.push(c); }
+    return data.len + data[round] + data[4095];
+}
+fn main() {
+    var input: u8[4096] = [3;4096];
+    var total = 0;
+    for i in 2048 {
+        input[i] = i as! u8;
+        total += build(input,i);
+    }
+    print(total);
+}
+""", "for c in input { data.push(c); }", "data.append(input);"),
+    "bounded-truncate": ("""
+fn main() {
+    var a:u8[>..] = [];
+    var total = 0;
+    for round in 64 {
+        a.resize(131072, 1);
+        while a.len > 8 { a.pop(); }
+        total += a.len + a[7];
+    }
+    print(total);
+}
+""", "while a.len > 8 { a.pop(); }", "if a.len > 8 { a.resize(8); }"),
+    "bounded-truncate/single": ("""
+fn main() {
+    var a:u8[>..] = [];
+    a.resize(8, 1);
+    var total = 0;
+    for round in 1048576 {
+        a.push(round as! u8);
+        while a.len > 8 { a.pop(); }
+        total += a.len + a[7];
+    }
+    print(total);
+}
+""", "while a.len > 8 { a.pop(); }", "if a.len > 8 { a.resize(8); }"),
+    "drain-loop": ("""
+fn main() {
+    var a:u8[>..] = [];
+    var total = 0;
+    for round in 64 {
+        a.resize(131072, 1);
+        total += a[round];
+        while a.len > 0 { a.pop(); }
+        total += a.len;
+    }
+    print(total);
+}
+""", "while a.len > 0 { a.pop(); }", "if a.len > 0 { a.clear(); }"),
+    "remove-loop": ("""
+import std;
+import dictionary;
+fn main() {
+    var d = dictionary<i64,i64>{};
+    var total = 0;
+    for n in 32 {
+        for i in 4096 { d.insert(i,n+i); }
+        var k = 0;
+        while d.contains(k) { d.remove(k); k+=1; }
+        total += k + d.count;
+    }
+    print(total,d.count);
+}
+""", "while d.contains(k) { d.remove(k);", "loop { if !d.remove(k) { break; }"),
+    "remove-once": ("""
+import std;
+import dictionary;
+fn erase(d: dictionary<i64,i64>&, k: i64) {
+    if d.contains(k) { d.remove(k); }
+    return;
+}
+fn main() {
+    var d = dictionary<i64,i64>{};
+    var total = 0;
+    for n in 32 {
+        for i in 4096 { d.insert(i,n+i); }
+        for i in 8192 { erase(d,(31*i)%8192); }
+        total += d.count;
+    }
+    print(total,d.count);
+}
+""", "if d.contains(k) { d.remove(k); }", "d.remove(k);"),
+    "loop-membership": ("""
+import std;
+fn tally(s: const u8[:], q: u8, n: i64) -> i64 {
+    var total = 0;
+    for i in n { if contains(s,q) { total += i; } }
+    return total;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,1);
+    data[262143] = 2;
+    print(tally(data,2,64),tally(data,3,64),tally(data,2,0));
+}
+""", "for i in n { if contains(s,q) { total += i; } }",
+         "if n > 0 && contains(s,q) { for i in n { total += i; } }"),
+    "packed-bytes/big-endian": ("""
+fn encode(dst: u8[>..]&, v: i64) {
+    for k in 4 { dst.push(((v >> (24 - 8*k)) & 255) as! u8); }
+}
+fn main() {
+    var dst: u8[>..] = [];
+    for n in 1048576 { encode(dst, n * 4097); }
+    var total = 0;
+    for c, i in dst { total += c * (i % 5 + 1); }
+    print(total);
+}
+""", "for k in 4 { dst.push(((v >> (24 - 8*k)) & 255) as! u8); }",
+         "dst.append([(v>>24) as! u8,(v>>16) as! u8,(v>>8) as! u8,v as! u8]);"),
+    "dictionary-upsert": ("""
+import std;
+import dictionary;
+fn put(d: dictionary<i64,i64>&, key: i64, v: i64) {
+    if d.contains(key) { d.update(key,v) { it = v; }; } else { d.insert(key,v); }
+}
+fn main() {
+    var d = dictionary<i64,i64>{};
+    for i in 524288 { put(d,(i*17)%8192,i); }
+    print(d.count,d.get(0),d.get(1001));
+}
+""", "if d.contains(key) { d.update(key,v) { it = v; }; } else { d.insert(key,v); }",
+         "d.insert(key,v);"),
+    "indexed-conversion": indexed_conversion(131072, 48),
+    "indexed-conversion/short": indexed_conversion(21, 327680),
+    "packed-bytes": ("""
+fn main() {
+    var dst: u8[>..] = [];
+    for n in 1048576 {
+        for i in 4 { dst.push((n >> (8*i)) as! u8); }
+    }
+    var total = 0;
+    for c in dst { total += c; }
+    print(total);
+}
+""", "for i in 4 { dst.push((n >> (8*i)) as! u8); }",
+         "dst.append([n as! u8,(n>>8) as! u8,(n>>16) as! u8,(n>>24) as! u8]);"),
+    "byte-pushes": ("""
+fn encode(dst: u8[>..]&, v: u32) {
+    dst.push(v as! u8);
+    dst.push((v >> 8) as! u8);
+    dst.push((v >> 16) as! u8);
+    dst.push((v >> 24) as! u8);
+}
+fn main() {
+    var dst: u8[>..] = [];
+    for n in 1048576 { encode(dst, (n * 4097) as! u32); }
+    var total = 0;
+    for c in dst { total += c; }
+    print(total, dst.len);
+}
+""", """dst.push(v as! u8);
+    dst.push((v >> 8) as! u8);
+    dst.push((v >> 16) as! u8);
+    dst.push((v >> 24) as! u8);""",
+         "dst.append([v as! u8,(v>>8) as! u8,(v>>16) as! u8,(v>>24) as! u8]);"),
+    "first-byte-test": ("""
+import std;
+fn check(s: const u8[:], q: u8) -> bool {
+    let hit = position(s, q) == 0;
+    return hit;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,1);
+    data[262143] = 2;
+    var n = 0;
+    for i in 96 {
+        data[0] = (i % 3) as! u8;
+        if check(data,2) { n += i; }
+    }
+    print(n,check("",2));
+}
+""", "let hit = position(s, q) == 0;", "let hit = s.len > 0 && s[0] == q;"),
+    "reuse-search-hit": ("""
+import std;
+fn scan(s: const u8[:], t: const u8[:]) -> i64 {
+    let first = find(s,t);
+    let known = first >= 0;
+    let hit = rfind(s,t) >= 0;
+    return if hit && known { first } else { -1 };
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    var total = 0;
+    for i in 48 {
+        data[i] = 98;
+        total += scan(data,"no");
+        total += scan(data,"ba");
+    }
+    print(total);
+}
+""", "let hit = rfind(s,t) >= 0;", "let hit = first >= 0;"),
+    "duplicate-scan": ("""
+import std;
+fn scan(s: const u8[:], t: const u8[:]) -> i64 {
+    let first = find(s,t);
+    let same = find(s,t);
+    return first + same;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    var total = 0;
+    for i in 48 {
+        data[i] = 98;
+        total += scan(data,"no");
+    }
+    print(total);
+}
+""", "let same = find(s,t);", "let same = first;"),
+    "sort-extremum": ("""
+import std;
+fn highest(src: u32[>..]&) -> u32 {
+    var a = copy(src);
+    sort(a);
+    let hi = a[a.len - 1];
+    return hi;
+}
+fn main() {
+    var src: u32[>..] = [];
+    var state: u32 = 1234567;
+    for i in 65536 {
+        state = state * 1664525 + 1013904223;
+        src.push(state);
+    }
+    var sum: u64 = 0;
+    for i in 8 {
+        src[i] = i as! u32;
+        sum += highest(src);
+    }
+    print(sum);
+}
+""", "var a = copy(src);\n    sort(a);\n    let hi = a[a.len - 1];", "let hi = max(src);"),
+    "fill-loop": ("""
+fn fill_pixels(dst: u8[>..]&) {
+    for i in 1440000 { dst.push(255); }
+}
+fn main() {
+    var pixels: u8[>..] = [];
+    var total = 0;
+    for frame in 8 {
+        pixels.clear();
+        pixels.push(frame as! u8);
+        fill_pixels(pixels);
+        total += pixels.len + pixels[0] + pixels[frame + 1] + pixels[1440000];
+    }
+    for x in pixels { total += x; }
+    print(total);
+}
+""", "for i in 1440000 { dst.push(255); }", "dst.resize(dst.len + 1440000, 255);"),
+    "indexed-append": ("""
+fn extend(dst: u8[>..]&, src: const u8[:]) {
+    for i in src.len { dst.push(src[i]); }
+}
+fn main() {
+    var src: u8[>..] = [];
+    src.resize(262144, 9);
+    var dst: u8[>..] = [];
+    var total = 0;
+    for k in 24 {
+        dst.clear();
+        src[k] = k as! u8;
+        extend(dst, src);
+        total += dst.len + dst[k];
+    }
+    for x in dst { total += x; }
+    print(total);
+}
+""", "for i in src.len { dst.push(src[i]); }", "dst.append(src);"),
+}
+
+
+def run(args, ok=(0,)):
+    r = subprocess.run(args, capture_output=True, timeout=180, env=ENV)
+    if r.returncode not in ok:
+        raise RuntimeError(args, r.returncode, r.stdout[:500], r.stderr[:500])
+    return r.stdout, r.stderr
+
+
+def compile_one(path, source, opt, rule, expected=None):
+    src = path.with_suffix(".goose")
+    wasm = path.with_suffix(".wasm")
+    elf = path.with_suffix(".elf")
+    src.write_bytes(source)
+    raw, errors = run([TOOL, "lint", "--advice", "--json", src], (0, 1))
+    rows = json.loads(raw)
+    assert not errors and [r["rule"] for r in rows] == ([rule] if rule else []), rows
+    if rows and rows[0]["severity"] == "warning":
+        assert "fix" in rows[0], (rule, "benchmark requires an actual CLI edit")
+        change = rows[0]["fix"]
+        lo, hi = change["range"]["start"], change["range"]["end"]
+        lines = source.splitlines(keepends=True)
+        assert lo["line"] == hi["line"]
+        line = lines[lo["line"]]
+        lines[lo["line"]] = line[:lo["character"]] + change["newText"].encode() + line[hi["character"]:]
+        assert b"".join(lines) == expected, (rule, "measured rewrite differs from the CLI")
+    run([GOOSEW, src, "--target", "wasm-direct", "--wasm-bundled-host",
+         "--wasm-names", opt, "-o", wasm])
+    run([WTIME, wasm, "--backend", "x64", "-o", elf])
+    if WAT:
+        wat = run([WAT, "--enable-all", wasm])[0]
+        print(path.name, opt, "loop/copy/fill", len(re.findall(rb"\bloop\s+;;", wat)),
+              wat.count(b"memory.copy"), wat.count(b"memory.fill"))
+    return elf
+
+
+def compare(pair):
+    times = [[], []]
+    wanted = None
+    for i in range(10):
+        for j in (i % 2, 1 - i % 2):
+            start = time.perf_counter_ns()
+            result = run([pair[j]])
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            if wanted is None:
+                wanted = result
+            assert wanted[0] and not wanted[1] and result == wanted, (wanted, result)
+            if i:
+                times[j].append(elapsed)
+    print("stdout", wanted[0].strip(), "median ms (9 alternating pairs, including start)",
+          [round(statistics.median(t), 3) for t in times], flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    rules = {key.partition("/")[0] for key in PAIRS}
+    parser.add_argument("workload", nargs="?", choices=sorted(PAIRS.keys() | rules))
+    selected = parser.parse_args().workload
+    with tempfile.TemporaryDirectory(dir="build") as directory:
+        root = Path(directory).resolve()
+        for label, (source, old, new) in PAIRS.items():
+            rule = label.partition("/")[0]
+            if selected and selected not in (label, rule):
+                continue
+            assert source.count(old) == 1
+            for opt in ("-O0", "-O2"):
+                print(label, opt, flush=True)
+                replacement = source.replace(old, new).encode()
+                compare([compile_one(root / "before", source.encode(), opt, rule, replacement),
+                         compile_one(root / "after", replacement, opt, None)])
+
+
+if __name__ == "__main__":
+    main()

@@ -19,8 +19,9 @@ if [ "${1-}" = debug ]; then
     [ -x "$build/debug.elf" ] || { echo 'Run ./build.sh --debug first' >&2; exit 2; }
     exec bash "$root/debug/interactive.sh" "$build/debug.elf" "$@"
 fi
-if [ "${1-}" = lsp ]; then
+if [ "${1-}" = lsp ] || [ "${1-}" = lint ]; then
+    command=$1
     shift
-    set -- lsp --stdlib "$build/stdlib" "$@"
+    set -- "$command" --stdlib "$build/stdlib" "$@"
 fi
 exec "$build/goose-tools.elf" --allow-files / --allow-env PWD -- "$@"

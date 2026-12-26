@@ -2,6 +2,7 @@
 import std;
 import os;
 import lsp.documents;
+import lsp.text;
 import frontend.model;
 import frontend.sources;
 import frontend.checker;
@@ -9,46 +10,90 @@ import frontend.checker;
 // The front end declares these in its driver, which this program leaves out.
 // They fetch `import ... from "host/repo@ref"` packages with git: a server
 // answers from what is on the disk, so here the fetch fails.
-fn driver_is_windows() -> bool { return false; }
-fn driver_quote(out: u8[>..]&, value: const u8[:], win: bool = false) { out.append(value); }
-fn driver_exec(command: u8[>..]&, win: bool = false) -> i64 { return 1; }
+fn driver_is_windows() -> bool {
+    return false;
+}
+
+fn driver_quote(
+    out: u8[>..]&,
+    value: const u8[:],
+    win: bool = false
+) {
+    out.append(value);
+}
+
+fn driver_exec(command: u8[>..]&, win: bool = false) -> i64 {
+    return 1;
+}
 
 // Where the standard library is.
 var standard_library: u8[>..] = [];
 
 fn clear_program(p: Program&) {
-    p.text.clear(); p.messages.clear(); p.sources.clear();
-    p.tokens.clear(); p.nodes.clear(); p.types.clear();
-    p.node_extra_slots.clear(); p.node_extra_direct.clear(); p.node_extras.clear();
+    p.text.clear();
+    p.messages.clear();
+    p.sources.clear();
+    p.tokens.clear();
+    p.nodes.clear();
+    p.types.clear();
+    p.node_extra_slots.clear();
+    p.node_extra_direct.clear();
+    p.node_extras.clear();
     p.node_extra_neg = 0;
-    p.token_columns.clear(); p.symbols.clear();
+    p.token_columns.clear();
+    p.symbols.clear();
     diagnostic_index_reset(p.diag_index);
-    p.diagnostics.clear(); p.warnings.clear();
-    p.type_properties.clear(); p.builtin_symbols.clear();
-    p.type_buckets.clear(); p.type_links.clear(); p.type_indexed = 0;
-    p.type_scan_marks.clear(); p.type_scan_stamp = 0; p.type_holds.clear(); p.enum_fixed_cache.clear();
-    p.inline_sites.clear(); p.instantiation_stack.clear(); p.instantiation_depth = 0;
-    p.region_profile.clear(); ident_pool_reset(p.idents); p.ident_count = 0;
-    p.cache_probes.clear(); p.cache_probe_text.clear();
-    p.entry = -1; p.first_decl_source = -1;
-    p.saw_inline_checkfree = false; p.has_checked_checkfree = false;
-    p.any_linear_type = false; p.has_expansion_bindings = false;
-    p.has_optional_operand = false; p.has_unsafe_ref_cast = false; p.unsafe_ref_cast_exact = true;
+    p.diagnostics.clear();
+    p.warnings.clear();
+    p.type_properties.clear();
+    p.builtin_symbols.clear();
+    p.type_buckets.clear();
+    p.type_links.clear();
+    p.type_indexed = 0;
+    p.type_scan_marks.clear();
+    p.type_scan_stamp = 0;
+    p.type_holds.clear();
+    p.enum_fixed_cache.clear();
+    p.inline_sites.clear();
+    p.instantiation_stack.clear();
+    p.instantiation_depth = 0;
+    p.region_profile.clear();
+    ident_pool_reset(p.idents);
+    p.ident_count = 0;
+    p.cache_probes.clear();
+    p.cache_probe_text.clear();
+    p.entry = -1;
+    p.first_decl_source = -1;
+    p.saw_inline_checkfree = false;
+    p.has_checked_checkfree = false;
+    p.any_linear_type = false;
+    p.has_expansion_bindings = false;
+    p.has_optional_operand = false;
+    p.has_unsafe_ref_cast = false;
+    p.unsafe_ref_cast_exact = true;
     coro_reset(p.coro);
 }
 
 // What checking a program's lifetimes needs from checking its types.
 root struct Scopes {
-    parents:   i64[>..] = [],
-    depths:    i64[>..] = [],
+    parents: i64[>..] = [],
+    depths: i64[>..] = [],
     functions: i64[>..] = [],
-    pools:     i64[>..] = [],
-    due:       bool     = false,     // The types are fine, the lifetimes unchecked.
+    pools: i64[>..] = [],
+    // The CLI can retain a conservative veto per function node. Empty in
+    // the editor. Absence of a recorded effect does not establish purity.
+    effects: bool[>..] = [],
+    due: bool = false, // The types are fine, the lifetimes unchecked.
 }
 
 // Loads the program of `root` and checks its types. What it finds is in `p`.
 // False where a file is missing or does not parse, and nothing was checked.
-fn analyze(p: Program&, root: const u8[:], scopes: Scopes&) -> bool {
+fn analyze(
+    p: Program&,
+    root: const u8[:],
+    scopes: Scopes&,
+    retain_effects: bool = false
+) -> bool {
     clear_program(p);
     p.check_only = true;
     initialize_types(p);
@@ -60,8 +105,34 @@ fn analyze(p: Program&, root: const u8[:], scopes: Scopes&) -> bool {
     scopes.depths.clear();
     scopes.functions.clear();
     scopes.pools.clear();
-    let whole = check_program_types(p, false, scopes.parents, scopes.depths, scopes.functions, scopes.pools);
+    var checker = Checker {};
+    let whole = check_program_types_into(
+        p,
+        checker,
+        false,
+        scopes.parents,
+        scopes.depths,
+        scopes.functions,
+        scopes.pools
+    );
     scopes.due = whole && p.diagnostics.len == 0;
+    if retain_effects && scopes.due {
+        scopes.effects.clear();
+        scopes.effects.resize(p.nodes.len, false);
+        // Keep all entries, including root mutations that are only
+        // propagated between callers in goosew's watch mode.
+        for effect in checker.effects {
+            if effect.function_node >= 0 &&
+                effect.function_node < scopes.effects.len {
+                scopes.effects[effect.function_node] = true;
+            }
+        }
+        for head, id in checker.linear_effect_heads {
+            if head >= 0 && id < scopes.effects.len {
+                scopes.effects[id] = true;
+            }
+        }
+    }
     return true;
 }
 
@@ -71,14 +142,51 @@ fn analyze_lifetimes(p: Program&, scopes: Scopes&) {
     if !scopes.due { return; }
     scopes.due = false;
     // Copies, because the lifetime checker cannot tell these from p's arrays.
-    var parents:   i64[>..] = [];
-    var depths:    i64[>..] = [];
+    var parents: i64[>..] = [];
+    var depths: i64[>..] = [];
     var functions: i64[>..] = [];
-    var pools:     i64[>..] = [];
+    var pools: i64[>..] = [];
     parents.append(scopes.parents);
     depths.append(scopes.depths);
     functions.append(scopes.functions);
     pools.append(scopes.pools);
-    check_lifetimes(p, parents, depths, functions, pools);
-    if p.diagnostics.len == 0 { check_validate_thread_globals(p); }
+    check_lifetimes(
+        p,
+        parents,
+        depths,
+        functions,
+        pools
+    );
+    if p.diagnostics.len == 0 {
+        check_validate_thread_globals(p);
+    }
+}
+
+// The pinned front end gives warnings text but no rule codes. Keep lint
+// and the editor's quick fixes in agreement about which ones these are.
+fn is_redundant_cast(message: const u8[:]) -> bool {
+    return starts_with(message, "redundant `as");
+}
+
+fn is_redundant_reference(message: const u8[:]) -> bool {
+    return starts_with(message, "redundant &");
+}
+
+// From program offsets to the source file's half-open byte range.
+fn diagnostic_span(
+    text: const u8[:],
+    base: i64,
+    d: Diagnostic
+) -> i64, i64 {
+    var start = d.start - base;
+    var end = d.end - base;
+    // One about code the compiler wrote itself has only a line.
+    if start < 0 || start > text.len {
+        start = min(line_start(text, d.line - 1) + max(d.column - 1, 0), text.len);
+        end = start;
+    }
+    if end <= start && start < text.len && text[start] != '\n' {
+        end = start + char_bytes(text[start]);
+    }
+    return start, end;
 }

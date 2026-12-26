@@ -4,7 +4,9 @@ import version;
 import lsp.main;
 
 const USAGE: const u8[:] = """
-    usage: goose-tools fmt [--check | --verify] [path...]
+    usage: goose-tools fmt [--check | --diff | --verify] [path...]
+           goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
+           goose-tools lint [--json] (--list-rules | --explain RULE)
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version
@@ -15,12 +17,27 @@ const USAGE: const u8[:] = """
 
 fn tools_main() -> i64 {
     let a = args();
-    if a.len < 2 { write_stderr(USAGE); return 2; }
+    if a.len < 2 {
+        write_stderr(USAGE);
+        return 2;
+    }
     let command = a[1];
-    if command == "fmt" || command == "format" { return fmt_main(a[2..]); }
-    if command == "lsp" { return lsp_main(a[2..]); }
-    if command == "--version" { write_stdout("goose-tools "); write_stdout(VERSION); write_stdout("\n"); return 0; }
-    if command == "--help" || command == "help" { write_stdout(USAGE); return 0; }
+    if command == "fmt" || command == "format" {
+        return fmt_main(a[2..]);
+    }
+    if command == "lsp" || command == "lint" {
+        return checker_main(a[2..], command == "lint");
+    }
+    if command == "--version" {
+        write_stdout("goose-tools ");
+        write_stdout(VERSION);
+        write_stdout("\n");
+        return 0;
+    }
+    if command == "--help" || command == "help" {
+        write_stdout(USAGE);
+        return 0;
+    }
     write_stderr("goose-tools: unknown command ");
     write_stderr(command);
     write_stderr("\n");
@@ -31,5 +48,7 @@ fn tools_main() -> i64 {
 fn main() {
     let code = tools_main();
     flush_stdout();
-    if code != 0 { exit(code); }
+    if code != 0 {
+        exit(code);
+    }
 }
