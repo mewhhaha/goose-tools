@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (26, 90, 26, 66))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (27, 90, 27, 73))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -691,6 +691,36 @@ class Performance(unittest.TestCase):
         self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
+    def test_head_queries(self):
+        path = COSTS.with_name("heads.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual(rows, self.rows(path, 1, "--advice"))
+        prefix, byte = "prefix-test", "first-byte-test"
+        self.assertEqual([r["rule"] for r in rows], [prefix, byte, prefix, byte, prefix, prefix, byte])
+        for r in rows:
+            text = before[slice(*span(before, r["range"]))].decode()
+            self.assertEqual(r["range"], r["fix"]["range"])
+            self.assertEqual(r["fix"]["newText"], {
+                "position(s, q) == 0": "s.len > 0 && s[0] == q",
+                "position(s, q) != 0": "s.len == 0 || s[0] != q",
+                "find(s, t) == 0": "t.len <= s.len && s[..t.len] == t",
+                "find(s, t) != 0": "t.len > s.len || s[..t.len] != t",
+            }[text])
+        self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
+
+    def test_head_limits(self):
+        for test in ["rfind(s,t)==0", "rfind(s,t)!=0", "position(s,q)==1", "find(s,t)>0",
+                     "find(s,t)==0 || q==2", "q==2 && position(s,q)!=0",
+                     "find(s, /*keep*/ t)==0", "find(s,t)\n!=0", "find(s[..],t)==0",
+                     "0==position(s,q)", "find(s,t)==q as! i64", "find(s,t)==(0)"]:
+            with self.subTest(test=test):
+                self.entry.write_text("import std;fn f(s:const u8[:],t:const u8[:],q:u8)->bool{return " +
+                                      test + ';}fn main(){print(f("aba","a",1));}')
+                self.assertEqual(self.rows(self.entry, 0, "--performance-only"), [])
+                self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--performance-only", "--advice")))
+
     def test_search_predicate_matrix(self):
         # Opposite directions have the same hit set, not the same index.
         # Check both polarities of sentinel tests and reject near misses.
@@ -704,6 +734,12 @@ class Performance(unittest.TestCase):
                     i = len(body)
                     body.append(f"let a{i} = {left}(s,t) {a}; let b{i} = {right}(s,t) {b}; print(a{i}, b{i});")
                     if b in other:
+                        if right == "find" and b in ("== 0", "!= 0"):
+                            # This independent test uses only the first position.
+                            # No result from the preceding reverse search can help.
+                            text = ("t.len <= s.len && s[..t.len] == t" if b == "== 0"
+                                    else "t.len > s.len || s[..t.len] != t")
+                            expected.append((i + 1, text))
                         continue
                     negate = a and ((a in hit) != (b in hit))
                     expected.append((i + 1, ("!" if negate else "") + f"a{i}"))
@@ -711,7 +747,8 @@ class Performance(unittest.TestCase):
                               "\n".join(body) + '\n} fn main(){f("aba","a");}')
         rows = self.rows(self.entry, 1)
         self.assertEqual([(r["range"]["start"]["line"], r["fix"]["newText"]) for r in rows], expected)
-        self.assertEqual(set(r["rule"] for r in rows), {"reuse-search-hit"})
+        self.assertEqual(set(r["rule"] for r in rows), {"reuse-search-hit", "prefix-test"})
+        self.assertEqual(sum(r["rule"] == "prefix-test" for r in rows), 14)
         self.entry.write_bytes(edit(self.entry.read_bytes(), [r["fix"] for r in rows]))
         self.assertEqual(self.rows(self.entry, 0), [])
 

@@ -13,7 +13,7 @@ from test_performance import COSTS, edit
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
          "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
-         "cursor": 5, "tails": 1, "shifts": 6}
+         "cursor": 5, "tails": 1, "shifts": 6, "heads": 7}
 
 
 def fix_rows(path):
@@ -91,7 +91,7 @@ fn main() {
     }
 }
 """
-        for name in ("relations", "searches", "hoist"):
+        for name in ("relations", "searches", "hoist", "heads"):
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)

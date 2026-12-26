@@ -9,6 +9,7 @@ import performance.dictionaries;
 import performance.removal;
 import performance.passes;
 import performance.queries;
+import performance.heads;
 import performance.reuse;
 
 // Source bytes can be program data. source_embed_file leaves a T_STRLIT
@@ -166,6 +167,14 @@ fn performance_checks(
                     dict >= 0 &&
                     perf_std(p, dict, id) == "remove") {
                 possible = true;
+            } else if lib >= 0 &&
+                n.kind == N_BINARY &&
+                n.left >= 0 &&
+                p.nodes[n.left].kind == N_CALL &&
+                perf_number(p, n.right, 0) &&
+                (n.integer == T_EQ || n.integer == T_NEQ) {
+                let name = perf_std(p, lib, n.left);
+                possible = name == "find" || name == "position";
             } else if n.kind == N_CALL &&
                 n.first >= 0 &&
                 p.nodes[n.first].kind == N_CALL {
@@ -186,7 +195,8 @@ fn performance_checks(
                 let q = perf_plain_let(p, n);
                 if q.call >= 0 {
                     let name = perf_std(p, lib, q.call);
-                    possible = perf_query_name(name) && (q.test == 0 || name == "position");
+                    possible = perf_query_name(name) &&
+                        (q.test == 0 || name == "position" || name == "find");
                 }
             }
         }
@@ -465,13 +475,16 @@ fn performance_checks(
                             rows
                         );
                     }
-                } else if advice && n.kind == N_BINARY {
+                } else if lib >= 0 && n.kind == N_BINARY && (advice || single_thread) {
                     perf_prefix(
                         p,
                         scopes,
                         lib,
                         owner,
-                        n,
+                        step,
+                        seen,
+                        single_thread,
+                        advice,
                         rows
                     );
                 }

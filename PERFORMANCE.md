@@ -11,7 +11,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 26 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 27 warnings below affect the exit
 status. The 90 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -40,7 +40,8 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. |
 | `reuse-byte-test` | Equivalent byte membership tests, or two first-byte predicates | Reuse the boolean with the correct polarity. |
 | `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
-| `first-byte-test` | An inferred binding tests byte `position` for equality or inequality with zero | Guard the empty slice and compare one byte. |
+| `first-byte-test` | Byte `position` is tested for equality or inequality with zero | Guard the empty slice and compare one byte. |
+| `prefix-test` | A byte `find` result is compared with zero. | Compare one prefix after checking the length. |
 | `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. |
 | `remove-once` | The only operation after `contains(k)` removes the same integer key using the same read-only probe. | Drop the membership guard. |
 | `remove-loop` | Membership controls removal of the same integer key followed by a unit key step. | Break on a failed remove. |
@@ -70,7 +71,7 @@ for performance results without unrelated compiler warnings.
 
 ### Why the query edits are narrow
 
-1. **Binding and scope.** Each candidate is an inferred immutable declaration in a live block.
+1. **Binding and scope.** Each reuse candidate is an inferred immutable declaration in a live block.
    Its arguments resolve to immutable byte parameters in that function. Reuse requires identical
    symbols, or the exact reversed pair for the comparison rule. The pass looks back at most eight
    declarations. It can cross other approved queries and simple immutable scalar bindings such as
@@ -101,6 +102,13 @@ for performance results without unrelated compiler warnings.
    search direction. A single-byte offset-zero test becomes `s.len > 0 && s[0] == q`, or
    `s.len == 0 || s[0] != q` for inequality. Short circuiting protects the empty slice. The direct
    edit requires immutable `const u8[:]` and `u8` parameters and introduces no function lookup.
+6. **Direct tests.** The whole initializer of an inferred `let`, the full condition of `if` or
+   `while` and an explicit, single-value `return` can use the guarded byte test. For a byte slice
+   needle, `find(s, t) == 0` becomes `t.len <= s.len && s[..t.len] == t`. The empty needle matches,
+   and an overlong needle never reaches the slice. Inequality uses the short-circuit complement.
+   The compiler synthesizes byte equality and no `starts_with` lookup is introduced. These edits
+   do not extend to `rfind`. Nested conditions, comments inside the expression and call arguments
+   are left alone or get separate advice.
 
 These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is

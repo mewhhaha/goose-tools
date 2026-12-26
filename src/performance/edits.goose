@@ -83,6 +83,25 @@ fn perf_replacement(
         );
         return;
     }
+    if row.rule == "prefix-test" {
+        let test = p.nodes[row.expression];
+        let first = p.nodes[p.nodes[test.left].first];
+        let sub = token_text(p, p.nodes[first.next].token);
+        let positive = test.integer == T_EQ;
+        format(
+            out,
+            sub,
+            if positive { ".len <= " } else { ".len > " },
+            name,
+            if positive { ".len && " } else { ".len || " },
+            name,
+            "[..",
+            sub,
+            if positive { ".len] == " } else { ".len] != " },
+            sub
+        );
+        return;
+    }
     if row.rule == "first-byte-test" {
         let test = p.nodes[row.expression];
         let first = p.nodes[p.nodes[test.left].first];

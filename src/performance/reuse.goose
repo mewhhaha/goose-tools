@@ -1,6 +1,7 @@
 // Scalar facts and replacements for the pinned byte queries. No expression
 // is moved across a branch or evaluated earlier than it was in the input.
 import performance.queries;
+import performance.heads;
 import performance.flow;
 
 // Only accept checked, inferred single-name declarations. Neither a type
@@ -19,46 +20,12 @@ fn perf_let(p: const Program&, n: Node) -> bool {
         !token_is(p, n.token, "_");
 }
 
-// A fact belongs to one contiguous stretch of the same block. The test
-// codes distinguish an index, a membership predicate and an offset-zero
-// predicate. Negative predicates invert their corresponding result.
-let PERF_HIT: i64 = 1;
-let PERF_HEAD: i64 = 2;
-
 struct PerfQuery {
     call: i64 = -1,
     binding: i64 = -1,
     name: const u8[:] = "",
     test: i64 = 0,
     last: i64 = -1,
-}
-
-fn perf_index_test(p: const Program&, n: Node) -> i64 {
-    if n.kind != N_BINARY ||
-        n.type_id != TYPE_BOOL ||
-        n.left < 0 ||
-        p.nodes[n.left].type_id != TYPE_I64 ||
-        n.right < 0 ||
-        p.nodes[n.right].type_id != TYPE_I64 ||
-        (n.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != (F_CHECKED | F_REACHABLE) {
-        return 0;
-    }
-    let rhs = p.nodes[n.right];
-    if rhs.kind == N_INTEGER && rhs.integer == 0 {
-        if n.integer == T_GTEQ { return PERF_HIT; }
-        if n.integer == T_LT { return -PERF_HIT; }
-        if n.integer == T_EQ { return PERF_HEAD; }
-        if n.integer == T_NEQ { return -PERF_HEAD; }
-    }
-    if rhs.kind == N_UNARY &&
-        rhs.integer == T_MINUS &&
-        rhs.left >= 0 &&
-        p.nodes[rhs.left].kind == N_INTEGER &&
-        p.nodes[rhs.left].integer == 1 {
-        if n.integer == T_NEQ || n.integer == T_GT { return PERF_HIT; }
-        if n.integer == T_EQ || n.integer == T_LTEQ { return -PERF_HIT; }
-    }
-    return 0;
 }
 
 // Verify the exact span against checker tokens, including both arguments
@@ -397,21 +364,12 @@ fn perf_bindings(
             }
         }
         if q.test != 0 && q.name.len > 0 {
-            if rows.len == count &&
-                q.name == "position" &&
-                (q.test == PERF_HEAD ||
-                    q.test == -PERF_HEAD) {
-                let b = p.nodes[q.call];
-                perf_note(
+            if rows.len == count && (q.test == PERF_HEAD || q.test == -PERF_HEAD) {
+                perf_head_note(
                     p,
-                    rows,
-                    b.token,
-                    "first-byte-test",
-                    "position can visit every byte even though only offset zero is tested. Check the length and compare just the first byte on a nonempty slice.",
-                    false,
-                    p.nodes[b.first].token,
-                    q.last,
-                    n.right
+                    q.name,
+                    n.right,
+                    rows
                 );
             }
             if rows.len > count {
