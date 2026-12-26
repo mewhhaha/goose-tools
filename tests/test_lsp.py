@@ -271,13 +271,23 @@ class Server(unittest.TestCase):
                      ("push", "function", "defaultLibrary"), ("s", "variable", "declaration", "readonly"), ("match", "keyword"), ("3", "number")]:
             self.assertIn(want, words)
         c.edit(self.main, "/* two\nlines */\n" + MAIN.replace("x: 1", "x: 12345"))
-        change = c.ask("textDocument/semanticTokens/full/delta", {**document, "previousResultId": first["resultId"]})
         data = list(first["data"])
-        for e in change["edits"]:
-            data[e["start"]:e["start"] + e["deleteCount"]] = e["data"]
+
+        def apply_delta(previous):
+            change = c.ask("textDocument/semanticTokens/full/delta", {**document, "previousResultId": previous})
+            for e in change["edits"]:
+                data[e["start"]:e["start"] + e["deleteCount"]] = e["data"]
+            return change["resultId"]
+
+        early = apply_delta(first["resultId"])
         words = self.colours(self.main, data)
         self.assertEqual(words[:3], [("/* two", "comment"), ("lines */", "comment"), ("import", "keyword")])
         self.assertIn(("12345", "number"), words)
+        # A check may finish between requests. Apply the server's refresh
+        # before comparing incremental and full results for the checked text.
+        c.settle()
+        apply_delta(early)
+        self.assertIn(("circle", "enumMember", "declaration"), self.colours(self.main, data))
         self.assertEqual(data, c.ask("textDocument/semanticTokens/full", document)["data"])
 
     def test_inlay_hints(self):
