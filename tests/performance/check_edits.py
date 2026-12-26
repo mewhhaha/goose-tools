@@ -11,10 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_performance import COSTS, edit
 
 
-def fixes(path):
+EDITS = {"costs": 3, "queries": 8, "relations": 4, "searches": 12}
+
+
+def fix_rows(path):
     out, err = run([TOOL, "lint", "--json", path], (0, 1))
     assert not err
-    return [r["fix"] for r in json.loads(out) if "fix" in r]
+    return [r for r in json.loads(out) if "fix" in r]
+
+
+def fixes(path):
+    return [r["fix"] for r in fix_rows(path)]
 
 
 def execute(path, opt):
@@ -54,7 +61,7 @@ def check(path, label, src, count, trap):
 def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         path = Path(directory).resolve() / "case.goose"
-        for name, count in (("costs", 3), ("queries", 8), ("relations", 4), ("searches", 12)):
+        for name, count in EDITS.items():
             check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
         # Every pair of zero/one byte sequences through length four,
         # with both values and a third absent needle. Reuse the same
@@ -81,7 +88,8 @@ fn main() {
     }
 }
 """
-        for name, count in (("relations", 4), ("searches", 12)):
+        for name in ("relations", "searches"):
+            count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)
         for fn in ("min", "max"):

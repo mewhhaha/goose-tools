@@ -259,6 +259,9 @@ python3 -B tests/test_performance.py
 python3 -B tests/performance/measure_lint.py --rounds 9 tests/performance/costs.goose
 # With goosew and wtime-aot on PATH, or set GOOSEW and WTIME_AOT
 python3 -B tests/performance/measure.py
+# Optional, with WABT 1.0.39 on PATH or WASM2WAT and WAT2WASM set
+python3 -B tests/performance/measure_work.py first-byte-test reuse-search-hit
+python3 -B tests/performance/measure_work.py >build/work.jsonl
 ```
 
 Repeat the build and tests with `GOOSE_OPT=-O0`. The extra build step applies every emitted edit
@@ -268,3 +271,11 @@ levels. Set `WASM2WAT` to a compatible executable to also record structural evid
 compare finite inputs. Passing them cannot prove a manual rewrite safe for other callers.
 The timing scripts report matched process timings, including startup. `measure_lint.py` accepts
 `--baseline path/to/previous/bin/goose-tools`. Use the same input paths for both versions.
+
+`measure_work.py` compares the original and changed programs on the same fixtures, then adds
+counters to the already optimized Wasm. It checks that instrumentation preserves the original
+output and snapshots the counters before reporting. Each JSON line records a sample, rule,
+profile and both sets of counts. The script requires fewer executed byte loads for each automatic
+edit on these inputs. For manual alternatives it requires a decrease in at least one tracked
+operation. Read the increases too. For example, growth checks may fall while initialization
+stores rise. Use the uninstrumented timing script for wall time.
