@@ -1,69 +1,251 @@
-# Performance checks
+# Performance checks for Goose
 
-Run `bin/goose-tools lint --json --advice entry.goose`. The command checks one program without executing it.
-The checker supplies the types, symbols, specialized callees, scope owners, linearity and reachability flags.
-A program with errors gets no performance findings. The additional rules are separate from the compiler's
-existing correctness and style messages.
+`goose-tools lint` checks an entry file and its imports with Goose’s own front end. It reads files
+without executing the program, fetching packages or changing source. These checks are CLI-only.
+
+```sh
+./build.sh
+bin/goose-tools lint --json tests/performance/relations.goose    # four warnings, exit 1
+bin/goose-tools lint --advice tests/performance/buffers.goose    # suggestions, exit 0
+bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
+```
+
+The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
+A type or lifetime error suppresses the performance pass. The 11 warnings below affect the exit
+status. The 83 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+not affect the exit status. Each message identifies the work visible at the site, if it executes.
+Profile a representative input before adopting an alternative.
 
 ## Default warnings
 
-| ID | Required evidence | Action |
+| Rule | Checked evidence | Replacement or action |
 | --- | --- | --- |
-| `duplicate-scan` | Adjacent inferred immutable i64 bindings call the same specialization of find, rfind or position with identical byte parameters. | Reuse the first result. JSON includes a replacement for the second call. |
-| `repeat-trim` | A trim of a parameter already checked the same boundary or both boundaries. The views have identical types. | Keep just the inner call. Review manually. |
+| `duplicate-scan` | Same byte `find`, `rfind` or `position` twice | Reuse the first index, including the missing sentinel. |
+| `duplicate-boundary` | Same `starts_with` or `ends_with` twice | Reuse the first boolean. |
+| `duplicate-reduction` | Same byte `sum`, `min` or `max` twice | Reuse the first byte. |
+| `duplicate-hash` | Same byte-slice `hash` twice | Reuse the first u64. |
+| `duplicate-comparison` | Same lexicographic byte comparison twice | Reuse the first i64. |
+| `duplicate-membership` | Same byte `contains` twice | Reuse the first boolean. |
+| `reuse-membership` | `position(s,q)` then `contains(s,q)` | Test `index >= 0`. |
+| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` | Test `first == 0`. |
+| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` | Test `last >= 0 && last + t.len == s.len`. |
+| `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. |
+| `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. Manual review only. |
 
-For example, in a function taking `s: const u8[:]` and `t: const u8[:]`, the second initializer below can be
-replaced with `first`.
+For example, with `s` and `t` both `const u8[:]`, the second initializer has a JSON `fix` with
+`newText` equal to `first == 0`.
 
 ```goose
 let first = find(s, t);
-let again = find(s, t);
+let prefix = starts_with(s, t);
 ```
 
-**Why this edit is narrow.** Both callees must resolve to the identical standard-library symbol. The build
-pins the reference library by SHA-256 and the loaded library must match byte for byte. These three bodies
-read bytes using primitive operations and return i64. The arguments are names of the same immutable parameters
-of this function, either const byte slices or a byte needle for position. No owners, callbacks, conversions
-or implicit element overloads are involved. Read-only aliases may overlap. The only intervening operation
-binds a fresh scalar. No writes to the input can occur between these reads in ordinary single-threaded Goose.
-The original first search remains, including its bounds and arithmetic checks. If it returns, the same
-deterministic search over unchanged input has the same result. No evaluation moves across a branch or loop.
-The edit uses the preceding binding's exact spelling and leaves the second declaration and its type intact.
-A different specialization, extra statement, mutable binding, multiple checked instances of the binding,
-nontrivial argument, comment inside the call, unsafe reference cast or reachable thread function blocks the edit.
-Do not apply edits to stale source or code that relies on externally mutated memory or resource exhaustion.
+Edits refer to the exact input snapshot. Apply disjoint replacements in descending byte order per
+file and recheck. The CLI has no write mode. Conditional suggestions are deliberately separate.
 
-## Optional advice
+### Why these edits are narrow
 
-All alternatives require review and measurement. Effects, storage lifetime, capacity, traps and failure order
-may make a suggested alternative unsuitable. None of these findings has a machine edit.
+1. **Binding and scope.** Two adjacent inferred immutable bindings in one reachable function use
+   direct checked calls. Their arguments resolve to the same immutable byte parameters of that function,
+   or the exact reversed pair for the comparison rule. The checker identifies the result types.
+   Each declaration must have the simple single-line token sequence accepted by `perf_plain_let`.
+   No conversions, slices, discarded names, intervening statements or comments inside the replaced
+   call. The edit reuses checked identifier spellings. Comments between declarations remain untouched.
+2. **Effects and ownership.** The library source must equal the pinned file byte for byte. The checker’s
+   mutation summaries and linear-effect lists veto candidates. An empty summary alone cannot prove
+   purity. The pass also inspects the actual specialized helper graph and restricts it to the pinned
+   byte operations, compiler-generated byte equality, known builtins and the direct Wasm rotate intrinsic.
+   The one permitted predicate is the library’s byte-equality capture in `contains`. A reachable worker
+   thread, unsafe reference cast, ambiguous instantiation or unsupported call path blocks the edit.
+   Only read-only bytes and scalar values participate. Aliasing between read-only inputs is harmless.
+3. **Order and traps.** The first operation remains where it was, including any assertion on empty
+   `min` or `max`. On success a repeated read sees the same bytes. No addition, hash step or floating
+   point operation is reassociated. There is no intervening write or new allocation. No operation
+   moves across a branch or out of a loop.
+4. **Related queries.** `position` returns -1 exactly on a miss. `find` returns zero on an empty
+   needle. `rfind` returns the input length for an empty needle, and otherwise its successful result
+   is at most `s.len - t.len`. The missing sentinel short circuits the suffix expression, so the sum
+   stays in range. The pinned byte comparator returns only -1, 0 or 1. Its negation is representable
+   and reverses the order.
 
-| ID | Operation visible in the checked program | Alternative to investigate |
-| --- | --- | --- |
-| `loop-scan` | The only loop operation accumulates an unchanged byte search in a fresh i64. | Cache on first use, retaining zero trips and the addition order. |
-| `prefix-search` | A forward search is compared only with zero. | Test the prefix, preserving empty-needle and negation behavior. |
-| `copy-length` | A scalar growable array is copied before reading its length. | Read the source length if copying and its possible failures are unnecessary. |
-| `concat-length` | Two appends construct a temporary before reading its length. | Checked length addition, respecting input evaluation and array limits. |
-| `append-concat` | Two appends construct a temporary which is appended again. | Append separately only after checking aliasing, order and growth. |
-| `split-first` | All fields are materialized before selecting field zero. | Take the first result of split_once. |
-| `split-count`, `word-count` | An array of views is built just to take its length. | Count with each_split or each_word, retaining empty-field semantics. |
-| `split-iteration`, `word-iteration` | A loop consumes a newly built array of views. | Stream only if the source and separator stay stable and control flow permits. |
-| `front-removal`, `front-insertion` | The loop's only statement shifts elements from index zero. | A head cursor, queue or reverse batch if intermediate contents are unobserved. |
-| `push-loop` | Each element is pushed unchanged into a growable scalar array. | Check for overlap before considering append. |
-| `fill-loop` | An unchanged scalar parameter is pushed for each iteration of an integer count. | Consider resize with fill after checking count sign, overflow and capacity. |
+These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
+Externally changing memory, observing resource exhaustion or relying on exact instruction counts is
+outside this model. Never apply edits to a stale document.
 
-## Limits and evidence
+## Opt-in suggestions
 
-The contracts target goose-to-wasm v2026.6-29. See its `selfhost/IR.md`, `checker.goose`,
-`checker_lifetimes.goose`, `optimizer.goose` and `codegen.goose`. Builtin IDs 15, 21, 24 and 25 denote
-copy, len, push and append. The Wasm lowering evaluates the array before extracting its length, constructs
-aggregate copies, and updates a growable array for each push. The standard-library scans, shifts and view
-builders can be inlined and still execute their loops. Array length reads and ordinary bounds checks alone
-are intentionally ignored because the backend can hoist or eliminate them.
+### Work repeated inside loops
 
-Only direct statements and selected direct expressions in checked, reachable function bodies are considered.
-Nested control flow, generic origins, arbitrary effect inference, global alias analysis, precise trip counts,
-reserve sizing and interprocedural dead-code elimination are outside the analysis. Findings describe work
-when a site executes. There is no guarantee of a hot site or a speedup. The linter does not compile each
-user program or inspect its final binary. Revalidate these contracts and the lowered fixtures on compiler
-updates. The executable tests give finite evidence, not a proof for all inputs and backends.
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `loop-scan` | An unchanged byte search or comparison feeds a fresh scalar update. Cache at first use. |
+| `loop-hash` | An unchanged byte hash feeds a fresh scalar update. Cache the hash, keeping all updates. |
+| `loop-reduction` | The same full byte reduction feeds each update. Retain the first iteration’s possible trap. |
+| `loop-membership` | An unchanged byte search guards a scalar update. Cache the boolean on the first iteration. |
+| `loop-boundary` | An unchanged prefix or suffix test guards a scalar update. Cache the test on the first iteration. |
+| `front-insertion` | `insert_at` at zero can move the suffix each time. Consider a reversed batch. |
+| `front-removal` | `remove_at` at zero shifts remaining elements. Consider a head cursor or queue. |
+| `pop-loop` | A counted loop discards one pop each time. Consider `pop_n` for valid counts. |
+| `drain-loop` | A length test and discarded pop repeat until empty. Consider `clear`. |
+
+The query rules require a counted loop with only a narrowly recognized scalar update. A search result
+may pass through one local or combine with the counter. Preserve zero-trip behavior and arithmetic order.
+The mutation rules require review of all intermediate states and failure points.
+
+### Buffer growth and movement
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `push-loop` | One unchanged scalar is pushed per source element. Consider `append`. |
+| `indexed-append` | Consecutive source indices feed pushes. Consider one slice append. |
+| `offset-append` | Each push reads a fixed base plus the loop counter. Check offset arithmetic and empty ranges before slicing. |
+| `convert-push` | An unsigned conversion also updates length per element. Benchmark pre-sizing and converting into slots against extra initialization. |
+| `fill-loop` | One invariant scalar is pushed for each integer iteration. Check a single resize with fill. |
+| `multiple-fills` | Two independent buffers receive invariant values in one loop. Check separate bulk resizes. |
+| `bulk-push` | The actual `push_n` specialization loops over builtin push. Consider a checked final length and resize. |
+| `byte-pushes` | Adjacent scalar byte pushes publish length separately. Consider a fixed append of two to eight bytes. |
+| `literal-byte-loop` | A loop pushes a short fixed list of literal bytes. Consider a fixed byte append. |
+| `packed-bytes` | Fixed shifts extract two to eight bytes from one scalar. Preserve shift order and conversions in a fixed append. |
+| `literal-appends` | Adjacent literal appends grow one destination separately. Consider combining literals. |
+| `contiguous-appends` | Adjacent slices touch at the same checked endpoint. Consider a single append. |
+| `resize-zero` | General resize checks are emitted for literal zero. Consider `clear`. |
+| `resize-tail` | A length minus a positive constant uses general resize code. Consider `pop_n`. |
+| `resize-push` | General resize and fill are used to add one scalar. Consider `push`. |
+| `resize-copy` | An empty buffer grows with fill before every slot is overwritten from a consecutive input. Consider appending that prefix. |
+| `resize-fill` | The same full overwrite uses one scalar. Consider supplying it directly as the resize fill. |
+
+The backend’s fixed-byte append path is specific to `-O2`. Packing can be slower at `-O0`.
+Check overlaps, source stability, existing length, integer overflow, capacity visibility, borrow
+lifetimes and partial writes. Two different reference parameters can alias. Syntactic inequality
+of their names gives no disjointness guarantee.
+
+### Materialized collections
+
+The pass recognizes direct consumers and selected sole uses of an inferred immutable local in the
+next statement. A second observation of that local blocks forwarding, including in an arm skipped by
+the control-flow walk. For streaming suggestions it rejects loop bodies with arbitrary calls,
+early exits or writes to elements. A predicate must be a checked integer comparison without captures.
+Map also admits a direct integer read or a bit operation with a literal. Preserve any required
+snapshot, result lifetimes, empty-input traps, order of input evaluation and allocation failures.
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `copy-length` | A scalar buffer is copied to read length. Use the original length. |
+| `copy-slice-length` | A complete copy backs a view used only for length. Slice the original with the same checks. |
+| `copy-index` | A buffer is copied for one read. Keep the original bounds check. |
+| `copy-iteration` | A complete copy precedes a simple scan. Iterate the original where a snapshot is unnecessary. |
+| `copy-search` | A copy supplies a scalar element search. Search the original. |
+| `copy-reduction` | A copy supplies `sum`. Sum the original. |
+| `append-copy` | An append copies an already copied array. Check overlap before using the source. |
+| `print-copy` | An array copy precedes the print snapshot. Check rendering the original. |
+| `concat-length` | Two appends construct a buffer just for length. Consider checked length addition. |
+| `concat-index` | Two sequences are copied for one element. Choose the correct input and adjust the index safely. |
+| `concat-iteration` | A joined temporary precedes a scan. Consider consecutive loops, preserving index meaning. |
+| `concat-search` | A temporary precedes an element search. Search in order and adjust successful offsets. |
+| `concat-reduction` | Joined inputs are summed. Preserve type, order, overflow and rounding in a single accumulator. |
+| `nested-concat` | A join result is copied into another join. Consider one output builder. |
+| `append-concat` | A joined buffer is copied again during append. Check two direct appends. |
+| `print-concat` | Both byte sequences are copied before the print snapshot. Check separate arguments. |
+| `append-str` | A scalar is rendered to a separate buffer before append. Consider `format` into the destination. |
+| `print-str` | Scalar formatting builds an intermediate buffer. Compare the output of printing the scalar. |
+| `nested-format` | An inner scalar rendering is copied by the outer formatter. Pass the scalar directly where equivalent. |
+| `map-length` | Mapping produces one scalar per input just for length. Use the input length. |
+| `map-index` | Mapping precedes a single scalar read. Transform only the selected element. |
+| `map-iteration` | Mapping builds an array before iteration. Transform during the scan. |
+| `map-reduction` | Mapping builds all values before summing. Transform during accumulation. |
+| `map-search` | Mapping precedes a scalar search. Consider `find_index` or `any` on the transformed comparison. |
+| `append-map` | Map builds a separate array before append. Consider direct transformed pushes. |
+| `filter-count` | All matches are collected to read length. Consider `count`. |
+| `filter-existence` | A filtered length is tested against zero. Consider `any` with matching polarity. |
+| `filter-all` | A filtered length is compared with the source length. Consider `all` with matching polarity. |
+| `filter-first` | All matches are collected to select the first. Preserve the missing-element trap. |
+| `filter-iteration` | A filtered array precedes iteration. Consider a conditional inside the loop. |
+| `filter-reduction` | A filtered array precedes `sum`. Accumulate matching elements in order. |
+| `append-filter` | Filtered scalars are copied again by append. Consider conditional pushes. |
+| `count-existence` | Counting visits the full input for a zero test. Consider `any`. |
+| `count-all` | Counting visits the full input to compare with its length. Consider `all`. |
+
+### Bytes and views
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `prefix-search` | A forward subsequence search is compared with zero. Consider `starts_with`, preserving empty needles. |
+| `first-byte-search` | A byte position is compared with zero. Check for nonempty input and compare element zero. |
+| `split-first` | All fields are stored to read the first. Consider the first result of `split_once`. |
+| `split-count` | All fields are stored to count them. Consider `each_split`, retaining empty fields. |
+| `split-iteration` | A complete array of field views precedes iteration. Consider `each_split`. |
+| `split-existence` | A single-byte split is tested against one field. Test separator membership with matching polarity. |
+| `word-first` | All words are collected to read the first. Find its boundaries, preserving a possible trap. |
+| `word-count` | All word views are stored to count them. Consider `each_word`. |
+| `word-iteration` | A complete array of word views precedes iteration. Consider `each_word`. |
+| `word-existence` | A word count is compared with zero. Search for a byte outside `is_space`. |
+
+### Repeated passes and ordering
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `repeat-sort` | An identical default integer sort repeats its short-input or run-detection pass. Consider one sort. |
+| `double-reverse` | Two adjacent integer reversals swap back the same values. Consider removing the pair. |
+| `repeat-case` | Identical ASCII case conversions repeat the byte scan. Consider one pass. |
+| `overwritten-fill` | A second full fill immediately overwrites the first. Verify that neither wiping nor the first write is required. |
+| `repeat-dedup` | The same integer array is compacted twice. Consider a single pass. |
+| `repeat-heap` | The same default integer heap is constructed twice. Consider one construction. |
+| `sort-extremum` | A fresh copy is sorted solely to read the first or last integer. Consider `min` or `max`. |
+| `heap-extremum` | A fresh copy is heapified solely to read its root. Consider `min`. |
+
+The ordering rules exclude floats and custom comparators. A heap’s last element need not be its
+maximum. Changing an empty index read into an assertion can change the failure even if both trap.
+Review any write observable through another view.
+
+### Dictionaries
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `dictionary-reserve` | A fresh literal dictionary receives the consecutive loop indices. At least six distinct keys trigger growth beyond eight slots. Consider `reserve`. |
+| `dictionary-get` | `contains` and `get` call the same probe for the same integer key. Test the optional result once. |
+| `dictionary-remove` | A hit leads to a second identical probe. Consider using the removal result. |
+| `dictionary-insert-missing` | A miss is followed by a slot search. Consider `get_or_insert`. |
+| `dictionary-replace` | A hit is followed by a room check and slot search. Consider assignment through `get`. |
+
+These rules require the pinned dictionary and standard library. Reservation requires a literal count
+between 6 and 16,777,216, one index-keyed insertion per iteration and a simple scalar value.
+Review eager evaluation, growth on hits, memory use, iteration order and lifetimes of returned references.
+
+## Limits and reproduction
+
+Analysis targets [goosew v2026.6-29](https://github.com/mewhhaha/goose-to-wasm/tree/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost)
+with the direct Wasm backend and wtime-aot v0.18.55. Review the
+[checked IR](https://github.com/mewhhaha/goose-to-wasm/blob/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost/IR.md),
+[optimizer](https://github.com/mewhhaha/goose-to-wasm/blob/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost/optimizer.goose)
+and [lowering](https://github.com/mewhhaha/goose-to-wasm/blob/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost/codegen.goose)
+when updating the toolchain. The linter inspects a checked program. It does not compile each application
+to inspect its final machine code. A diagnostic describes work when reached under these contracts.
+For example, the loop checks skip ordinary indexed assignments that `cg_bulk_loop` can turn into
+`memory.copy` or `memory.fill`. They also skip length reads and bounds checks alone.
+
+The walk starts at the entry, exports and thread roots, follows checked direct calls, and uses the
+compiler's constant evaluator on a restricted set of closed scalar expressions. It skips recognized
+dead branches, short-circuited operands and empty loops. For a check-only program without an entry it
+uses the checker's reachable declarations. It cannot prove arbitrary reachability, alias disjointness
+or purity. It can miss indirect calls, closures, dispatch, generic specializations, other library
+versions, complicated control flow and user-defined equivalents. These are deliberate limits.
+Unexpected or unverified library contents disable the corresponding library-specific checks.
+
+On Linux x86-64, run from the repository root.
+
+```sh
+GOOSEW_DAEMON=0 GOOSE_TEST_PERFORMANCE=1 GOOSE_OPT=-O2 ./build.sh
+python3 -B tests/test_lint.py
+python3 -B tests/test_performance.py
+python3 -B tests/performance/measure_lint.py --rounds 9 tests/performance/costs.goose
+# With goosew and wtime-aot on PATH, or set GOOSEW and WTIME_AOT
+python3 -B tests/performance/measure.py
+```
+
+Repeat the build and tests with `GOOSE_OPT=-O0`. The extra build step applies every emitted edit
+form separately and in combination and rechecks the result. It compiles and runs the edit tests
+and each manual alternative in [differential.py](tests/performance/differential.py) at both optimization
+levels. Set `WASM2WAT` to a compatible executable to also record structural evidence. The examples
+compare finite inputs. Passing them cannot prove a manual rewrite safe for other callers.
+The timing scripts report matched process timings, including startup. `measure_lint.py` accepts
+`--baseline path/to/previous/bin/goose-tools`. Use the same input paths for both versions.

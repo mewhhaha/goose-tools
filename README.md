@@ -77,14 +77,16 @@ bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits
 
 ### Performance
 
-After a successful check, lint also warns about `duplicate-scan` and `repeat-trim`. The former can include
-an optional JSON `fix` with a source `range` and `newText`. Lint never edits the file. The range refers to the
-exact input snapshot. Apply independent edits in descending byte order and check the result again.
+After type and lifetime checking, 11 rules warn about repeated byte queries, comparisons and trims.
+Ten of them can supply a JSON `fix` with a source `range` and `newText`. They cover 15 query forms.
+Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order
+and recheck the result.
 
-`--advice` adds conditional findings with severity `advice`. These do not affect the exit status and never
-carry edits. Each describes a specific operation and a possible alternative to measure. See
-[Performance checks](PERFORMANCE.md) for the rules, evidence, applicability and limits. Performance rules are
-CLI-only. Editor quick fixes and format-on-save are unchanged.
+`--advice` enables 83 more rules for loop work, buffers, materialization, repeated passes and
+dictionaries. These suggestions describe the cost at the site and an alternative to measure. They
+never carry edits or affect the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
+evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from
+the compiler diagnostics. Editor formatting, including on save, uses the [same layout](STYLE.md) as `fmt`.
 
 ## Language server
 
@@ -306,6 +308,8 @@ Debug guests always use checked `-O0`.
 ## Tests
 
 ```sh
+GOOSEW_DAEMON=0 GOOSE_TEST_PERFORMANCE=1 GOOSE_OPT=-O2 ./build.sh
+python3 tests/test_opinionated.py
 python3 tests/test_format.py
 python3 tests/test_lsp.py
 python3 tests/test_lint.py

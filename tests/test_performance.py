@@ -1,5 +1,7 @@
 """Typed performance findings via the Linux wrapper. No benchmark thresholds."""
+import ast
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -52,6 +54,44 @@ class Performance(unittest.TestCase):
             self.assertGreater(len(r["message"]), 50)
         self.assertEqual(lint("--advice", "--json", COSTS), lint("--json", "--advice", COSTS))
         self.assertEqual(before, COSTS.read_bytes())
+
+    def test_documented_coverage(self):
+        warnings, advice, edited = set(), set(), set()
+        forms = 0
+        for path in sorted(COSTS.parent.glob("*.goose")):
+            with self.subTest(path=path.name):
+                status = int(path.stem in ("costs", "queries", "relations"))
+                rows = self.rows(path, status, "--advice")
+                defaults = [r for r in rows if r["severity"] == "warning"]
+                self.assertEqual(self.rows(path, status), defaults)
+                if path.stem.endswith("controls"):
+                    self.assertEqual(rows, [])
+                    continue
+                self.assertTrue(rows)
+                for row in rows:
+                    self.assertIn(row["severity"], ("warning", "advice"))
+                    self.assertTrue(row["message"].strip())
+                    rule = row["rule"]
+                    if row["severity"] == "advice":
+                        self.assertNotIn("fix", row)
+                        advice.add(rule)
+                    else:
+                        warnings.add(rule)
+                        if "fix" in row:
+                            edited.add(rule)
+                            forms += 1
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (11, 83, 10, 15))
+        self.assertFalse(warnings & advice)
+        self.assertEqual(warnings - edited, {"repeat-trim"})
+        guide = (ROOT / "PERFORMANCE.md").read_text()
+        documented = re.findall(r"^\| `([a-z-]+)` \|", guide, re.MULTILINE)
+        self.assertCountEqual(documented, warnings | advice)
+        # Compare actual dictionary keys, including duplicates, without importing
+        # the differential runner or depending on any build tool being on PATH.
+        tree = ast.parse(COSTS.with_name("differential.py").read_text())
+        cases, = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "CASES" for t in node.targets)]
+        self.assertCountEqual([ast.literal_eval(k) for k in cases.keys], (warnings | advice) - edited)
 
     def test_fix_individually_and_together(self):
         rows = self.rows(COSTS, 1)
