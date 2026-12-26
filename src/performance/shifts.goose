@@ -220,3 +220,25 @@ fn perf_shift_replacement(
         "}"
     );
 }
+
+// Even when a shift makes zero trips it preserves length. Pass an
+// earlier successful indexed read or length test through exactly one
+// shift. Reuse the full shift proof, including its exclusions for calls,
+// aliasing, effects and assignment targets. Never bypass an arbitrary for.
+fn perf_after_shift(p: const Program&, step: PerfStep) -> PerfStep {
+    if step.prior < 0 ||
+        step.previous < 0 ||
+        p.nodes[step.previous].kind != N_FOR ||
+        !perf_builtin(p, step.id, 28) { return step; }
+    var scratch: LintRow[>..] = [];
+    if !perf_shift(
+        p,
+        step.previous,
+        false,
+        scratch
+    ) { return step; }
+    var result = step;
+    result.previous = step.prior;
+    result.prior = -1;
+    return result;
+}

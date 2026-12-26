@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads", "words"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads", "words", "counted"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (28, 90, 28, 79))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (29, 90, 29, 84))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -580,6 +580,70 @@ class Performance(unittest.TestCase):
                 self.assertEqual((row["rule"], row["fix"]["newText"]), ("guarded-pop", f"pop_n({count})"))
                 self.entry.write_bytes(edit(self.entry.read_bytes(), [row["fix"]]))
                 self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_tail_read_may_cross_one_proven_step(self):
+        def check(body, rules):
+            self.entry.write_text("fn mutate(a:u8[>..]&)->bool{a.clear();return true;} "
+                                  "fn side(a:u8[>..]&)->i64 {a.clear();return 1;} "
+                                  "fn run(a:u8[>..]&,v:u8,b:u8[>..]&){" + body +
+                                  "} fn main(){var a:u8[>..]=[10,20,30];var b:u8[>..]=[1];run(a,10,b);}")
+            rows = self.rows(self.entry, int(bool(rules)))
+            self.assertEqual([r['rule'] for r in rows], rules, body)
+            for row in rows:
+                self.assertIn('fix', row)
+            if rows:
+                self.entry.write_bytes(edit(self.entry.read_bytes(), [r['fix'] for r in rows]))
+                self.assertEqual(self.rows(self.entry, 0), [])
+
+        cut = "a.resize(a.len-1);"
+        first = "let x=a[a.len-1];"
+        shift = "for i in 1..a.len {a[i-1]=a[i];}"
+        check(first + "if x==v && v!=0 {" + cut + "}", ["guarded-pop"])
+        check("if a[0]!=10 {return;}" + shift + cut, ["shift-left", "guarded-pop"])
+        check("if b[0]!=10 {return;}" + shift + cut, ["shift-left"])
+        for body in [
+            first + "if mutate(a) {" + cut + "}",
+            first + "if x==v && mutate(a) {" + cut + "}",
+            first + "if b[side(a)]==0 {" + cut + "}",
+            first + "while x==v {" + cut + "}",
+            "if a[0]!=10 {print(v);}" + cut,
+            "if a[0]!=10 {return;} else {a.clear();}" + cut,
+            "if a[0]!=10 {return;} for i in 1..a.len {a.pop();print(i);}" + cut,
+            "if a[0]!=10 {return;} for i in 1..a.len {a[i-1]=a[side(b)];}" + cut,
+        ]:
+            with self.subTest(body=body):
+                check(body, [])
+
+    def test_counted_pop(self):
+        path = COSTS.with_name('counted.goose')
+        rows = self.rows(path, 1, '--advice')
+        self.assertEqual([r['rule'] for r in rows], ['counted-pop'] * 3 + ['guarded-pop'] * 2)
+        self.assertEqual(rows[0]['evidence']['iterations'], 4)
+        self.assertEqual(rows[0]['evidence']['receiver'], 'b.data')
+        self.assertEqual(rows[0]['fix']['newText'].split()[0], 'b.data.pop_n(')
+        self.assertIn('if a.len > 0', rows[1]['fix']['newText'])
+        self.assertIn('a.clear()', rows[1]['fix']['newText'])
+        self.assertIn('if a.len > 3', rows[2]['fix']['newText'])
+        self.assertIn('a.resize(3)', rows[2]['fix']['newText'])
+        self.entry.write_bytes(edit(path.read_bytes(), [r['fix'] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
+
+    def test_counted_pop_limits(self):
+        for body in [
+            'for k in 5 {a.pop();}', 'if a.len>=2 {for k in 3 {a.pop();}}',
+            'if b.len>=4 {for k in 4 {a.pop();}}',
+            'if a.len>=4 {a.pop();for k in 4 {a.pop();}}',
+            'if a.len>=4 {for k in 4 { /* keep */ a.pop();}}',
+            'if a.len>=4 {for k in 4 {a.pop();print(k);}}',
+            'for k in b.len {a.pop();}', 'for k in n..a.len {a.pop();}',
+            'for k in 1..b.len {a.pop();}', 'for k in 0..a.len+1 {a.pop();}',
+            'for k in a.len {a.pop(); break;}', 'for k in a.len {print(a.pop());}',
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text("fn trial(a:i64[>..]&,b:i64[>..]&,n:i64){" + body +
+                                      "}fn main(){var a:i64[>..]=[1];var b:i64[>..]=[2];trial(a,b,-1);}")
+                self.assertEqual(self.rows(self.entry, 0), [])
+                self.assertTrue(all('fix' not in r for r in self.rows(self.entry, 0, '--advice')))
 
     def test_no_proof_for_a_tail(self):
         for sequence, count in [

@@ -20,7 +20,7 @@ fn perf_plain_buffer(p: const Program&, receiver: i64) -> bool {
 
 // The fact is local to the exact receiver. On a conjunction only the
 // last test is unconditionally fresh on entry to the true edge. Do not
-// carry a fact past a call, another statement or an earlier iteration.
+// carry a fact past an opaque call or from an earlier iteration.
 fn perf_at_least(
     p: const Program&,
     id: i64,
@@ -101,6 +101,33 @@ fn perf_read_bound(
         k.integer <= 2147483647;
 }
 
+fn perf_read_test(
+    p: const Program&,
+    test: Node,
+    root: i64,
+    count: i64
+) -> PerfEvidence {
+    var fuel = 16;
+    if test.kind == N_BINARY &&
+        test.type_id == TYPE_BOOL &&
+        test.integer >= T_EQ &&
+        test.integer <= T_GTEQ &&
+        (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) == (F_CHECKED | F_REACHABLE) &&
+        perf_cursor_read(p, test.right, fuel) &&
+        perf_read_bound(
+            p,
+            test.left,
+            root,
+            count
+        ) {
+        return PerfEvidence {
+            token: p.nodes[test.left].token,
+            fact: "successful indexed read"
+        };
+    }
+    return PerfEvidence {};
+}
+
 fn perf_has_tail(
     p: const Program&,
     step: PerfStep,
@@ -165,6 +192,17 @@ fn perf_has_tail(
                 fact: "early return on a short buffer"
             };
         }
+        if then.kind == N_BLOCK &&
+            then.first >= 0 &&
+            p.nodes[then.first].kind == N_RETURN &&
+            prev.left >= 0 {
+            return perf_read_test(
+                p,
+                p.nodes[prev.left],
+                root,
+                count
+            );
+        }
         return no;
     }
     if step.enclosing < 0 { return no; }
@@ -188,24 +226,29 @@ fn perf_has_tail(
             fact: "length test"
         };
     }
-    if test.kind == N_BINARY &&
-        test.type_id == TYPE_BOOL &&
-        test.integer >= T_EQ &&
-        test.integer <= T_GTEQ &&
-        (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) == (F_CHECKED | F_REACHABLE) &&
-        perf_scalar(p, test.right) &&
-        perf_read_bound(
-            p,
-            test.left,
-            root,
-            count
-        ) {
-        return PerfEvidence {
-            token: p.nodes[test.left].token,
-            fact: "successful indexed read"
-        };
+    if parent.kind == N_IF && step.prior >= 0 {
+        let prior = p.nodes[step.prior];
+        var fuel = 32;
+        if perf_let(p, prior) &&
+            perf_read_bound(
+                p,
+                prior.right,
+                root,
+                count
+            ) &&
+            perf_cursor_read(p, parent.left, fuel) {
+            return PerfEvidence {
+                token: p.nodes[prior.right].token,
+                fact: "successful indexed read before a read-only condition"
+            };
+        }
     }
-    return no;
+    return perf_read_test(
+        p,
+        test,
+        root,
+        count
+    );
 }
 
 // Array member builtins take precedence over user functions in goosew

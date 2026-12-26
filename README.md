@@ -112,7 +112,7 @@ edits enter the patch. A warning without an edit can still give exit status 1 wi
 The linter rechecks all proposed edits together against in-memory copies of the entry and imports
 before offering them in **any** output format. If the combined trial fails, it withholds replacements.
 In diff mode that failure exits 2. A successful recheck establishes that the program checks, while the
-[rule contracts](PERFORMANCE.md#why-these-edits-are-narrow) explain why each substitution is valid.
+[rule contracts](PERFORMANCE.md#why-the-query-edits-are-narrow) explain why each substitution is valid.
 
 Run both preview commands from the project root for Git paths. Files outside that directory use
 absolute display paths. Standard input uses `<stdin>`. Review a patch against the same snapshot.
@@ -127,10 +127,10 @@ test "$status" -eq 1 && git apply --check build/review.patch
 
 ### Performance
 
-After type and lifetime checking, 28 rules warn about repeated searches, loop-invariant queries, reductions, comparisons,
+After type and lifetime checking, 29 rules warn about repeated searches, loop-invariant queries, reductions, comparisons,
 trims, avoidable whole-slice scans, buffer shrinks, repeated pushes with known space, byte assembly, left shifts and
 redundant dictionary probes.
-All 28 can supply a JSON `fix` with a source `range` and
+All 29 can supply a JSON `fix` with a source `range` and
 `newText`. For example, a test of `position(s, q) == 0` on checked immutable byte parameters
 can use `s.len > 0 && s[0] == q`. The length check protects empty slices.
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order

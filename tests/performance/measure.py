@@ -17,6 +17,21 @@ ENV = dict(os.environ, GOOSEW_DAEMON="0")
 # Isolate the same growable-buffer sizes and work in each pair. The generated
 # harnesses are local, stand-alone programs. Never execute a corpus entry.
 PAIRS = {
+    "counted-pop": ("""
+fn tail(a:u8[>..]&) {
+    for k in 4..a.len {a.pop();}
+}
+fn main(){
+    var a:u8[>..]=[];
+    var sum=0;
+    for i in 64 {
+        a.resize(65536,i as! u8);
+        tail(a);
+        sum+=a.len+a[3];
+    }
+    print(sum);
+}
+""", "for k in 4..a.len {a.pop();}", "if a.len > 4 {a.resize(4);}"),
     "wide-byte-load": ("""
 fn word(b: const u8[:]) -> u32 {
     if b.len < 4 { return 0; }

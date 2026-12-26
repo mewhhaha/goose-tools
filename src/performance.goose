@@ -2,6 +2,7 @@ import performance.loops;
 import performance.evidence;
 import performance.shrink;
 import performance.bounded;
+import performance.counted;
 import performance.shifts;
 import performance.words;
 import performance.builders;
@@ -350,15 +351,17 @@ fn performance_checks(
                 var reduced = false;
                 if single_thread && p.nodes[step.parent].kind == N_BLOCK {
                     if n.kind == N_CALL {
-                        reduced = perf_shrink(p, step, rows);
+                        reduced = perf_shrink(p, perf_after_shift(p, step), rows);
                     }
                     if n.kind == N_FOR && visits > 1 {
-                        reduced = perf_bounded(p, step, rows) || perf_shift(
-                            p,
-                            id,
-                            advice,
-                            rows
-                        );
+                        reduced = perf_bounded(p, step, rows) ||
+                            perf_counted_pop(p, step, rows) ||
+                            perf_shift(
+                                p,
+                                id,
+                                advice,
+                                rows
+                            );
                     }
                     if n.kind == N_WHILE {
                         reduced = perf_drain(p, step, rows);

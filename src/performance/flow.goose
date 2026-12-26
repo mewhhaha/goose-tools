@@ -7,6 +7,9 @@ struct PerfStep {
     parent: i64,
     repeated: bool,
     previous: i64 = -1,
+    // At most one extra predecessor. At the head of a true if arm
+    // this is the statement directly before that if, never a back edge.
+    prior: i64 = -1,
     enclosing: i64 = -1,
 }
 
@@ -193,12 +196,13 @@ fn perf_child(
             id: id,
             parent: step.id,
             repeated: step.repeated,
-            enclosing: step.parent
+            enclosing: step.parent,
+            prior: step.previous
         });
     }
 }
 
-// At the end of a function goosew moves a tail loop under an implicit
+// At the end of a function goosew moves a tail loop or if under an implicit
 // return with the same token. It is still a void statement at this site.
 // Never unwrap explicit returns, result expressions or unrelated tokens.
 fn perf_statement(p: const Program&, id: i64) -> i64 {
@@ -210,7 +214,7 @@ fn perf_statement(p: const Program&, id: i64) -> i64 {
         n.first != n.last ||
         n.next >= 0 { return id; }
     let child = p.nodes[n.first];
-    if (child.kind == N_FOR || child.kind == N_WHILE) &&
+    if (child.kind == N_FOR || child.kind == N_WHILE || child.kind == N_IF) &&
         child.next < 0 &&
         child.token == n.token &&
         child.type_id == TYPE_VOID {
@@ -231,15 +235,19 @@ fn perf_children(
     if k == N_BLOCK {
         var at = n.first;
         var prev = -1;
+        var prior = -1;
         while at >= 0 {
             work.push(PerfStep {
                 id: perf_statement(p, at),
                 parent: step.id,
                 repeated: step.repeated,
                 previous: prev,
+                prior: if prev >= 0 { prior } else if p.nodes[step.parent].kind == N_IF &&
+                    p.nodes[step.parent].right == step.id { step.prior } else { -1 },
                 enclosing: step.parent
             });
             if perf_stops(p, c, at) { return; }
+            prior = prev;
             prev = at;
             at = p.nodes[at].next;
         }

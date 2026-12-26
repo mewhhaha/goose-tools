@@ -13,7 +13,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 28 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 29 warnings below affect the exit
 status. The 90 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -49,6 +49,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `remove-loop` | Membership controls removal of the same integer key followed by a unit key step. | Break on a failed remove. |
 | `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
+| `counted-pop` | A counted loop discards scalar pops with a proven lower bound or the same length snapshot. | Rewind once, keeping a guard when zero trips are possible. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
 | `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
 | `wide-byte-load` | Separate raw byte reads assemble a little-endian word using disjoint arithmetic lanes. | Use shift and OR to expose a single wide load to direct Wasm. |
@@ -150,12 +151,22 @@ resolve to array member builtins, which have priority over same-named functions 
   A completed read of `a[a.len-k]` proves at least `k`. The read stays in place, including its
   bounds trap. This fact can also come from the final comparison in a guard, or an indexed
   value pushed into an independently owned sibling buffer.
-  An intervening call invalidates the proof. Only the last operand of a conjunction can establish
+  A successful indexed read may cross one read-only branch test, or a single checked
+  left shift that cannot change length. This includes a tested first element followed
+  by a shift and one removal. No fact crosses an opaque call, an arbitrary loop or a back edge.
+  Only the last operand of a conjunction can establish
   a fresh bound. When the bound is unknown, the resize and pop traps may differ.
 - `drain-loop` changes `while` to `if` and `pop` to `clear`. It keeps the initial guard so an empty array
   receives no write. Even a multiline replacement preserves every comment and line break.
+- `counted-pop` checks the same lower bound for a literal count of two or more.
+  `for i in 4 { a.pop(); }` becomes `a.pop_n(4);` only where four elements are available.
+  For `for i in k..a.len`, a nonnegative literal `k` and the single length snapshot give
+  exactly `max(0, original_len - k)` removals. The edit is `if a.len > k { a.resize(k); }`.
+  With a zero start or a count of `a.len` it uses a guarded clear. There is no newly evaluated
+  expression on the zero-trip path. Inclusive ranges, mismatched owners, extra statements and
+  unproven counts get no edit. An underflow can expose partial removals and a different trap.
 
-These three require the same checked receiver path. Indexed receivers, explicit length encodings,
+These checks require the same checked receiver path. Indexed receivers, explicit length encodings,
 owning or linear elements and ambiguous specializations are excluded. Buffer builtins work in
 programs without an import of `std`. The same thread, unsafe-cast and embedded-source vetoes apply.
 

@@ -44,6 +44,19 @@ recursive fn perf_cursor_read(
         return false;
     }
     if n.kind == N_NAME || n.kind == N_INTEGER { return true; }
+    if n.kind == N_MEMBER {
+        // A field of a record read at a direct index cannot run a
+        // callback. Still check the entire index expression for effects.
+        let record = perf_unwrap(p, n.left);
+        if record < 0 || n.symbol < 0 { return false; }
+        let x = p.nodes[record];
+        if x.kind != N_INDEX {
+            return perf_place(p, record);
+        }
+        return (x.flags & (F_DISPATCH | F_LINEAR_MOVE | F_FROM_END)) == 0 &&
+            perf_place(p, x.left) &&
+            perf_cursor_read(p, x.right, fuel);
+    }
     if n.kind == N_INDEX {
         return perf_place(p, n.left) && perf_cursor_read(p, n.right, fuel);
     }
