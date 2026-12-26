@@ -10,6 +10,27 @@ struct PerfStep {
     enclosing: i64 = -1,
 }
 
+// The checker assigns scopes to each binding of a tuple, sometimes
+// leaving its container without one. Only descend from verified parent
+// positions. Each operand still needs its own live scope.
+fn perf_container(n: Node, parent: i64) -> bool {
+    if n.kind == N_VARIABLE {
+        return n.first >= 0 &&
+            parent == N_BLOCK &&
+            (n.flags & (F_CHECKED | F_CONST | F_SYNTHETIC)) == F_CHECKED;
+    }
+    if n.kind == N_BINDING {
+        return parent == N_RECORD;
+    }
+    if n.kind == N_DEFER {
+        return parent == N_BLOCK;
+    }
+    let projection = F_SYNTHETIC | F_REACHABLE | F_CHECKED;
+    return n.kind == N_RESULT &&
+        n.integer == 0 &&
+        (n.flags & projection) == projection;
+}
+
 // check_constant can resolve names in an unfinished program. Reuse its
 // integer semantics only on bounded, fully resolved scalar trees. The
 // scratch checker is for constant_memo, never a second type or lifetime pass.

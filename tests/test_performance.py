@@ -318,6 +318,15 @@ class Performance(unittest.TestCase):
             self.assertEqual(len(after), len(rows) - len(subset))
         self.assertEqual(self.rows(COSTS.with_name("relations_controls.goose"), 0, "--advice"), [])
 
+    def test_obviously_empty_inputs(self):
+        for expr in ['words("").len', '(map("") { it ^ 1 }).len',
+                     '(filter("") { it > 0 }).len', '(count("") { it > 0 }) > 0']:
+            self.entry.write_text("import std; fn main(){print(" + expr + ");}")
+            self.assertEqual(self.rows(self.entry, 0, "--advice"), [], expr)
+        self.entry.write_text("import std; fn main(){print(split(\"\",32).len);}")
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "split-count")
+
     def test_collection_queries(self):
         self.catalogue("collections", [
             ("map-length", "map"), ("map-length", "map"), ("map-index", "map"),

@@ -61,10 +61,11 @@ fn lint_less(
     if a.severity != b.severity {
         return a.severity > b.severity;
     }
+    if x.advice != y.advice { return !x.advice; }
     if x.rule != y.rule {
         return path_less(x.rule, y.rule);
     }
-    return path_less(lint_message(p, a), lint_message(p, b));
+    return path_less(x.detail, y.detail);
 }
 
 fn print_lint(
@@ -89,13 +90,11 @@ fn print_lint(
             c = LineCursor { text: source_text(p, source) };
         }
         let path = source_path(p, source);
-        let message = if row.detail.len > 0 { row.detail } else { lint_message(p, d) };
+        let message = row.detail;
         let severity = if row.advice { "advice" } else if d.severity == 0 { "warning" } else {
             "error"
         };
-        let rule = if row.rule.len > 0 { row.rule } else {
-            lint_rule(message, d.severity == 0)
-        };
+        let rule = row.rule;
         out.clear();
         if machine {
             if i > 0 {
@@ -224,6 +223,11 @@ fn lint_program(
             warnings = true;
         }
         let d = found[i].d;
+        if found[i].rule.len == 0 {
+            let message = lint_message(p, d);
+            found[i].detail = message;
+            found[i].rule = lint_rule(message, d.severity == 0);
+        }
         let start, end = diagnostic_span(
             source_text(p, d.source),
             p.sources[d.source].text_start,

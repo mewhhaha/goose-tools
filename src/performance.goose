@@ -133,22 +133,8 @@ fn performance_checks(
             let step = work.pop();
             let id = step.id;
             let n = p.nodes[id];
-            // The checker assigns scopes to each binding of a tuple, not
-            // necessarily to the container. Record fields and deferred
-            // blocks have the same distinction. Only descend from verified
-            // parent positions. Each operand still needs its own live scope.
-            if !walked[id] &&
-                ((n.kind == N_VARIABLE &&
-                        n.first >= 0 &&
-                        p.nodes[step.parent].kind == N_BLOCK &&
-                        (n.flags & (F_CHECKED | F_CONST | F_SYNTHETIC)) == F_CHECKED) ||
-                        (n.kind == N_BINDING &&
-                                p.nodes[step.parent].kind == N_RECORD) ||
-                        (n.kind == N_DEFER &&
-                                p.nodes[step.parent].kind == N_BLOCK) ||
-                        (n.kind == N_RESULT &&
-                                n.integer == 0 &&
-                                (n.flags & (F_SYNTHETIC | F_REACHABLE | F_CHECKED)) == (F_SYNTHETIC | F_REACHABLE | F_CHECKED))) {
+            if walked[id] { continue; }
+            if perf_container(n, p.nodes[step.parent].kind) {
                 walked[id] = true;
                 perf_children(
                     p,
@@ -159,8 +145,7 @@ fn performance_checks(
                 );
                 continue;
             }
-            if walked[id] ||
-                n.token < 0 ||
+            if n.token < 0 ||
                 n.scope < 0 ||
                 n.scope >= scopes.functions.len ||
                 scopes.functions[n.scope] != owner ||

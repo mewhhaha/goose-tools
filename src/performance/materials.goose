@@ -3,6 +3,20 @@
 import performance.flow;
 import performance.predicates;
 
+// A known empty input cannot enter the element loop. split is
+// different, since it always emits at least one field.
+fn perf_empty_input(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    let v = p.nodes[id];
+    if v.kind == N_STRING && v.token >= 0 && token_text(p, v.token).len == 2 {
+        return true;
+    }
+    if v.kind == N_ARRAY && v.first < 0 && v.right < 0 { return true; }
+    if v.type_id < 0 { return false; }
+    let t = p.types[v.type_id];
+    return t.kind == TY_ARRAY && t.array_kind == A_FIXED && t.count == 0;
+}
+
 fn perf_producer(
     p: const Program&,
     lib: i64,
@@ -11,6 +25,11 @@ fn perf_producer(
     if !perf_call(p, id) { return ""; }
     let n = p.nodes[id];
     let name = perf_std(p, lib, id);
+    if (name == "words" ||
+            name == "filter" ||
+            name == "map" ||
+            name == "count") &&
+        perf_empty_input(p, n.first) { return ""; }
     if name == "split" || name == "words" || name == "count" { return name; }
     if !perf_grow(p, n.type_id) { return ""; }
     if name == "map" && perf_map(p, id) { return name; }
