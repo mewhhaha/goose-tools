@@ -76,19 +76,6 @@ fn perf_room(
     return none;
 }
 
-fn perf_layout_gap(p: const Program&, i: i64) -> bool {
-    let a = p.tokens[i];
-    let b = p.tokens[i + 1];
-    if a.source != b.source || a.end > b.start { return false; }
-    for c in p.text[a.end..b.start] {
-        if c != ' ' &&
-            c != '\t' &&
-            c != '\n' &&
-            c != '\r' { return false; }
-    }
-    return true;
-}
-
 // The public fix keeps both gaps inside the braces, including CRLF.
 // Only discard a flat, comment-free header and one flat method call.
 fn perf_simple_push(

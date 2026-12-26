@@ -1,12 +1,17 @@
 // Render only replacements whose preconditions the checked passes established.
 // Reuse and negate a scalar, splice original tokens or print a proven bulk operation.
 import performance.bounded;
+import performance.invariants;
 
 fn perf_replacement(
     p: const Program&,
     row: LintRow,
     out: u8[>..]&
 ) {
+    if row.rule == "invariant-value" || row.rule == "invariant-guard" {
+        perf_invariant_replacement(p, row, out);
+        return;
+    }
     if row.rule == "bounded-fill" || row.rule == "bounded-append" {
         perf_bulk_replacement(p, row, out);
         return;

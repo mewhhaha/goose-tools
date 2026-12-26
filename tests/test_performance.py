@@ -68,7 +68,7 @@ class Performance(unittest.TestCase):
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
                 status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded"))
+                                           "builders", "shrink", "storage", "probes", "bounded", "hoist"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (22, 89, 22, 46))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (24, 89, 24, 54))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -766,6 +766,43 @@ class Performance(unittest.TestCase):
                                       expr + '); } fn main() { f("a b","",32); }')
                 row, = self.rows(self.entry, 0, "--advice")
                 self.assertEqual(row["rule"], expected)
+
+    def test_hoist_positive_trip_proof(self):
+        path = COSTS.with_name("hoist.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual(self.rows(path, 1, "--advice"), rows)
+        self.assertEqual([r["rule"] for r in rows], ["invariant-guard"] * 3 + ["invariant-value"] * 5)
+        self.assertEqual([r["evidence"]["iterations"] for r in rows], [16, 8, 13, 11, 9, 10, 23, 12])
+        self.assertEqual([before[slice(*span(before, r["evidence"]["range"]))] for r in rows],
+                         [b"contains", b"starts_with", b"rfind", b"find", b"position", b"compare", b"hash", b"sum"])
+        self.assertEqual(rows[1]["fix"]["newText"], "if !starts_with(s, t) {\n        for i in 8 {")
+        self.assertIn("rev -= i - cached_query;", rows[4]["fix"]["newText"])
+        self.assertEqual([r["range"] for r in rows], [r["fix"]["range"] for r in rows])
+        self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_hoist_limits(self):
+        for body in [
+            "for i in 7 { x += find(s,t); }",
+            "for i in n { x += find(s,t); }",
+            "for i in 0 { x += find(s,t); }",
+            "for i in 8 { x += find(s, /* metadata */ t); }",
+            "for i in 8 { /* retained */ x += find(s,t); }",
+            "for cached_query in 8 { x += find(s,t) + cached_query; }",
+            "for i in 8 { let cached_query=find(s,t); x+=cached_query; }",
+            "for i in 8 { if min(s)>1 { x+=i; } }",
+            "for i in 8 { if max(s)>1 { x+=i; } }",
+            "for i in 8 { if find(s,t)>x { x+=i; } }",
+            "for i in 8 { if contains(/* label */s,q) { x+=i; } }",
+            "for i in 8 { if !contains(s,q) { x+=i; } print(x); }",
+            "for i in 8 { if contains(s,q) { x+=i; } else { x-=1; } }",
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text("import std;fn f(s:const u8[:],t:const u8[:],q:u8,n:i64){var x=0;" +
+                                      body + 'print(x);}fn main(){f("abc","c",1,9);}')
+                self.assertEqual(self.rows(self.entry, 0), [])
+                self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--advice")))
 
     def test_invariant_queries(self):
         self.catalogue("invariants", [

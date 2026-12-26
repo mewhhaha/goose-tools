@@ -138,6 +138,9 @@ def main():
                     assert changed["branches"] < before["branches"], (name, opt, before, changed)
                 elif rule in ("remove-once", "remove-loop"):
                     assert changed["i64Multiplies"] < before["i64Multiplies"], (name, opt, before, changed)
+                elif rule in ("invariant-guard", "invariant-value"):
+                    assert changed["loop"] < before["loop"], (name, opt, before, changed)
+                    assert changed["load8"] < before["load8"], (name, opt, before, changed)
                 elif rule not in CASES:
                     assert changed["load8"] < before["load8"], (name, opt, before, changed)
                 assert any(changed[k] < before[k] for k in COUNTERS), (name, opt, before, changed)

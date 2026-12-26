@@ -274,6 +274,19 @@ fn perf_binding(
 // An edit that discards tokens must never discard a comment, cross a
 // source line or span tokens assembled by expansion. Never match text
 // first. This is the final check on a range established from typed nodes.
+fn perf_layout_gap(p: const Program&, i: i64) -> bool {
+    let a = p.tokens[i];
+    let b = p.tokens[i + 1];
+    if a.source != b.source || a.end > b.start { return false; }
+    for c in p.text[a.end..b.start] {
+        if c != ' ' &&
+            c != '\t' &&
+            c != '\n' &&
+            c != '\r' { return false; }
+    }
+    return true;
+}
+
 fn perf_flat_tokens(
     p: const Program&,
     first: i64,

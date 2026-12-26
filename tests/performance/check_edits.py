@@ -12,7 +12,7 @@ from test_performance import COSTS, edit
 
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5}
+         "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8}
 
 
 def fix_rows(path):
@@ -90,10 +90,25 @@ fn main() {
     }
 }
 """
-        for name in ("relations", "searches"):
+        for name in ("relations", "searches", "hoist"):
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+        # Keep line observability and outer bindings intact on both forms.
+        check(path, "hoist-scope", b"""
+import std;
+fn run(s:const u8[:],q:u8) {
+    let cached_query = 97;
+    var n=0;
+    for i in 8 {
+        n+=position(s,q);
+    }
+    var count=0;
+    for i in 8 { if !contains(s,q) { count+=i; } }
+    print(n, count, cached_query, src_line());
+}
+fn main(){run("",1);run("xyz", 'y');}
+""", 2, False)
         # Even when pop_n fails the edit must not execute a write first.
         check(path, "pop-underflow", b"""
 fn main() {

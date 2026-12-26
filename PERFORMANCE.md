@@ -11,7 +11,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 22 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 24 warnings below affect the exit
 status. The 89 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -49,6 +49,8 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
 | `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
 | `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
+| `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
+| `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. |
 
 For example, with `s` and `t` both `const u8[:]`, the second initializer has a JSON `fix` with
 `newText` equal to `first == 0`.
@@ -84,7 +86,7 @@ for performance results without unrelated compiler warnings.
    the linter withholds that edit and its suggestion. A program can print its own source length.
 3. **Order and traps.** The first operation remains where it was, including any assertion on empty
    `min` or `max`. On success a repeated read sees the same bytes. No addition, hash step or floating
-   point operation is reassociated. There is no intervening write or new allocation. No operation
+   point operation is reassociated. There is no intervening write or new allocation. In this group, no operation
    moves across a branch or out of a loop.
 4. **Related queries.** `position` returns -1 exactly on a miss. `find` returns zero on an empty
    needle. `rfind` returns the input length for an empty needle, and otherwise its successful result
@@ -165,6 +167,44 @@ or line breaks inside code that the edit would discard prevent a fix.
 - `clear()` on a growable array proves no minimum capacity. An intervening call, a different
   owner, unknown input length or insufficient space also blocks the edit. Avoid assuming
   that an early allocation failure and failure on a later push would be interchangeable.
+
+### Invariant queries in nonempty loops
+
+With `s: const u8[:]` and `q: u8`, the linter can swap the following two headers. The
+first call always runs. Its result cannot change between iterations.
+
+```goose
+var total = 0;
+for i in 16 {
+    if contains(s, q) {
+        total += i;
+    }
+}
+```
+
+```goose
+var total = 0;
+if contains(s, q) {
+    for i in 16 {
+        total += i;
+    }
+}
+```
+
+Both rules require a literal trip count from 8 to 2,147,483,647, an ordinary by-value counter
+and a fresh integer accumulator immediately before the loop. The predicate or scalar query
+must pass the same library identity, effect and immutable-parameter checks as the reuse rules.
+The only write updates that local. Its address cannot escape between declaration and update.
+The first query precedes the first update on every execution, and the inputs cannot change.
+Moving the first execution therefore skips neither a zero-trip guard nor an intervening effect.
+Empty-input assertions in `min` and `max` are excluded. No update is combined, reordered,
+or replaced by multiplication. In particular, wrapping behavior is retained.
+
+For `total += find(s, t) + i;` the replacement binds `let cached_query = find(s, t);`
+once in a block surrounding the loop. Only the query is substituted. Any use of that name
+in the replaced tokens blocks this edit. The block keeps the new binding out of later code.
+Edits preserve line boundaries so patches may retain compact statements. Use `fmt` separately
+to reflow them. Unknown trip counts and other unsupported layouts can still receive advice.
 
 ## Opt-in suggestions
 

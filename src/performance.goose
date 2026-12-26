@@ -170,6 +170,8 @@ fn performance_checks(
                 p.nodes[n.first].kind == N_CALL {
                 let name = perf_std(p, lib, id);
                 possible = name == "trim" || name == "trim_start" || name == "trim_end";
+            } else if n.kind == N_VARIABLE && lib >= 0 && perf_fixed_trip(p, n.next) {
+                possible = true;
             } else if n.kind == N_VARIABLE &&
                 n.right >= 0 &&
                 (p.nodes[n.right].kind == N_BINARY ||
@@ -404,13 +406,15 @@ fn performance_checks(
                             );
                         }
                     }
-                    if advice {
+                    if advice || (lib >= 0 && perf_fixed_trip(p, n.next)) {
                         perf_accumulate(
                             p,
                             scopes,
                             lib,
                             owner,
                             n,
+                            seen,
+                            advice,
                             rows
                         );
                     }

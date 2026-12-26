@@ -1,6 +1,7 @@
 // A closed set of byte queries in the pinned standard library. The
 // checker's effect summaries are a veto only. They are not a purity oracle.
 import performance.facts;
+import performance.invariants;
 
 // The only callback allowed in a rewrite is the pinned contains
 // predicate. It compares one byte with its own immutable byte needle.
@@ -291,6 +292,8 @@ fn perf_guarded_update(
     decl: Node,
     branch: Node,
     counter: i64,
+    fixed: bool,
+    advice: bool,
     rows: LintRow[>..]&
 ) {
     if branch.next >= 0 ||
@@ -335,13 +338,23 @@ fn perf_guarded_update(
         owner
     );
     if name.len == 0 { return; }
+    // Keep a single diagnosis for an offset-zero test.
+    if compared &&
+        (name == "find" || name == "position") &&
+        call == condition.left &&
+        (condition.integer == T_EQ || condition.integer == T_NEQ) &&
+        perf_number(p, condition.right, 0) { return; }
     let at = p.nodes[call].token;
+    if fixed && perf_invariant(
+        p,
+        decl.next,
+        call,
+        name,
+        true,
+        rows
+    ) { return; }
+    if !advice { return; }
     if compared {
-        // Prefer the more specific advice about zero-offset predicates.
-        if (name == "find" || name == "position") &&
-            call == condition.left &&
-            (condition.integer == T_EQ || condition.integer == T_NEQ) &&
-            perf_number(p, condition.right, 0) { return; }
         perf_note(
             p,
             rows,
@@ -401,14 +414,16 @@ fn perf_query_loop(p: const Program&, n: Node) -> bool {
         t.storage == 0;
 }
 
-// Preserve zero trips, trapping searches, and update order. This family
-// deliberately never rewrites an entire loop.
+// Only literal positive loops with a single immutable query and one
+// fresh accumulator can progress from advice to an invariant edit.
 fn perf_accumulate(
     p: const Program&,
     scopes: const Scopes&,
     lib: i64,
     owner: i64,
     decl: Node,
+    seen: const u8[:],
+    advice: bool,
     rows: LintRow[>..]&
 ) {
     if decl.next < 0 ||
@@ -426,6 +441,10 @@ fn perf_accumulate(
         return;
     }
     if !perf_query_loop(p, p.nodes[n.left]) { return; }
+    let fixed = n.token >= 0 &&
+        seen[n.token] == 1 &&
+        perf_fixed_trip(p, decl.next);
+    if !fixed && !advice { return; }
     let counter = p.nodes[n.first].symbol;
     let body = p.nodes[n.right];
     if body.kind != N_BLOCK ||
@@ -442,6 +461,8 @@ fn perf_accumulate(
             decl,
             first,
             counter,
+            fixed,
+            advice,
             rows
         );
         return;
@@ -486,6 +507,15 @@ fn perf_accumulate(
         part,
         owner
     );
+    if fixed && perf_invariant(
+        p,
+        decl.next,
+        part,
+        name,
+        false,
+        rows
+    ) { return; }
+    if !advice { return; }
     let at = p.nodes[part].token;
     if name == "hash" {
         perf_note(
