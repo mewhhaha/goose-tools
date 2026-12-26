@@ -19,7 +19,7 @@ fn changed(eng: const wrt::Engine&, d: const wdebug::Session&, pos: i64,
         var other = d.stops[at].previous;
         if !reverse {
             other = at + 1;
-            while other < d.stops.len && d.stops[other].depth > d.stops[at].depth { other++; }
+            while other < d.stops.len && (d.stops[other].tid != d.stops[at].tid || d.stops[other].depth > d.stops[at].depth) { other++; }
             if other >= d.stops.len || d.stops[other].previous != at { break; }
         }
         if other < 0 { break; }
@@ -80,6 +80,7 @@ fn step_past(d: const wdebug::Session&, pos: i64, finish: bool) -> i64 {
     let depth = d.stops[pos].depth;
     var at = pos + 1;
     while at < d.stops.len {
+        if d.stops[at].tid != d.stops[pos].tid { at++; continue; }
         // An expression can make multiple calls at the same depth.
         // Only a continuation of this invocation counts as the next line.
         if d.stops[at].depth < depth || (!finish && d.stops[at].previous == pos) { break; }
@@ -108,6 +109,10 @@ fn signed_value(tag: u32, bits: i64) -> i64 {
 
 fn matches(eng: const wrt::Engine&, d: const wdebug::Session&, pos: i64,
            name: const u8[:], op: const u8[:], rhs: const u8[:]) -> bool {
+    if name == "$tid" && d.stops[pos].tid >= 0 {
+        let n, ok = parse_int(rhs);
+        return ok && relation(op, d.stops[pos].tid == n, d.stops[pos].tid < n);
+    }
     let i = local_index(eng, d, pos, name);
     if i < 0 { return false; }
     let stop = d.stops[pos];

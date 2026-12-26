@@ -27,7 +27,8 @@ compile tests/debug/worker.goose -O0 --wasm-debug-map -o "$stage/worker.wasm"
 # The control changes only the decision, leaving the faulty source intact.
 sed 's/east > west/east < west/' tests/debug/worker.goose > "$stage/fixed.goose"
 compile "$stage/fixed.goose" -O0 --wasm-debug-map -o "$stage/fixed.wasm"
-for name in queue frames scalars state; do
+compile tests/debug/claim.goose -O0 -o "$stage/claim-plain.wasm"
+for name in queue frames scalars state claim claim-fixed locks messages; do
     compile "tests/debug/$name.goose" -O0 --wasm-debug-map -o "$stage/$name.wasm"
 done
 # Keep each edit on one line so that the comparison can align the visits.
@@ -59,4 +60,4 @@ grep -q 'requires a checked -O0' "$stage/error"
     --wasm-fixed-regions --wasm-max-pages 262144 "${GOOSE_OPT:--O2}" -o "$stage/test.wasm"
 "${WTIME_AOT:-wtime-aot}" "$stage/test.wasm" --backend x64 -o "$stage/test.elf"
 "$stage/test.elf" -- < "$stage/worker.wasm"
-mv "$stage"/{fixed,worker,plain,queue,frames,scalars,state,correct,trap,long,long-plain,overflow,output,pure}.wasm build/
+mv "$stage"/{fixed,worker,plain,queue,frames,scalars,state,correct,trap,long,long-plain,overflow,output,pure,claim,claim-plain,claim-fixed,locks,messages}.wasm build/

@@ -3,7 +3,7 @@
 set -euo pipefail
 stage=$1
 compiler=ec8a43882434991e9ab712bbdcedae3c44c1c191
-runtime=a0ab5141045260caccb9cebdc090f9558d11631d
+runtime=a9a060d1ac264e8402381f0d0f8c84742daa1bf4
 
 checkout() {
     local repo=$1 commit=$2
