@@ -94,6 +94,90 @@ indent = { tab-width = 4, unit = "    " }
 language-servers = ["goose-tools"]
 ```
 
+## Interactive worker debugger
+
+Build from sibling checkouts on Linux x86-64 with
+[the wtime replay host](https://github.com/mewhhaha/wtime/pull/114) and
+[the goosew source map](https://github.com/mewhhaha/goose-to-wasm/pull/100).
+Use the bootstrap versions pinned in `build.sh` (on PATH, or set `GOOSEW`
+and `WTIME_AOT`). The normal formatter and LSP build stays independent.
+
+```sh
+./build-debug.sh
+tests/debug/build.sh
+bin/goose-tools debug build/worker.wasm --input 7
+```
+
+With no trailing commands the debugger records one complete run, stops at
+the first mapped statement, and prompts for each command. For example, try
+these commands one at a time.
+
+```text
+(goose) break 14
+(goose) continue
+(goose) locals
+#6 tests/debug/worker.goose:14 queued=7 tick=1 jitter=1 east=8 west=2 chosen=0
+(goose) back
+(goose) locals
+#5 tests/debug/worker.goose:13 queued=7 tick=1 jitter=1 east=8 west=2
+(goose) step
+(goose) replay
+replay matched worker=0 memory_bytes=16777216
+(goose) quit
+```
+
+Worker 0 is east. Why send it another job when it already has eight and west has
+two? Rewind to line 13 and inspect the operands of `east > west`. The comparison
+selects the busier worker. Run the same session with `build/fixed.wasm`, where
+the fixture build changes only `>` to `<`. Input 7 always makes east longer,
+regardless of clock and random bits. The corrected decision is `chosen=1`.
+
+| At the prompt | Effect |
+| --- | --- |
+| `break 14` or `break tests/debug/worker.goose:14` | Mark every recorded visit in the current or named file |
+| `continue` | Seek the next marked stop, or verify through completion |
+| `list`, `breakpoints` | Show recorded stops or just marked stops |
+| `clear 14`, `clear` | Remove a location or all breakpoints |
+| `step`, `back`, `locals` | Move by one recorded statement or inspect pre-statement values |
+| `restart`, `replay` | Return to the first stop or verify to the end of the same recording |
+| `help`, `quit` | Show the command list or exit. EOF also exits. |
+
+Each seek starts a fresh wtime Store and checks the prefix, so cost grows
+with distance from the start. State stays in process. To run without prompts,
+append commands to the launch line. In this mode `break=FILE:LINE` immediately
+seeks the next match. Command errors exit with status 2 in scripts and leave
+the cursor unchanged at the prompt.
+
+```sh
+bin/goose-tools debug build/worker.wasm --input 7 \
+    break=tests/debug/worker.goose:13 locals step locals back locals replay
+python3 -B tests/test_debug.py
+python3 -B tests/debug/measure.py
+```
+
+The debugger embeds the decoded interpreter from `../wtime/src` (`WTIME_SRC`).
+The fixture script builds a temporary copy of the compiler from
+`../goose-to-wasm` (`GOOSE_TO_WASM`), compiles the worker both with and without
+`--wasm-debug-map`, and runs the runtime's divergence tests. A stock compiler's
+function names alone cannot supply stops or local slots.
+
+The launcher sends the Wasm bytes and terminal commands over stdin to the
+sandboxed debugger with no filesystem or environment grants. The guest sees
+only a bounded integer input (0..1000000), clock, random word and one simulated
+dispatch. Unsupported imports, Goose output calls, shared memory and start
+sections fail. The first slice supports direct, unoptimized Goose Wasm, outer
+function-block statements and prior simple i64 declarations in Wasm locals.
+Map labels are never opened as paths. The runtime validates indexes and types
+but cannot establish that a label describes the original source. Recording
+must complete successfully. There is no persisted trace or optimized guest
+debugging.
+
+`--normal N` runs without recording. `--bench N` measures no recording, recording
+and verified replay on the same instrumented module. Both discard one warmup.
+The measurement script also times the plain module. Timings include fresh Store
+creation, linking, instantiation and execution, excluding decode, compilation,
+process startup and display. They describe this small fixture only.
+
 ## Tests
 
 ```sh

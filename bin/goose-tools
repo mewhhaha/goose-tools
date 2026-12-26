@@ -1,7 +1,24 @@
 #!/bin/sh
-# Runs the sandboxed executable that build.sh makes, with leave to open files
-# and to read the working directory's name, and nothing else.
+# The debugger gets the selected Wasm and optional commands on stdin. The formatter
+# and LSP keep their existing file and working-directory access.
 build=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/../build" && pwd) || exit 2
+if [ "${1-}" = debug ]; then
+    shift
+    if [ "$#" -eq 0 ] || [ "$1" = --help ]; then
+        echo 'usage: goose-tools debug MODULE.wasm --input N     (interactive, type help)'
+        echo '       goose-tools debug MODULE.wasm --input N (break=FILE:LINE | step | locals | back | replay)...'
+        echo '       goose-tools debug MODULE.wasm --input N (--normal | --bench) ITERATIONS'
+        exit 0
+    fi
+    module=$1
+    shift
+    [ -x "$build/debug.elf" ] || { echo 'Run ./build-debug.sh first' >&2; exit 2; }
+    [ -f "$module" ] || { echo 'Expected a regular Wasm file' >&2; exit 2; }
+    if [ "$#" -eq 2 ] && [ "$1" = --input ]; then
+        exec bash "$build/../debug/interactive.sh" "$build/debug.elf" "$module" "$@"
+    fi
+    exec "$build/debug.elf" -- "$@" < "$module"
+fi
 if [ "${1-}" = lsp ]; then
     shift
     set -- lsp --stdlib "$build/stdlib" "$@"
