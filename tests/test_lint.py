@@ -124,6 +124,64 @@ class Lint(unittest.TestCase):
                 self.assertIn(fragment, rows[0]["message"])
                 self.compare_editor(self.main, rows)
 
+    def test_unresolved_pointee_stops_before_linting(self):
+        for suffix, op in [("&", "="), ("&", "+="), ("&?", "=")]:
+            with self.subTest(suffix=suffix, op=op):
+                # Assignment looks through the reference. Its unresolved element
+                # must never be treated as an index into the checker's type table.
+                source = (f"fn f(a: nowhere::Missing{suffix}) {{ a {op} 1; }}\n"
+                          "fn main() { var x = 1; f(x); print(x); }\n")
+                self.main.write_text(source)
+                row, = self.report(self.main, 2)
+                self.assertEqual((row["rule"], row["message"]), ("goose-error", "unknown type: Missing"))
+                self.assertEqual(row["range"], {"start": {"line": 0, "character": 17},
+                                                "end": {"line": 0, "character": 24}})
+                args = ["--advice", "--performance-only"]
+                code, run = self.compare_sarif(self.main, *args)
+                self.assertEqual((code, [r["ruleId"] for r in run["results"]]), (2, ["goose-error"]))
+                code, patch, err = lint("--diff", *args, self.main)
+                self.assertEqual((code, patch), (2, ""))
+                self.assertIn(row["message"], err)
+                self.assertEqual(self.main.read_text(), source)
+
+    def test_unresolved_pointee_recovers_in_editor(self):
+        (self.root / "types.goose").write_text("namespace shapes;\nstruct Point { x: i64 }\n")
+        good = ("import types;\n"
+                "fn f(a: shapes::Point&) { a = shapes::Point { x: 2 }; }\n"
+                "fn main() { var x = shapes::Point { x: 1 }; f(x); print(x.x); }\n")
+        bad = good.replace("shapes::Point&", "shapes::Missing&")
+        self.main.write_text(good)
+        self.assertEqual(self.report(self.main, 0), [])
+        for encoding in ("utf-8", "utf-16"):
+            with self.subTest(encoding=encoding):
+                server = Client(self.root, encoding=encoding)
+                self.addCleanup(server.close)
+                server.open(self.main)
+                request = {"textDocument": {"uri": server.uri(self.main)},
+                           "options": {"tabSize": 2, "insertSpaces": False}}
+                for text in (bad, good, bad, good):
+                    server.edit(self.main, text)
+                    server.settle()
+                    diagnostics = server.diagnostics[self.main.name]
+                    self.assertEqual([d["message"] for d in diagnostics],
+                                     ["unknown type: Missing"] if text == bad else [])
+                    self.assertIsInstance(server.ask("textDocument/formatting", request), list)
+
+    def test_record_equality_with_an_unresolved_field(self):
+        for op in ("==", "!="):
+            for suffix in ("", "&"):
+                with self.subTest(op=op, suffix=suffix):
+                    source = (f"struct Box {{ tag: i64, data: nowhere::Missing{suffix} }}\n"
+                              f"fn same(a: Box, b: Box) -> bool {{ return a {op} b; }}\n"
+                              "fn main() {}\n")
+                    self.main.write_text(source)
+                    # No cascading errors from the compiler-generated comparison.
+                    row, = self.report(self.main, 2)
+                    self.assertEqual((row["rule"], row["message"]), ("goose-error", "unknown type: Missing"))
+                    self.compare_editor(self.main, [row])
+                    self.main.write_text(source.replace("nowhere::Missing", "i64"))
+                    self.assertEqual(self.report(self.main, 0), [])
+
     def test_other_warnings_and_error_precedence(self):
         self.main.write_text("deprecated fn old() {}\nfn main() { old(); }")
         row, = self.report(self.main, 1)

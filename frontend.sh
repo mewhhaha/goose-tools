@@ -53,6 +53,21 @@ edit "$work/out/checker_rendering.goose" "p.nodes[descriptor].right = operation_
 # it ends the checker where a loop or an assignment looks through it.
 edit "$work/out/checker.goose" "result = check_type(p, TY_REF, base_ty, 0, -1, rflags);" \
     "result = if base_ty < 0 { -1 } else { check_type(p, TY_REF, base_ty, 0, -1, rflags) };"
+# Resolving a qualified name can fail while a user edits a signature.
+# Propagate that error before interning a reference with an invalid pointee.
+edit "$work/out/checker.goose" "        check_defer_pointee(p, c, element, n_tok);" \
+    "        if element < 0 { return -1; } check_defer_pointee(p, c, element, n_tok);"
+# Do not synthesize equality on an unresolved record. The helper looks up
+# the type of every field to decide between value and reference equality.
+edit "$work/out/checker.goose" 'return check_lower_operation(p, c, node, left, right, op_result, T_EQ);' \
+    'if p.diagnostics.len > 0 && p.types[op_result].kind == TY_STRUCT {
+                var field = p.types[op_result].first;
+                while field >= 0 {
+                    if p.nodes[field].type_id < 0 && (p.nodes[field].flags & F_PAD) == 0 { return -1; }
+                    field = p.nodes[field].next;
+                }
+            }
+            return check_lower_operation(p, c, node, left, right, op_result, T_EQ);'
 cp "$work/LICENSE" "$work/out/LICENSE"
 echo "$stamp" >"$work/out/STAMP"
 rm -rf src/frontend
