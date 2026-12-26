@@ -15,8 +15,14 @@ mkdir -p build
 work=$(mktemp -d build/frontend.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 git init -q "$work"
-git -C "$work" fetch -q --depth 1 "${GOOSE_TO_WASM:-https://github.com/mewhhaha/goose-to-wasm}" "$commit"
-git -C "$work" checkout -q "$commit" -- selfhost LICENSE
+git -C "$work" remote add origin "${GOOSE_TO_WASM:-https://github.com/mewhhaha/goose-to-wasm}"
+# The pinned tree includes large compiler fixtures. Only the files below
+# participate in checking, so let Git fetch their blobs on demand.
+git -C "$work" fetch -q --depth 1 --filter=blob:none origin "$commit"
+files=(/LICENSE)
+for m in "${modules[@]}"; do files+=("/selfhost/$m.goose"); done
+git -C "$work" sparse-checkout set --no-cone "${files[@]}"
+git -C "$work" checkout -q --detach "$commit"
 
 imports=""
 for m in "${modules[@]}"; do imports+="s/^import $m;/import frontend.$m;/;"; done
