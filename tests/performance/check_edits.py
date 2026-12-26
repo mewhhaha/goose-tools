@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_performance import COSTS, edit
 
 
-EDITS = {"costs": 3, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 5}
+EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
+         "buffers": 1, "builders": 1, "shrink": 5, "storage": 1}
 
 
 def fix_rows(path):
@@ -93,6 +93,43 @@ fn main() {
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
             check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+        # Collisions, hits, misses and re-insertion. Observe every slot,
+        # not just the count, to detect changes in backward-shift deletion.
+        check(path, "remove-collisions", b"""
+import std;
+import dictionary;
+fn trial(skip:bool) {
+    var d = dictionary<i64,i64> {};
+    var keys:i64[>..] = [];
+    for i in 4096 {
+        if (hash(i) & 127) == 0 {d.insert(i,i+1);keys.push(i);}
+    }
+    assert(keys.len >= 16);
+    for pass in 2 {
+        for k, i in keys {
+            if i % 2 == 0 {
+                if d.contains(k) { let _o = d.remove(k); }
+            } else if skip { print(i); }
+            else if d.contains(k) { d.remove(k); }
+            print(pass,k,d.count,d.slots.len);
+            for slot in d.slots { print(slot.key,slot.val,slot.tag); }
+        }
+        d.insert(keys[0],pass);
+    }
+}
+fn main(){trial(true);trial(false);}
+""", 2, False)
+        check(path, "trim-views", br"""
+import std;
+fn trial(s:const u8[:]) {
+    print(trim(trim(s)),trim_start(trim(s)),trim_end(trim(s)),
+          trim_start(trim_start(s)),trim_end(trim_end(s)));
+}
+fn main(){
+    trial("");trial(" ");trial("a");trial("\0");trial("x \t \r");
+    trial("\r\t\n \x0b\x0c");trial("\x80 \xff");trial("   a\0b  ");
+}
+""", 5, False)
         for fn in ("min", "max"):
             src = f'''import std;
 fn sample(s: const u8[:]) {{

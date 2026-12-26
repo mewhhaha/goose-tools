@@ -11,7 +11,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 18 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 19 warnings below affect the exit
 status. The 86 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -34,7 +34,8 @@ Profile a representative input before adopting an alternative.
 | `reuse-byte-test` | Equivalent byte membership tests, or two first-byte predicates | Reuse the boolean with the correct polarity. |
 | `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
 | `first-byte-test` | An inferred binding tests byte `position` for equality or inequality with zero | Guard the empty slice and compare one byte. |
-| `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. Manual review only. |
+| `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. |
+| `remove-once` | The only operation after `contains(k)` removes the same integer key using the same read-only probe. | Drop the membership guard. |
 | `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
 | `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
@@ -90,6 +91,20 @@ for performance results without unrelated compiler warnings.
 These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is
 outside this model. Never apply edits to a stale document.
+
+### Library edits
+
+- `repeat-trim` checks both resolved helper graphs, including `is_space`. On nonempty output
+  the inner call has already excluded whitespace at the requested edge. On empty output
+  the outer call slices from zero to zero, retaining the very same empty view. Only a bare
+  same-line call with a named parameter and no interior comments gets an edit.
+- `remove-once` checks that both specializations share one read-only `dict_probe` body,
+  including the integer hash and tag helpers. On a miss `remove` returns before the first
+  store. On a hit the same deletion still runs, including its backward shifts. The only
+  branch statement must discard the result or bind an unobserved scalar. A multiline
+  block or an `else` arm keeps its braces. Additional work or a compound condition rules
+  out the edit. Taking out a membership guard before `insert` would need a different proof,
+  since that operation checks room and may grow the table before testing the key.
 
 ### Buffer edits
 

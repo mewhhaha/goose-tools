@@ -430,6 +430,14 @@ fn perf_replacement(
     out: u8[>..]&
 ) {
     let name = token_text(p, row.reuse);
+    if row.rule == "remove-once" {
+        out.append(p.text[p.tokens[row.reuse].start..p.tokens[row.expression].end]);
+        return;
+    }
+    if row.rule == "repeat-trim" {
+        out.append(p.text[p.tokens[row.reuse].start..p.tokens[row.reuse + 3].end]);
+        return;
+    }
     if row.rule == "resize-zero" {
         out.append("clear()");
         return;

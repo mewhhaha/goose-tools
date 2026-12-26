@@ -1,6 +1,7 @@
 // dictionary.goose is a separate optional contract. A local module or a
 // --stdlib override with different probing or growth must not inherit it.
 import performance.flow;
+import performance.queries;
 
 const PERF_DICTIONARY: const u8[:] = embed_file("../../build/lint-dictionary.txt");
 
@@ -342,4 +343,118 @@ fn perf_dictionary(
             );
         }
     }
+}
+
+// contains and remove on an integer key call the same read-only probe.
+// A miss returns false before remove writes anything. On a hit, removing
+// the duplicate probe leaves the backward-shift deletion exactly as written.
+// Preserve the block scope for an else arm, a binding, or a multiline body.
+fn perf_remove_once(
+    p: const Program&,
+    scopes: const Scopes&,
+    lib: i64,
+    dict: i64,
+    step: PerfStep,
+    rows: LintRow[>..]&
+) -> bool {
+    let n = p.nodes[step.id];
+    let parent = p.nodes[step.parent];
+    let alternate = parent.kind == N_IF && parent.third == step.id;
+    if n.kind != N_IF ||
+        n.third >= 0 ||
+        n.right < 0 ||
+        p.tokens[n.token].kind != T_IF ||
+        (!alternate && parent.kind != N_BLOCK) ||
+        perf_std(p, dict, n.left) != "contains" { return false; }
+    let body = p.nodes[n.right];
+    if body.kind != N_BLOCK ||
+        body.first < 0 ||
+        body.right >= 0 ||
+        p.nodes[body.first].next >= 0 { return false; }
+    let stmt = p.nodes[body.first];
+    let bound = stmt.kind == N_VARIABLE;
+    if bound &&
+        (stmt.symbol < 0 ||
+            stmt.first >= 0 ||
+            stmt.left >= 0 ||
+            stmt.type_id != TYPE_BOOL ||
+            stmt.right < 0 ||
+            p.nodes[stmt.right].next >= 0 ||
+            (stmt.flags & (F_VAR | F_CONST | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE | F_MULTI | F_SYNTHETIC)) != 0) {
+        return false;
+    }
+    let call = if bound { stmt.right } else { body.first };
+    if perf_std(p, dict, call) != "remove" { return false; }
+    let key = perf_second(p, n.left);
+    let other = perf_second(p, call);
+    if (!perf_scalar(p, key) && !perf_value_binding(p, key)) ||
+        (!perf_scalar(p, other) && !perf_value_binding(p, other)) ||
+        p.nodes[key].type_id < TYPE_I8 ||
+        p.nodes[key].type_id > TYPE_U64 ||
+        !perf_equal_value(p, key, other) ||
+        !perf_same_place(
+            p,
+            perf_borrowed_place(p, n.left),
+            perf_borrowed_place(p, call)
+        ) { return false; }
+    let probe = perf_probe(p, dict, n.left);
+    if probe < 0 ||
+        perf_probe(p, dict, call) != probe ||
+        !perf_readonly(
+            p,
+            scopes,
+            lib,
+            p.symbols[probe].node,
+            dict
+        ) { return false; }
+    // Require a direct member call on a named path, with a single
+    // literal or name for the key. Drop no comments or source lines.
+    let open = body.token;
+    let close = p.nodes[call].token + 5;
+    if open <= n.token ||
+        close <= open ||
+        close >= p.tokens.len ||
+        p.tokens[open].kind != T_LCURLY ||
+        p.tokens[close].kind != T_RCURLY ||
+        p.tokens[close].source != p.tokens[n.token].source ||
+        p.tokens[close].end <= p.tokens[open].start ||
+        p.nodes[n.left].token != open - 4 ||
+        p.nodes[key].token != open - 2 ||
+        p.nodes[other].token != close - 3 ||
+        !perf_flat_tokens(p, n.token, open) { return false; }
+    for end in [open, close - 1] {
+        if end < 5 ||
+            p.tokens[end - 5].kind != T_DOT ||
+            p.tokens[end - 3].kind != T_LPAREN ||
+            p.tokens[end - 1].kind != T_RPAREN ||
+            (p.tokens[end - 2].kind != T_IDENT && p.tokens[end - 2].kind != T_INTLIT) {
+            return false;
+        }
+    }
+    if p.tokens[close - 1].kind != T_SEMI { return false; }
+    let let_prefix = bound &&
+        open + 3 < close &&
+        p.tokens[open + 1].kind == T_LET &&
+        p.tokens[open + 2].kind == T_IDENT &&
+        p.tokens[open + 3].kind == T_ASSIGN;
+    let flat = !alternate &&
+        (!bound || let_prefix) &&
+        (close + 1 >= p.tokens.len || p.tokens[close + 1].kind != T_SEMI) &&
+        perf_flat_tokens(p, open, close);
+    // Copy bytes from the original remove call instead of spelling a new
+    // lookup. Where needed the original braces retain the lexical scope.
+    perf_note(
+        p,
+        rows,
+        n.token,
+        "remove-once",
+        "Both calls use the same read-only dictionary probe on one integer key. On a hit the pair probes twice. A single remove returns on a miss before writing.",
+        false,
+        if flat {
+            if bound { open + 4 } else { open + 1 }
+        } else { open },
+        close,
+        if flat { close - 1 } else { close }
+    );
+    return true;
 }

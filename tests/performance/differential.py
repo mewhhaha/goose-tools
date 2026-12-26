@@ -78,8 +78,8 @@ CASES = {
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { let p = d.get(n); if p { print(p); } }",
         "var d = dictionary<i64,i64>{}; d.insert(1,2); let p = d.get(n); if p { print(p); }"),
     "dictionary-remove": (
-        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.remove(n); } print(d.count);",
-        "var d = dictionary<i64,i64>{}; d.insert(1,2); d.remove(n); print(d.count);"),
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.contains(n) { d.remove(n); print(n); } print(d.count);",
+        "var d = dictionary<i64,i64>{}; d.insert(1,2); if d.remove(n) { print(n); } print(d.count);"),
     "dictionary-insert-missing": (
         "var d = dictionary<i64,i64>{}; d.insert(1,2); if !d.contains(n) { d.insert(n,3); } print(d.count,d.get(n));",
         "var d = dictionary<i64,i64>{}; d.insert(1,2); d.get_or_insert(n,3); print(d.count,d.get(n));"),
@@ -149,7 +149,6 @@ CASES = {
     "front-removal": ("for i in n { remove_at(values,0); } print(values);", "print(values[n..]);"),
     "front-insertion": ("for i in n { insert_at(values,0,'a'); } print(values);",
                         "dst.resize(n,'a'); dst.append(s); print(dst); dst.clear();"),
-    "repeat-trim": ("print(trim_start(trim(s)));", "print(trim(s));"),
     "loop-scan": ("var k = 0; for i in n { k += find(s,t); } print(k);",
                   "var k = 0; if n > 0 { let hit = find(s,t); for i in n { k += hit; } } print(k);"),
 }

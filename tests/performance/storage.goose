@@ -23,6 +23,10 @@ fn sample(
     if d.contains(n) {
         d.insert(n, v);
     }
+    if d.contains(v) {
+        d.remove(v);
+        print(v);
+    }
     let replacement = v;
     if d.contains(n) {
         d.update(n, replacement) {

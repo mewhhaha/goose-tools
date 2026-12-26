@@ -62,12 +62,7 @@ fn perf_pack_input(
         x.symbol == p.nodes[n.first].symbol ||
         (p.nodes[n.first].next >= 0 &&
             x.symbol == p.nodes[p.nodes[n.first].next].symbol) { return false; }
-    let s = p.symbols[x.symbol];
-    return s.flags == 0 &&
-        s.node >= 0 &&
-        s.type_id == x.type_id &&
-        p.nodes[s.node].kind == N_BINDING &&
-        (p.nodes[s.node].flags & (F_VAR | F_REFERENCE)) == 0;
+    return perf_value_binding(p, id);
 }
 
 // A fixed endian extraction needs precisely 0, 8, ..., (count-1)*8,

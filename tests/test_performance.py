@@ -49,8 +49,8 @@ class Performance(unittest.TestCase):
         self.assertEqual([r["rule"] for r in rows], RULES)
         self.assertEqual(self.rows(COSTS, 1), rows[:4])
         self.assertEqual([r["severity"] for r in rows], ["warning"] * 4 + ["advice"] * 14)
-        self.assertEqual([r["rule"] for r in rows if "fix" in r], RULES[:3])
-        expected = ["find(s, t)", "rfind(s, t)", "position(s, q)", "trim_start", "find", "push",
+        self.assertEqual([r["rule"] for r in rows if "fix" in r], RULES[:4])
+        expected = ["find(s, t)", "rfind(s, t)", "position(s, q)", "trim_start(trim(s))", "find", "push",
                     "push", "copy", "concat", "concat", "split", "split", "words", "split", "words",
                     "insert_at", "remove_at", "find"]
         for r, token in zip(rows, expected):
@@ -67,7 +67,7 @@ class Performance(unittest.TestCase):
         forms = 0
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
-                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers", "builders", "shrink"))
+                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers", "builders", "shrink", "storage"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -87,9 +87,9 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (18, 86, 17, 34))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (19, 86, 19, 36))
         self.assertFalse(warnings & advice)
-        self.assertEqual(warnings - edited, {"repeat-trim"})
+        self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
         documented = re.findall(r"^\| `([a-z-]+)` \|", guide, re.MULTILINE)
         self.assertCountEqual(documented, warnings | advice)
@@ -103,11 +103,12 @@ class Performance(unittest.TestCase):
     def test_fix_individually_and_together(self):
         rows = self.rows(COSTS, 1)
         fixes = [r["fix"] for r in rows if "fix" in r]
-        self.assertEqual([f["newText"] for f in fixes], ["first", "last", "byte"])
+        self.assertEqual([f["newText"] for f in fixes], ["first", "last", "byte", "trim(s)"])
         for subset in [[fix] for fix in fixes] + [fixes]:
             self.entry.write_bytes(edit(COSTS.read_bytes(), subset))
-            result = self.rows(self.entry, 1, "--advice")
-            self.assertEqual([r["rule"] for r in result], RULES[len(subset):])
+            result = self.rows(self.entry, int(len(subset) < len(fixes)), "--advice")
+            expected = [r["rule"] for r in rows if r["fix"] not in subset]
+            self.assertEqual([r["rule"] for r in result], expected + RULES[4:])
 
     def test_close_controls(self):
         self.assertEqual(self.rows(CONTROLS, 0, "--advice"), [])
@@ -284,11 +285,66 @@ class Performance(unittest.TestCase):
     def test_storage(self):
         self.catalogue("storage", [
             ("dictionary-reserve", "insert"), ("dictionary-get", "get"),
-            ("dictionary-remove", "remove"), ("dictionary-insert-missing", "insert"),
-            ("dictionary-replace", "insert"), ("dictionary-upsert", "contains"),
+            ("remove-once", "if d.contains(n) {\n        d.remove(n);\n    }", "{\n        d.remove(n);\n    }"),
+            ("dictionary-insert-missing", "insert"),
+            ("dictionary-replace", "insert"), ("dictionary-remove", "remove"), ("dictionary-upsert", "contains"),
             ("dictionary-insert-missing", "insert"), ("dictionary-get", "get"),
             ("resize-copy", "resize"), ("resize-fill", "resize"),
         ])
+
+    def test_dictionary_single_probe_scope_and_call(self):
+        for phrase, change in [
+            ("if d.contains(n) { d.remove(n); }", "d.remove(n);"),
+            ("if d.contains(n) { let _o = d.remove(n); }", "d.remove(n);"),
+            ("if d.contains(n) { /* saved */ d.remove(n); }", "{ /* saved */ d.remove(n); }"),
+            ("if n>1 {print(n);} else if d.contains(n) { d.remove(n); }", "{ d.remove(n); }"),
+        ]:
+            with self.subTest(phrase=phrase):
+                self.entry.write_text("import std; import dictionary; fn f(n:i64) { "
+                                      "var d=dictionary<i64,i64>{}; d.insert(1,2); "
+                                      + phrase + " print(d.count);} fn main(){f(1); f(0);}")
+                row, = self.rows(self.entry, 1, "--advice")
+                self.assertEqual((row["rule"], row["fix"]["newText"]), ("remove-once", change))
+                self.entry.write_bytes(edit(self.entry.read_bytes(), [row["fix"]]))
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_dictionary_single_probe_limits(self):
+        for phrase in [
+            "if d.contains(n) { d.remove(n); } else { print(7); }",
+            "if d.contains(n) { let ok=d.remove(n); print(ok); }",
+            "if d.contains(n) { d.remove(m); }",
+            "if d.contains(n) { b.remove(n); }",
+            "if d.contains(n) && ready() { d.remove(n); }",
+            "if ready() && d.contains(n) { d.remove(n); }",
+            "if d.contains(n) { print(1); d.remove(n); }",
+            "if d.contains(next()) { d.remove(next()); }",
+            "if d.contains(/* why */ n) { d.remove(n); }",
+            "if d.contains(n) { var ok=d.remove(n); print(ok); }",
+            "if d.contains(n) { d.remove(n); print(7); }",
+        ]:
+            with self.subTest(phrase=phrase):
+                self.entry.write_text("import std; import dictionary; fn ready()->bool {print(7);return true;} "
+                                      "fn next()->i64 {print(0);return 1;} fn f(n:i64,m:i64) { "
+                                      "var d=dictionary<i64,i64>{};var b=dictionary<i64,i64>{}; d.insert(1,2); "
+                                      + phrase + " print(d.count);} fn main(){f(1,2);}")
+                self.assertEqual(self.rows(self.entry, 0), [])
+                self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--advice")))
+
+    def test_trim_edit_limits(self):
+        for outer in ("trim", "trim_start", "trim_end"):
+            for inner in ("trim", "trim_start", "trim_end"):
+                with self.subTest(inner=inner, outer=outer):
+                    prefix = "import std; fn f(s:const u8[:]) {print("
+                    suffix = ');} fn main(){f(" a ");}'
+                    self.entry.write_text(f"{prefix}{outer}({inner}(s)){suffix}")
+                    if inner == outer or inner == "trim":
+                        row, = self.rows(self.entry, 1)
+                        self.assertEqual(row["fix"]["newText"], inner + "(s)")
+                        self.entry.write_text(f"{prefix}{outer}(/* keep */ {inner}(s)){suffix}")
+                        row, = self.rows(self.entry, 1)
+                        self.assertNotIn("fix", row)
+                    else:
+                        self.assertEqual(self.rows(self.entry, 0), [])
 
     def test_dictionary_guards(self):
         for condition, expected in [

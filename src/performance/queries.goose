@@ -63,7 +63,8 @@ recursive fn perf_contract_body(
     scopes: const Scopes&,
     lib: i64,
     id: i64,
-    fuel: i64&
+    fuel: i64&,
+    dict: i64 = -1
 ) -> bool {
     if id < 0 { return true; }
     if fuel <= 0 { return false; }
@@ -105,14 +106,19 @@ recursive fn perf_contract_body(
                 let equality = (f.flags & F_SYNTHETIC) != 0 &&
                     n.token >= 0 &&
                     p.tokens[n.token].kind == T_EQ;
-                if !equality && p.tokens[f.token].source != lib { return false; }
-                if f.right < 0 || !perf_contract_body(
-                    p,
-                    scopes,
-                    lib,
-                    f.right,
-                    fuel
-                ) { return false; }
+                // A checked integer dictionary probe also calls its pinned tag helper.
+                if !equality &&
+                    p.tokens[f.token].source != lib &&
+                    (dict < 0 || perf_std(p, dict, id) != "dict_tag") { return false; }
+                if f.right < 0 ||
+                    !perf_contract_body(
+                        p,
+                        scopes,
+                        lib,
+                        f.right,
+                        fuel,
+                        dict
+                    ) { return false; }
             }
         }
     }
@@ -123,7 +129,8 @@ recursive fn perf_contract_body(
             scopes,
             lib,
             a,
-            fuel
+            fuel,
+            dict
         ) { return false; }
         a = p.nodes[a].next;
     }
@@ -136,7 +143,8 @@ recursive fn perf_contract_body(
             scopes,
             lib,
             n.left,
-            fuel
+            fuel,
+            dict
         ) { return false; }
     if n.kind != N_CAST &&
         !perf_contract_body(
@@ -144,14 +152,45 @@ recursive fn perf_contract_body(
             scopes,
             lib,
             n.right,
-            fuel
+            fuel,
+            dict
         ) { return false; }
     return perf_contract_body(
         p,
         scopes,
         lib,
         n.third,
-        fuel
+        fuel,
+        dict
+    );
+}
+
+// Resolve the exact non-capturing specialization. The mutation list
+// alone is not a purity guarantee. Walk the pinned callees as well.
+fn perf_readonly(
+    p: const Program&,
+    scopes: const Scopes&,
+    lib: i64,
+    callee: i64,
+    dict: i64 = -1
+) -> bool {
+    if callee < 0 || callee >= scopes.effects.len || scopes.effects[callee] {
+        return false;
+    }
+    let f = p.nodes[callee];
+    if f.kind != N_FUNCTION ||
+        f.right < 0 ||
+        (f.flags & (F_CAPTURE | F_NONLOCAL | F_CORO | F_THREAD | F_DIVERGES)) != 0 {
+        return false;
+    }
+    var fuel = 1024;
+    return perf_contract_body(
+        p,
+        scopes,
+        lib,
+        f.right,
+        fuel,
+        dict
     );
 }
 
@@ -182,12 +221,6 @@ fn perf_query(
     let boundary = name == "starts_with" || name == "ends_with";
     let n = p.nodes[id];
     let callee = p.symbols[n.symbol].node;
-    if callee >= scopes.effects.len || scopes.effects[callee] { return ""; }
-    let function = p.nodes[callee];
-    if function.right < 0 ||
-        (function.flags & (F_CAPTURE | F_NONLOCAL | F_CORO | F_THREAD | F_DIVERGES)) != 0 {
-        return "";
-    }
     if name == "min" || name == "max" {
         // Exclude the two-argument and user-comparator overloads.
         let origin = node_origin(p, callee);
@@ -222,13 +255,11 @@ fn perf_query(
         arg = a.next;
     }
     if arg >= 0 { return ""; }
-    var fuel = 1024;
-    if !perf_contract_body(
+    if !perf_readonly(
         p,
         scopes,
         lib,
-        function.right,
-        fuel
+        callee
     ) { return ""; }
     return name;
 }

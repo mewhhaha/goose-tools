@@ -279,3 +279,19 @@ fn perf_flat_tokens(
     }
     return true;
 }
+
+// A by-value loop binding is stable between two adjacent observations
+// in the same iteration. This does not imply stability across iterations.
+fn perf_value_binding(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    let x = p.nodes[id];
+    if x.kind != N_NAME ||
+        x.symbol < 0 ||
+        (x.flags & (F_SYNTHETIC | F_DISPATCH | F_LINEAR_MOVE)) != 0 { return false; }
+    let s = p.symbols[x.symbol];
+    return s.flags == 0 &&
+        s.node >= 0 &&
+        s.type_id == x.type_id &&
+        p.nodes[s.node].kind == N_BINDING &&
+        (p.nodes[s.node].flags & (F_VAR | F_REFERENCE)) == 0;
+}

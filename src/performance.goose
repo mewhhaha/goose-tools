@@ -58,6 +58,7 @@ fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&) {
 
 fn perf_trim(
     p: const Program&,
+    scopes: const Scopes&,
     lib: i64,
     id: i64,
     rows: LintRow[>..]&
@@ -72,14 +73,42 @@ fn perf_trim(
     let src = p.nodes[p.nodes[n.first].first];
     if src.kind != N_NAME ||
         src.symbol < 0 ||
-        p.symbols[src.symbol].flags != S_PARAMETER { return; }
+        p.symbols[src.symbol].flags != S_PARAMETER ||
+        !perf_readonly(
+            p,
+            scopes,
+            lib,
+            p.symbols[n.symbol].node
+        ) ||
+        !perf_readonly(
+            p,
+            scopes,
+            lib,
+            p.symbols[p.nodes[n.first].symbol].node
+        ) { return; }
+    let k = n.token;
+    let simple = k + 6 < p.tokens.len &&
+        p.nodes[n.first].token == k + 2 &&
+        src.token == k + 4 &&
+        p.tokens[k].kind == T_IDENT &&
+        p.tokens[k + 1].kind == T_LPAREN &&
+        p.tokens[k + 2].kind == T_IDENT &&
+        p.tokens[k + 3].kind == T_LPAREN &&
+        p.tokens[k + 4].kind == T_IDENT &&
+        p.tokens[k + 5].kind == T_RPAREN &&
+        p.tokens[k + 6].kind == T_RPAREN &&
+        (k == 0 ||
+            (p.tokens[k - 1].kind != T_COLONCOLON && p.tokens[k - 1].kind != T_DOT)) &&
+        perf_flat_tokens(p, k, k + 6);
     perf_note(
         p,
         rows,
         n.token,
         "repeat-trim",
         "The inner byte trim already covers this boundary. The outer trim repeats the boundary test. Keep the inner call alone.",
-        false
+        false,
+        if simple { k + 2 } else { -1 },
+        if simple { k + 6 } else { -1 }
     );
 }
 
@@ -99,8 +128,7 @@ fn performance_checks(
         if s.library && s.text_len > 0 && source_text(p, i) == PERF_STD {
             lib = i;
         }
-        if advice &&
-            s.library &&
+        if s.library &&
             s.text_len > 0 &&
             source_text(p, i) == PERF_DICTIONARY {
             dict = i;
@@ -117,7 +145,6 @@ fn performance_checks(
         uses.resize(p.symbols.len, 0);
     }
     var single_thread = !p.has_unsafe_ref_cast;
-    // Only checked query bindings, trims and buffer shrinks can emit warnings.
     // Reuse the token census to avoid a whole-program walk in their absence.
     // These are necessary conditions only. The live walk still has to prove
     // every contract, including which specialization the caller reached.
@@ -127,7 +154,10 @@ fn performance_checks(
             if n.kind == N_CALL &&
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library &&
-                (perf_builtin(p, id, 26) || perf_builtin(p, id, 28)) {
+                (perf_builtin(p, id, 26) ||
+                    perf_builtin(p, id, 28) ||
+                    dict >= 0 &&
+                    perf_std(p, dict, id) == "remove") {
                 possible = true;
             } else if n.kind == N_CALL &&
                 n.first >= 0 &&
@@ -285,7 +315,21 @@ fn performance_checks(
                         reduced = perf_drain(p, step, rows);
                     }
                 }
+                if n.kind == N_IF &&
+                    single_thread &&
+                    lib >= 0 &&
+                    dict >= 0 {
+                    reduced = perf_remove_once(
+                        p,
+                        scopes,
+                        lib,
+                        dict,
+                        step,
+                        rows
+                    );
+                }
                 if advice &&
+                    !reduced &&
                     lib >= 0 &&
                     dict >= 0 &&
                     single_thread &&
@@ -374,6 +418,7 @@ fn performance_checks(
                     if single_thread {
                         perf_trim(
                             p,
+                            scopes,
                             lib,
                             id,
                             rows
