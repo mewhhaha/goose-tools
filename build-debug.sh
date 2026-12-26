@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 stage=$(mktemp -d build/debug.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
-cp debug/main.goose "$stage"
+cp debug/*.goose "$stage"
 for dir in types decode validate runtime goose_host; do
     cp -R "${WTIME_SRC:-../wtime/src}/$dir" "$stage/"
 done

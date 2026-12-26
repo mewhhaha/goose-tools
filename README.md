@@ -1,7 +1,8 @@
 # goose-tools
 
-A formatter and a language server for [Goose](https://github.com/aardappel/goose), written in Goose. They need no
-upstream Goose installed.
+A formatter, language server and [interactive worker debugger](#interactive-worker-debugger)
+for [Goose](https://github.com/aardappel/goose), written in Goose. You can build
+them without an upstream Goose installation.
 
 ```sh
 ./build.sh                          # Linux x86-64; fetches pinned tools
@@ -11,7 +12,7 @@ bin/goose-tools lsp                 # for an editor to start
 ```
 
 `goosew` compiles it to WebAssembly and `wtime-aot` that to one sandboxed executable. The pinned releases are in
-`build.sh`; `bin/goose-tools` gives the executable leave to open files and to read `$PWD`.
+`build.sh`. The launcher gives the formatter and language server access to files and `$PWD`.
 
 ## Formatter
 
@@ -96,87 +97,159 @@ language-servers = ["goose-tools"]
 
 ## Interactive worker debugger
 
-Build from sibling checkouts on Linux x86-64 with
-[the wtime replay host](https://github.com/mewhhaha/wtime/pull/114) and
-[the goosew source map](https://github.com/mewhhaha/goose-to-wasm/pull/100).
-Use the bootstrap versions pinned in `build.sh` (on PATH, or set `GOOSEW`
-and `WTIME_AOT`). The normal formatter and LSP build stays independent.
+Build on Linux x86-64 with Git, Bash, curl and standard Linux tools. The
+optional build fetches pinned compiler and runtime sources, builds a
+sandboxed goosew and wtime-based debugger, and prepares the examples.
+The formatter and language server have a separate build.
 
 ```sh
-./build-debug.sh
-tests/debug/build.sh
-bin/goose-tools debug build/worker.wasm --input 7
+./build.sh --debug
+bin/goose-tools debug tests/debug/queue.goose --input 7 --save build/queue.gtrace
 ```
 
-With no trailing commands the debugger records one complete run, stops at
-the first mapped statement, and prompts for each command. For example, try
-these commands one at a time.
+Type commands at the prompt as you explore. The debugger records one complete
+run before the first prompt. A stop shows values **before** its statement.
+The number after `#` counts visits from zero. The number after the filename
+is a source line. Omit `--save` for an in-memory session.
+
+### Find the bad dispatch
+
+The queue has jobs costing 7, 8 and 9 units. Worker 0 can handle 29 to 31
+units, depending on two host reads. The total should be 24. Why did the
+simulation send the jobs to worker 1?
 
 ```text
-(goose) break 14
+(goose) break 13 if charge > candidate
 (goose) continue
+#14 queue.goose:13
+    estimate |             total += charge;
 (goose) locals
-#6 tests/debug/worker.goose:14 queued=7 tick=1 jitter=1 east=8 west=2 chosen=0
-(goose) back
-(goose) locals
-#5 tests/debug/worker.goose:13 queued=7 tick=1 jitter=1 east=8 west=2
+#14 queue.goose:13 depth=7 urgent=true total=7 i=1 candidate=8 charge=16
+(goose) rwatch charge
+charge first visible at #14 = 16. Returning to #13 before it entered scope.
+#13 queue.goose:12
+    estimate |             let charge = if i == 1 { candidate * 2 } else { candidate };
 (goose) step
+(goose) finish
+(goose) locals
 (goose) replay
-replay matched worker=0 memory_bytes=16777216
+replay matched worker=1 memory_bytes=16777216
 (goose) quit
 ```
 
-Worker 0 is east. Why send it another job when it already has eight and west has
-two? Rewind to line 13 and inspect the operands of `east > west`. The comparison
-selects the busier worker. Run the same session with `build/fixed.wasm`, where
-the fixture build changes only `>` to `<`. Input 7 always makes east longer,
-regardless of clock and random bits. The corrected decision is `chosen=1`.
+The second job was counted twice, bringing the total to 32. To work backwards
+without knowing which job failed, try `break 16`, `continue`, `locals`, then
+`rwatch total` twice in a fresh session. The first jump explains the change
+from 23 to 32. The second catches the jump from 7 to 23. Use `bt`, `up` and
+`locals` to check the input in the caller.
 
-| At the prompt | Effect |
-| --- | --- |
-| `break 14` or `break tests/debug/worker.goose:14` | Mark every recorded visit in the current or named file |
-| `continue` | Seek the next marked stop, or verify through completion |
-| `list`, `breakpoints` | Show recorded stops or just marked stops |
-| `clear 14`, `clear` | Remove a location or all breakpoints |
-| `step`, `back`, `locals` | Move by one recorded statement or inspect pre-statement values |
-| `restart`, `replay` | Return to the first stop or verify to the end of the same recording |
-| `help`, `quit` | Show the command list or exit. EOF also exits. |
+### Test a fix on the same recorded inputs
 
-Each seek starts a fresh wtime Store and checks the prefix, so cost grows
-with distance from the start. State stays in process. To run without prompts,
-append commands to the launch line. In this mode `break=FILE:LINE` immediately
-seeks the next match. Command errors exit with status 2 in scripts and leave
-the cursor unchanged at the prompt.
+The build makes `correct.wasm` by changing line 12 to `let charge = candidate;`.
+Compare that change against the recording, even after the original source
+has changed or been deleted.
 
 ```sh
-bin/goose-tools debug build/worker.wasm --input 7 \
-    break=tests/debug/worker.goose:13 locals step locals back locals replay
+bin/goose-tools debug --open build/queue.gtrace --compare build/correct.wasm
+```
+
+```text
+Reused 3 recorded reads. Both replays verified.
+First local difference at #14  charge 16 -> 8
+  before  queue.goose:12 |             let charge = if i == 1 { candidate * 2 } else { candidate };
+  after   correct.goose:12 |             let charge = candidate;
+First host difference at event #3  dispatch 1 -> 0
+Dispatches 1 -> 1   Outcome worker=1 -> worker=0
+```
+
+The prompt opens on the **original** execution at the first difference.
+Try `locals`, `back` and `diff`. You can also use `--compare my-fix.goose`
+with a live run or a saved file. Each build must replay independently and
+consume the same input, clock and random reads in order. A changed read
+sequence fails. Locals are compared along the common sequence of visits by
+function name, line, call depth and caller stop. A changed layout may end
+the comparison early. Matching mapped values alone cannot establish
+program equivalence.
+
+To investigate a failure, try
+`bin/goose-tools debug build/trap.wasm --input 7`. A checked divide by zero
+lands on the last mapped statement. `locals` shows `load=32`. `back` returns
+to the estimate that produced it. `replay` verifies the same trap.
+
+### Prompt reference
+
+| Command | Effect |
+| --- | --- |
+| `break 13`, `break queue.goose:13` | Mark recorded visits in the selected frame's file or an explicit file |
+| `break 13 if i == 1` | Filter by a scalar condition. Separate the operands and operator with spaces |
+| `breakpoints`, `clear 13`, `clear` | List marked stops, remove a location, or clear all |
+| `continue`, `rc` | Seek the next or previous breakpoint. Continuing past the last one verifies completion |
+| `step`, `back`, `next`, `finish` | Step into, reverse one statement, step over, or return to the caller |
+| `rnext`, `rfinish` | Step back over a call, or rewind directly to the caller's pre-call statement |
+| `watch total`, `rwatch total` | Find the next observed change or return to the statement preceding a change or first observation |
+| `locals`, `print total` | Show all mapped locals or one typed value. Shadowed bindings are marked `[outer]` |
+| `bt`, `frame 1`, `up`, `down` | Inspect the call stack. Frame 0 is innermost. Caller values are the last observation before the call |
+| `source`, `list`, `list all` | Show nearby mapped source, nearby stops, or the full execution |
+| `goto 14`, `restart`, `diff` | Seek by stop number, return to stop 0, or revisit a comparison |
+| `events`, `stats` | List host events or see limits in use and where the last seek resumed |
+| `replay`, `help`, `quit` | Verify the run from the start, list commands, or exit. EOF also exits |
+
+Conditions accept `==`, `!=`, `<`, `<=`, `>` and `>=`. Use an integer or
+boolean literal or a same-type local on the right. Floating-point values
+can be inspected. There is no expression evaluator. Watches follow the
+same binding and invocation at mapped stops. Writes between observations
+can go unseen.
+
+### Scope, privacy and limits
+
+- Use a single `.goose` file with standard library imports, or supply a
+  direct Goose Wasm module compiled with `-O0 --target wasm-direct --wasm-debug-map`.
+  Optimized guests, aggregates and values without a mapped scalar Wasm slot
+  are outside this debugger. Older v1 maps retain limited i64 support.
+- The compiler sees only a private copy of that file and the bundled
+  standard library. The debugger receives selected bytes and commands over
+  stdin. Map names are display labels and never authorize file access.
+  The guest has no filesystem, network, process or environment access.
+- The single-threaded host allows integer input (0 to 1,000,000), clock
+  and random reads, simulated dispatches, debug probes and checked aborts.
+  Unsupported calls, shared memory, start sections and resource failures
+  reject the run. Limits include 1 MiB per module, 64 MiB guest memory,
+  10 million fuel, 65,536 stops, 1,048,576 mapped values and 4,096 host events.
+- **Keep recordings private.** They include the original module, constants,
+  mapped source excerpts and host reads. `--save` creates a new file with
+  mode 0600 and refuses to overwrite an existing path. On reopening, wtime
+  validates the file and rebuilds the history inside the sandbox. Checksums
+  detect corruption and do not authenticate the author.
+- wtime can checkpoint every 256 probes within a 32 MiB logical budget.
+  Seeks resume from the nearest eligible checkpoint or from the beginning.
+  Full replay always starts fresh and checks ordered events, stops, locals,
+  termination, globals and guest memory. See the
+  [runtime format and limits](https://github.com/mewhhaha/wtime/blob/a0ab5141045260caccb9cebdc090f9558d11631d/docs/worker-replay.md).
+
+### Automation and measurements
+
+Appending commands selects batch mode. `break=FILE:LINE` immediately seeks
+the next match. Command errors exit with status 2 in batch mode. At the
+prompt a bad command leaves the cursor unchanged.
+
+```sh
+bin/goose-tools debug build/queue.wasm --input 7 goto=14 locals back locals replay
 python3 -B tests/test_debug.py
 python3 -B tests/debug/measure.py
 ```
 
-The debugger embeds the decoded interpreter from `../wtime/src` (`WTIME_SRC`).
-The fixture script builds a temporary copy of the compiler from
-`../goose-to-wasm` (`GOOSE_TO_WASM`), compiles the worker both with and without
-`--wasm-debug-map`, and runs the runtime's divergence tests. A stock compiler's
-function names alone cannot supply stops or local slots.
+The script reports medians of nine batches on a short worker and a
+2,500-job loop. The plain module (`--normal N`) has no probes. The mapped
+one (`--bench N`) runs without recording, with recording, then with full
+verification. Each batch discards one warmup. Timings include a fresh
+Store, linking, instantiation and execution. They exclude compilation,
+decode, process startup and display. Separate back-step measurements
+include pipes and prompt display. Results depend on the machine and guest.
 
-The launcher sends the Wasm bytes and terminal commands over stdin to the
-sandboxed debugger with no filesystem or environment grants. The guest sees
-only a bounded integer input (0..1000000), clock, random word and one simulated
-dispatch. Unsupported imports, Goose output calls, shared memory and start
-sections fail. The first slice supports direct, unoptimized Goose Wasm, outer
-function-block statements and prior simple i64 declarations in Wasm locals.
-Map labels are never opened as paths. The runtime validates indexes and types
-but cannot establish that a label describes the original source. Recording
-must complete successfully. There is no persisted trace or optimized guest
-debugging.
-
-`--normal N` runs without recording. `--bench N` measures no recording, recording
-and verified replay on the same instrumented module. Both discard one warmup.
-The measurement script also times the plain module. Timings include fresh Store
-creation, linking, instantiation and execution, excluding decode, compilation,
-process startup and display. They describe this small fixture only.
+For local compiler or runtime development, point `GOOSE_TO_WASM` at a
+compatible compiler checkout and `WTIME_SRC` at the runtime's `src` directory
+when running `./build.sh --debug`. `GOOSE_OPT` controls the debugger host.
+Debug guests always use checked `-O0`.
 
 ## Tests
 
