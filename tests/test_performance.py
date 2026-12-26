@@ -424,6 +424,9 @@ class Performance(unittest.TestCase):
         self.entry.write_bytes(after)
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
+    def test_encoded_bytes(self):
+        self.catalogue("encoding", [("byte-pushes", "push")] * 3)
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

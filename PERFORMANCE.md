@@ -103,7 +103,7 @@ The mutation rules require review of all intermediate states and failure points.
 | `fill-loop` | One invariant scalar is pushed for each integer iteration. Check a single resize with fill. |
 | `multiple-fills` | Two independent buffers receive invariant values in one loop. Check separate bulk resizes. |
 | `bulk-push` | The actual `push_n` specialization loops over builtin push. Consider a checked final length and resize. |
-| `byte-pushes` | Adjacent scalar byte pushes publish length separately. Consider a fixed append of two to eight bytes. |
+| `byte-pushes` | Adjacent byte pushes publish length separately. Includes wrapping casts of immutable integers, literal shifts and masks. Consider a fixed append of two to eight bytes. |
 | `literal-byte-loop` | A loop pushes a short fixed list of literal bytes. Consider a fixed byte append. |
 | `packed-bytes` | Fixed shifts extract two to eight bytes from one scalar. Preserve shift order and conversions in a fixed append. |
 | `literal-appends` | Adjacent literal appends grow one destination separately. Consider combining literals. |

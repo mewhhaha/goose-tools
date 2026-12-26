@@ -25,6 +25,52 @@ fn perf_contiguous(
     return perf_raw_sequence(p, x.left, p.types[perf_receiver(p, dst)].element);
 }
 
+// Encoders commonly assemble bytes by shifting an immutable integer,
+// masking or setting tag bits, then truncating. Limit this to closed
+// operations with literal in-range shifts and an explicit wrapping cast.
+// A fixed append evaluates every element before the first write.
+recursive fn perf_bits(
+    p: const Program&,
+    id: i64,
+    depth: i64
+) -> bool {
+    if id < 0 || depth <= 0 { return false; }
+    let n = p.nodes[id];
+    if n.type_id < TYPE_I8 ||
+        n.type_id > TYPE_U64 ||
+        (n.flags & (F_CHECKED | F_DISPATCH | F_DIVERGES | F_LINEAR_MOVE)) != F_CHECKED {
+        return false;
+    }
+    // check_conversion can narrow an integer literal in context,
+    // leaving a synthetic N_INTEGER at the original literal token.
+    if (n.flags & F_SYNTHETIC) != 0 {
+        return n.kind == N_INTEGER &&
+            n.token >= 0 &&
+            p.tokens[n.token].kind == T_INTLIT;
+    }
+    if perf_scalar(p, id) { return true; }
+    if n.kind != N_BINARY || n.left < 0 || n.right < 0 { return false; }
+    if n.integer == T_SHR {
+        let amount = p.nodes[n.right];
+        return amount.kind == N_INTEGER &&
+            amount.integer >= 0 &&
+            amount.integer < p.types[n.type_id].count &&
+            perf_bits(p, n.left, depth - 1);
+    }
+    return (n.integer == T_BITAND ||
+            n.integer == T_BITOR ||
+            n.integer == T_XOR) &&
+        perf_bits(p, n.left, depth - 1) && perf_bits(p, n.right, depth - 1);
+}
+
+fn perf_push_byte(p: const Program&, id: i64) -> bool {
+    let n = p.nodes[id];
+    return n.type_id == TYPE_U8 && (perf_bits(p, id, 1) ||
+            n.kind == N_CAST &&
+            (n.flags & (F_UNSIGNED | F_SYNTHETIC | F_DISPATCH)) == F_UNSIGNED &&
+            perf_bits(p, n.left, 5));
+}
+
 fn perf_batch_kind(
     p: const Program&,
     a: i64,
@@ -45,9 +91,7 @@ fn perf_batch_kind(
     let y = p.nodes[j];
     if perf_builtin(p, a, 24) && perf_builtin(p, b, 24) &&
         perf_byte_builder(p, ty) &&
-        x.type_id == TYPE_U8 &&
-        y.type_id == TYPE_U8 &&
-        perf_scalar(p, i) && perf_scalar(p, j) { return 1; }
+        perf_push_byte(p, i) && perf_push_byte(p, j) { return 1; }
     if perf_builtin(p, a, 25) && perf_builtin(p, b, 25) {
         if x.kind == N_STRING &&
             y.kind == N_STRING &&
@@ -81,7 +125,7 @@ fn perf_batch(
             rows,
             a.token,
             "byte-pushes",
-            "Adjacent byte pushes update one buffer length separately. At -O2 a fixed append of 2 to 8 bytes can reserve and publish once in direct Wasm. Review partial writes and failure order."
+            "Adjacent byte pushes update one buffer length separately. At -O2 a fixed append of 2 to 8 u8 values can reserve and publish once in direct Wasm. Review partial writes and failure order."
         );
     } else if kind == 2 {
         perf_note(

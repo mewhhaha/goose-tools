@@ -44,6 +44,25 @@ fn main() {
 }
 """, "for i in 4 { dst.push((n >> (8*i)) as! u8); }",
          "dst.append([n as! u8,(n>>8) as! u8,(n>>16) as! u8,(n>>24) as! u8]);"),
+    "byte-pushes": ("""
+fn encode(dst: u8[>..]&, v: u32) {
+    dst.push(v as! u8);
+    dst.push((v >> 8) as! u8);
+    dst.push((v >> 16) as! u8);
+    dst.push((v >> 24) as! u8);
+}
+fn main() {
+    var dst: u8[>..] = [];
+    for n in 1048576 { encode(dst, (n * 4097) as! u32); }
+    var total = 0;
+    for c in dst { total += c; }
+    print(total, dst.len);
+}
+""", """dst.push(v as! u8);
+    dst.push((v >> 8) as! u8);
+    dst.push((v >> 16) as! u8);
+    dst.push((v >> 24) as! u8);""",
+         "dst.append([v as! u8,(v>>8) as! u8,(v>>16) as! u8,(v>>24) as! u8]);"),
     "duplicate-scan": ("""
 import std;
 fn scan(s: const u8[:], t: const u8[:]) -> i64 {
