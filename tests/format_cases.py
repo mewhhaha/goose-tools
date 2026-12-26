@@ -25,10 +25,7 @@ GOLDEN = [
      '}\n'
      '\n'
      'fn f<T>(x: T) -> bool {\n'
-     '    let p = Pair<i64, Foo<Bar<i64>>> {\n'
-     '        1,\n'
-     '        g<i64>(2)\n'
-     '    };\n'
+     '    let p = Pair<i64, Foo<Bar<i64>>> { 1, g<i64>(2) };\n'
      '    x < y && y > z\n'
      '}\n'),
     ("UFCS type arguments and field comparisons",
@@ -47,13 +44,7 @@ GOLDEN = [
     ("types",
      "fn f(p: Node&<u32 in pool>, q: u8 [ : ], r: i32 [ > .. < ], s: Shape .. ?, t: u8[ ..16 ]) "
      "{ let x = y as ! u8; let z = w [1 ..] [.. ^1]; }\n",
-     'fn f(\n'
-     '    p: Node&<u32 in pool>,\n'
-     '    q: u8[:],\n'
-     '    r: i32[>..<],\n'
-     '    s: Shape..?,\n'
-     '    t: u8[..16]\n'
-     ') {\n'
+     'fn f(p: Node&<u32 in pool>, q: u8[:], r: i32[>..<], s: Shape..?, t: u8[..16]) {\n'
      '    let x = y as! u8;\n'
      '    let z = w[1..][..^1];\n'
      '}\n'),
@@ -66,12 +57,7 @@ GOLDEN = [
      '    scratch: i64[>..<]\n'
      '}\n'
      '\n'
-     'var pool = State<Node> {\n'
-     '    [],\n'
-     '    []\n'
-     '}\n'
-     '\n'
-     ';\n'
+     'var pool = State<Node> { [], [] };\n'
      '\n'
      'fn f(p: Node&<u32 in pool.items>, i: u32 in pool.items) {\n'
      '    let root = pool.items[i];\n'
@@ -86,10 +72,7 @@ GOLDEN = [
      '    const for <k, v> in fields<P> {\n'
      '        print(k);\n'
      '    }\n'
-     '    let p = P {\n'
-     '        x: 1,\n'
-     '        ..\n'
-     '    };\n'
+     '    let p = P { x: 1, .. };\n'
      '    let q = ::a + ns::b;\n'
      '    for i in 0..n {}\n'
      '}\n'),

@@ -10,12 +10,8 @@ import syntax.parser;
 import lsp.documents;
 
 // The client's `entryFiles`, and its workspace folders, as paths.
-var entry_files = Paths {}
-
-;
-var workspace_folders = Paths {}
-
-;
+var entry_files = Paths {};
+var workspace_folders = Paths {};
 
 const ROOT_CANDIDATES: i64 = 400; // Files read in the search for a root.
 const ROOT_LEVELS: i64 = 8; // Directories up from the file.
@@ -41,9 +37,7 @@ root struct ImportCache {
     imports: Import[>..] = []
 }
 
-var import_cache = ImportCache {}
-
-;
+var import_cache = ImportCache {};
 
 fn forget_imports() {
     import_cache.text.clear();

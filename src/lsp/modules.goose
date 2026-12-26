@@ -106,9 +106,7 @@ fn module_name(
 }
 
 // The standard library's, read once.
-var library_exports = Exports {}
-
-;
+var library_exports = Exports {};
 var library_read: bool = false;
 
 fn read_library() {

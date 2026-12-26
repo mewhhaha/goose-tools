@@ -82,12 +82,8 @@ root struct State {
 }
 
 // For checking the lifetimes of the programs `a` and `b`.
-var scopes_a = Scopes {}
-
-;
-var scopes_b = Scopes {}
-
-;
+var scopes_a = Scopes {};
+var scopes_b = Scopes {};
 
 struct Server {
     s: State&,

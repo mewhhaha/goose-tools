@@ -236,7 +236,11 @@ fn collect(
     }
 }
 
-const STYLE_WIDTH: i64 = 88;
+const STYLE_WIDTH: i64 = 100;
+const TABLE_ROW: i64 = 8;
+// Breaking a tiny group at the end of a long expression strands the
+// argument or branch on a line of its own without shortening the prefix.
+const MIN_WRAP: i64 = 16;
 
 struct Group {
     width: i64 = 0,
@@ -245,7 +249,7 @@ struct Group {
     vertical: bool = false,
     nested: bool = false,
     statements: i64 = 0,
-    semi: bool = false,
+    table: bool = false,
     arrow: bool = false,
 }
 
@@ -312,8 +316,8 @@ fn finish_clause(
     clause: Clause,
     column: i64
 ) {
-    let split = pending.len - clause.first >= 3 ||
-        column - clause.column > 72;
+    let split = pending.len - clause.first >= 4 ||
+        column - clause.column > 88;
     while pending.len > clause.first {
         let j = pending.pop();
         if split &&
@@ -384,6 +388,20 @@ fn clauses(src: const u8[:], y: Layout&) {
     }
 }
 
+// Dense numeric tables keep up to eight values on a row. Check only
+// the list's own items. A comment, operator or nested expression opts
+// the whole list out at its first nonliteral token.
+fn plain_numbers(y: const Layout&, start: i64, end: i64) -> bool {
+    var count = 0;
+    for i in start + 1..end {
+        let it = y.items[i];
+        if is_tok(it, T_COMMA) { continue; }
+        if !is_tok(it, T_INT) && !is_tok(it, T_FLT) { return false; }
+        count++;
+    }
+    return count >= TABLE_ROW;
+}
+
 // Measure each list once. Count only its own separators. A single argument
 // can hug a multiline child, e.g. draw(Rect { ... }), without extra lines.
 fn measure(
@@ -411,9 +429,6 @@ fn measure(
             if is_tok(it, T_COMMA) {
                 groups[top].commas++;
             }
-            if is_tok(it, T_SEMI) {
-                groups[top].semi = true;
-            }
             if is_tok(it, T_FATARROW) {
                 groups[top].arrow = true;
             }
@@ -433,32 +448,25 @@ fn measure(
                 last--;
             }
             let trailing = is_tok(y.items[last], T_COMMA);
-            let head = y.items[o + 1];
-            let exit = is_tok(head, T_RETURN) ||
-                is_tok(head, T_BREAK) ||
-                is_tok(
-                    head,
-                    T_CONTINUE
-                );
-            let short_value = (open.roles & R_BRANCH) != 0 &&
-                (!g.semi ||
-                    exit) &&
+            let short_body = (open.roles & R_CONTROL) != 0 &&
                 g.statements == 1 &&
                 !g.nested &&
-                flat - g.width <= 24;
-            // Keep short calls compact. Give declarations and data their own
-            // lines sooner, where reviewers compare individual members.
-            let call = open.tok == T_LPAREN && (open.roles & R_PARAMS) == 0;
-            let many = g.commas >= (if call { 3 } else { 2 });
-            let fields = (open.roles & R_FIELDS) != 0 ||
-                open.tok == T_LCURLY &&
-                g.commas > 0;
+                flat - g.width <= 36;
+            // Put a short call or literal on one line. Keep declarations
+            // easier to scan by limiting the number of named parameters.
+            let many = g.commas >= (if (open.roles & R_PARAMS) != 0 { 5 } else { 8 });
+            let fields = (open.roles & R_FIELDS) != 0;
+            g.table = open.tok == T_LBRACKET &&
+                list &&
+                g.commas >= TABLE_ROW - 1 &&
+                plain_numbers(y, o, i);
             if i > o + 1 &&
                 (body &&
-                    !short_value ||
+                    !short_body ||
                     (open.roles & R_ARMS) != 0 ||
                     list &&
-                    (many ||
+                    (g.table ||
+                        many ||
                         fields ||
                         trailing ||
                         g.nested &&
@@ -472,7 +480,7 @@ fn measure(
                 g.vertical = false;
             }
             g.width = if (list ||
-                short_value) &&
+                short_body) &&
                 !g.nested &&
                 i > o + 1 { flat - g.width } else { 0 };
             groups[o] = g;
@@ -496,8 +504,8 @@ fn major_decl(t: i64) -> bool {
         t == T_IDENT;
 }
 
-// Never merge source lines that contain tokens. No padding depends on
-// neighboring identifiers, type widths or comments.
+// Keep source line breaks except for a detached global terminator.
+// No padding depends on neighboring identifiers, type widths or comments.
 fn layout(
     src: const u8[:],
     l: const Lexed&,
@@ -512,6 +520,7 @@ fn layout(
     var indent = 0;
     var last = -1;
     var declaration = -1;
+    var row = 0;
     for it, i in y.items {
         var close = -1;
         for _ in it.closes as i64 {
@@ -537,11 +546,19 @@ fn layout(
             let entry = list &&
                 prev.tok == T_COMMA ||
                 (it.roles & (R_ARM | R_STATEMENT)) != 0;
-            let boundary = close < 0 &&
-                top < 0 &&
-                (prev.tok == T_SEMI ||
-                    prev.tok == T_RCURLY);
-            if close >= 0 && groups[close].vertical {
+            // The closing brace of a global initializer may be followed
+            // by a field, operator, else or semicolon in the same expression.
+            let boundary = (it.roles & R_DECLARATION) != 0;
+            // A plain table cannot contain a group, so one counter
+            // suffices. Honor existing row breaks without shifting later
+            // values when an earlier row gains a member.
+            if close < 0 && vertical && groups[top].table && it.tok != T_COMMA {
+                if first || row >= TABLE_ROW || col + 2 + width(src[it.start..it.end]) > STYLE_WIDTH {
+                    lines = max(lines, 1);
+                }
+                row = if lines > 0 { 1 } else { row + 1 };
+            }
+            else if close >= 0 && groups[close].vertical {
                 lines = 1;
             }
             else if close < 0 && vertical && first {
@@ -582,6 +599,14 @@ fn layout(
             if boundary {
                 declaration = it.tok;
             }
+            // Reattach a lone terminator without crossing or moving a comment.
+            if top < 0 &&
+                prev.tok == T_RCURLY &&
+                it.tok == T_SEMI &&
+                last == i - 1 &&
+                (i + 1 == y.items.len || y.items[i + 1].kind == I_TOKEN || y.items[i + 1].nl > 0) {
+                lines = 0;
+            }
             // Preserve documentation adjacency and blank lines around comments.
             if last < i - 1 && it.nl > 0 {
                 lines = min(it.nl, 2);
@@ -614,7 +639,7 @@ fn layout(
             groups[i].indent = if is_block(it) {
                 min(base, MAX_INDENT)
             } else { indent };
-            if groups[i].width > 0 && col + groups[i].width > STYLE_WIDTH {
+            if groups[i].width > MIN_WRAP && col + groups[i].width > STYLE_WIDTH {
                 groups[i].vertical = true;
             }
             stack.push(i);

@@ -13,9 +13,7 @@ struct Target {
 const NO_TARGET: Target = Target {
     source: -1,
     token: -1
-}
-
-;
+};
 
 // Per token of the program, the node that says most about it.
 var token_nodes: i32[>..] = [];
@@ -337,12 +335,8 @@ fn locals_at(
 
 // The source that lexed_text holds the tokens of, in the indexed program.
 var lexed_source: i64 = -1;
-var lexed_text = syn::Lexed {}
-
-;
-var lexed_tree = syn::Tree {}
-
-;
+var lexed_text = syn::Lexed {};
+var lexed_tree = syn::Tree {};
 
 // The declaration a name refers to: the checker's word where it has one, and
 // otherwise the scopes of the text, as in a generic function nothing calls.

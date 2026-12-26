@@ -23,37 +23,25 @@ class Opinionated(unittest.TestCase):
     z: i64
 }
 
-fn run(
-    a: i64,
-    b: i64,
-    c: i64
-) {
-    let xs = [
-        1,
-        2,
-        3
-    ];
-    if a > b {
-        print(a, b, c);
-    } else {
-        print(0);
-    }
+fn run(a: i64, b: i64, c: i64) {
+    let xs = [1, 2, 3];
+    if a > b { print(a, b, c); } else { print(0); }
 }
 """)
 
     def test_width_boundary_and_grouping(self):
         # Four spaces, f(, the argument and ). Width excludes the semicolon.
-        for n in (81, 82):
+        for n in (93, 94):
             out = self.render("fn f(){f(" + "x"*n + ");}")
-            self.assertEqual("    f(\n" in out, n == 82)
-        out = self.render("fn f(){let x=(1+g(" + "x"*76 + ",2));}")
+            self.assertEqual("    f(\n" in out, n == 94)
+        out = self.render("fn f(){let x=(1+g(" + "x"*91 + ",2));}")
         self.assertIn("let x = (1 + g(\n", out)
         self.assertIn("\n    ));", out)
 
     def test_nested_and_trailing(self):
-        out = self.render("fn f(){a(1,2,);b(g(1,2,3,4),2);let y=[0;8];}")
+        out = self.render("fn f(){a(1,2,);b(g(1,2,3,4,),2);let y=[0;8];}")
         self.assertIn("    a(\n        1,\n        2,\n    );\n", out)
-        self.assertIn("    b(\n        g(\n            1,\n            2,\n            3,\n            4\n        ),\n        2\n    );", out)
+        self.assertIn("    b(\n        g(\n            1,\n            2,\n            3,\n            4,\n        ),\n        2\n    );", out)
         self.assertIn("    let y = [0; 8];", out)
 
     def test_continuations_match_and_return(self):
@@ -82,7 +70,7 @@ fn run(
             ("struct X{a:i64,b:u8,c:i64,}", "b:", "much_longer_field:"),
             ("fn f(){let x:i64=0;let y:u8=1;let z:i64=2;}", "y:", "long_variable:"),
             ("fn f(){let code=match x {1,2=>3,4=>5,_=>6};}", "4 => 5", "4 => 50"),
-            ("fn f(){let x=a&&b&&c&&d;}", "b &&", "longer_condition &&"),
+            ("fn f(){let x=a&&b&&c&&d&&e;}", "b &&", "longer_condition &&"),
             ("fn f(){g(1,2,3,4);}", "2,", "200,"),
         ]:
             with self.subTest(source):
@@ -119,43 +107,111 @@ fn run(
         self.assertEqual(self.render(separate), separate)
 
     def test_grouping_and_sticky_breaks(self):
-        out = self.render("fn f(){let a=match x{1,2=>3,_=>4};let b=x&&y&&z&&q;}")
+        out = self.render("fn f(){let a=match x{1,2=>3,_=>4};let b=x&&y&&z&&q&&ready;}")
         self.assertIn("1, 2 => 3,\n        _ => 4", out)
-        self.assertIn("x &&\n        y &&\n        z &&\n        q;", out)
-        out = self.render("fn f(){g(1,2,3,4);}")
-        shortened = out.replace("        4\n", "").replace("3,\n", "3\n")
+        self.assertIn("x &&\n        y &&\n        z &&\n        q &&\n        ready;", out)
+        out = self.render("fn f(){g(1,2,3,4,5,6,7,8,9);}")
+        shortened = out.replace("        9\n", "").replace("8,\n", "8\n")
         self.assertEqual(self.render(shortened), shortened)
         self.assertIn("return; }", self.render("fn f(){if ready{return;}}"))
 
     def test_logical_operators_follow_their_own_group(self):
-        src = ("fn f(){if enabled && (cached || warm) && rendered && permitted {return;}"
-               "if alpha(a,b) && beta(c,d) && gamma(e,f) && result(g,h) {return;}"
-               "if (alpha || beta || gamma || delta) && enabled {return;}}")
+        src = ("fn f(){if enabled && (cached || warm) && rendered && permitted && final {return;}"
+               "if alpha(a,b) && beta(c,d) && gamma(e,f) && result(g,h) && done {return;}"
+               "if (alpha || beta || gamma || delta || echo) && enabled {return;}}")
         out = self.render(src)
         self.assertEqual(out, """fn f() {
     if enabled &&
         (cached || warm) &&
         rendered &&
-        permitted { return; }
+        permitted &&
+        final { return; }
     if alpha(a, b) &&
         beta(c, d) &&
         gamma(e, f) &&
-        result(g, h) { return; }
+        result(g, h) &&
+        done { return; }
     if (alpha ||
         beta ||
         gamma ||
-        delta) && enabled { return; }
+        delta ||
+        echo) && enabled { return; }
 }
 """)
         changed = out.replace("cached || warm", "warm || cached")
         self.assertEqual(self.render(changed), changed)
         # Commas and logical operators inside one argument mustn't
         # redistribute an unrelated short chain in the next argument.
-        args = self.render("fn f(){send(a&&b&&c&&d, hot&&(fast||warm), g(x,y));}")
+        args = self.render("fn f(){send(a&&b&&c&&d&&e, hot&&(fast||warm), g(x,y));}")
         self.assertIn("hot && (fast || warm),", args)
-        commented = self.render("fn f(){if a && /* keep */ b && c && d{return;}}")
+        commented = self.render("fn f(){if a && /* keep */ b && c && d && e{return;}}")
         self.assertIn("/* keep */", commented)
         self.assertIn("c &&\n        d", commented)
+
+    def test_list_thresholds_and_short_control_bodies(self):
+        for count in (5, 6):
+            args = ",".join("x" + str(i) + ":i64" for i in range(count))
+            text = self.render(f"fn draw({args}) {{}}")
+            self.assertEqual("draw(\n" in text, count == 6)
+        for count in (8, 9):
+            args = ",".join("x" + str(i) for i in range(count))
+            text = self.render("fn f(){draw(" + args + ");}")
+            self.assertEqual("draw(\n" in text, count == 9)
+        self.assertIn("Point { x: 1, y: 2 }", self.render("fn f(){let p=Point{x:1,y:2};}"))
+        for cond in ("for i in 10", "while next", "loop", "if ok"):
+            with self.subTest(cond):
+                self.assertIn(cond + " { add(i); }", self.render("fn f(){" + cond + "{add(i);}}"))
+                self.assertIn(cond + " {\n        a();\n        b();\n    }",
+                              self.render("fn f(){" + cond + "{a();b();}}"))
+                self.assertIn(cond + " {\n        add(i);\n    }",
+                              self.render("fn f(){" + cond + "{\nadd(i);}}"))
+        # A long prefix can't be shortened by breaking a tiny group.
+        self.assertIn("call(a, b);", self.render("fn f(){let " + "x"*95 + "=call(a,b);}"))
+
+    def test_dense_numeric_tables(self):
+        nums = ",".join(str(i) for i in range(19))
+        out = self.render("fn f(){let x=[" + nums + ",];}")
+        self.assertEqual(out, """fn f() {
+    let x = [
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18,
+    ];
+}
+""")
+        # Inserting one element doesn't disturb the downstream rows.
+        changed = out.replace("4, 5", "4, 99, 5")
+        self.assertEqual(self.render(changed).splitlines()[-4:], out.splitlines()[-4:])
+        self.assertIn("1, 2,\n        3, 4, 5, 6, 7, 8",
+                      self.render("fn f(){let x=[1,2,\n3,4,5,6,7,8];}"))
+        wide = ",".join(["1000000000000000000"]*12)
+        lines = self.render("fn f(){let x=[" + wide + "];}").splitlines()
+        self.assertLessEqual(max(map(len, lines)), 100)
+        doubles = ",".join(str(i) + ".0" for i in range(9))
+        self.assertIn("0.0, 1.0, 2.0", self.render("fn f(){let x=[" + doubles + "];}"))
+        nested = self.render("fn f(){let x=[[" + nums + "],[" + nums + "]];}")
+        self.assertEqual(nested.count("0, 1, 2, 3, 4, 5, 6, 7,\n"), 2)
+        for barrier in ("f()", "x", "1 + 1", "1 /* note */", "-1"):
+            with self.subTest(barrier):
+                text = self.render("fn f(){let x=[0,1,2,3," + barrier + ",5,6,7,8];}")
+                self.assertIn("0,\n        1,\n", text)
+                self.assertIn(barrier, text)
+
+    def test_brace_in_global_expression_is_not_a_declaration_boundary(self):
+        src = ("var p=Point{1,2}.x;var q=Point{};const ok=if x {true} else {false};"
+               "fn check(){}fn done(){}")
+        self.assertEqual(self.render(src), """var p = Point { 1, 2 }.x;
+var q = Point {};
+const ok = if x { true } else { false };
+
+fn check() {}
+
+fn done() {}
+""")
+        self.assertEqual(self.render("var q=Point{}\n\n;"), "var q = Point {};\n")
+        self.assertEqual(self.render("var a=X{}\n;var b=Y{};"), "var a = X {};\nvar b = Y {};\n")
+        self.assertIn("{} // keep\n;", self.render("var q=Point{} // keep\n;"))
+        self.assertIn("{}\n; // keep", self.render("var q=Point{}\n; // keep"))
 
     def test_cli_and_default(self):
         src = "fn f(){a;}"
@@ -217,7 +273,7 @@ fn run(
                 'two contexts 🪿.goose': b'fn f(){a;}\n' + b'// repeat\n' * 40 + b'fn g(){b;}',
                 'case"quote.goose': b'\xef\xbb\xbffn f(){\r\nprint(0);\r\n}\r\n',
                 'empty.goose': b'\r\n\r\n',
-                'vertical.goose': b'fn f(){\n' + b'print(1,2,3,4);\n' * 225 + b'}\n',
+                'vertical.goose': b'fn f(){\n' + b'print(1,2,3,4,);\n' * 225 + b'}\n',
             }
             def review(*args):
                 return subprocess.run([TOOL, 'fmt', '--diff', *args], cwd=root,

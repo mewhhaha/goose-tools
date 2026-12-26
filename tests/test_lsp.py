@@ -489,7 +489,7 @@ class Server(unittest.TestCase):
         # The old heuristic searched 200 lines for a resynchronization
         # point, so one collapsed function could absorb the rest of a file.
         c = self.client
-        messy = "fn f(){\r\n" + 'print("🪿",1,2,3);\r\n'*225 + "}\r\n"
+        messy = "fn f(){\r\n" + 'print("🪿",1,2,3,);\r\n'*225 + "}\r\n"
         c.open(self.base, messy)
         params = c.place(self.base, 0, 0)
         edits = c.ask("textDocument/rangeFormatting", {**params, "range": {
@@ -497,7 +497,7 @@ class Server(unittest.TestCase):
         item, = edits
         self.assertEqual(item["range"], {"start": {"line": 202, "character": 0},
                                         "end": {"line": 203, "character": 0}})
-        self.assertEqual(item["newText"], '    print(\n        "🪿",\n        1,\n        2,\n        3\n    );\n')
+        self.assertEqual(item["newText"], '    print(\n        "🪿",\n        1,\n        2,\n        3,\n    );\n')
         lines = messy.splitlines(True)
         for edit in reversed(c.ask("textDocument/formatting", params)):
             r = edit["range"]

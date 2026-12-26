@@ -28,7 +28,8 @@ const R_ARMS: u16 = 512;
 const R_ARM: u16 = 1024;
 const R_FIELDS: u16 = 2048;
 const R_PARAMS: u16 = 4096;
-const R_BRANCH: u16 = 8192;
+const R_CONTROL: u16 = 8192; // The body of an if, else or loop.
+const R_DECLARATION: u16 = 16384; // First token of a top-level declaration.
 
 const D_FUNCTION: u8 = 0;
 const D_STRUCT: u8 = 1;
@@ -757,10 +758,12 @@ recursive fn expr_inner(p: Parser&) -> i64 {
         T_WHILE => {
             advance(p);
             scrutinee(p);
+            role(p, R_CONTROL);
             parse_block(p, "while body");
         },
         T_LOOP => {
             advance(p);
+            role(p, R_CONTROL);
             parse_block(p, "loop body");
         },
         T_FOR => parse_for(p),
@@ -861,12 +864,12 @@ recursive fn if_inner(p: Parser&) {
     loop {
         advance(p);
         scrutinee(p);
-        role(p, R_BRANCH);
+        role(p, R_CONTROL);
         parse_block(p, "if body");
         if !accept(p, T_ELSE) { return; }
         if tok(p) != T_IF { break; }
     }
-    role(p, R_BRANCH);
+    role(p, R_CONTROL);
     parse_block(p, "else body");
 }
 
@@ -896,6 +899,7 @@ recursive fn parse_for(p: Parser&) {
         parse_expr(p);
     }
     leave(p, c);
+    role(p, R_CONTROL);
     parse_block(p, "for body");
 }
 
@@ -1912,6 +1916,7 @@ fn parse(
         p.forbind = false;
         p.onspine = false;
         p.blockend = false;
+        role(p, R_DECLARATION);
         declaration(p);
         if p.failed {
             resync(p, true, first);
