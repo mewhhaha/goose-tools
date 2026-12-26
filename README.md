@@ -104,8 +104,10 @@ test "$status" -eq 1 && git apply --check build/review.patch
 
 ### Performance
 
-After type and lifetime checking, 11 rules warn about repeated byte queries, comparisons and trims.
-Ten of them can supply a JSON `fix` with a source `range` and `newText`. They cover 15 query forms.
+After type and lifetime checking, 15 rules warn about repeated searches, reductions, comparisons,
+trims and avoidable whole-slice scans. Fourteen can supply a JSON `fix` with a source `range` and
+`newText`. For example, a test of `position(s, q) == 0` on checked immutable byte parameters
+can use `s.len > 0 && s[0] == q`. The length check protects empty slices.
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order
 and recheck the result.
 

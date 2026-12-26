@@ -11,7 +11,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
-A type or lifetime error suppresses the performance pass. The 11 warnings below affect the exit
+A type or lifetime error suppresses the performance pass. The 15 warnings below affect the exit
 status. The 85 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
@@ -30,6 +30,10 @@ Profile a representative input before adopting an alternative.
 | `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` | Test `first == 0`. |
 | `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` | Test `last >= 0 && last + t.len == s.len`. |
 | `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. |
+| `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. |
+| `reuse-byte-test` | Equivalent byte membership tests, or two first-byte predicates | Reuse the boolean with the correct polarity. |
+| `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
+| `first-byte-test` | An inferred binding tests byte `position` for equality or inequality with zero | Guard the empty slice and compare one byte. |
 | `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. Manual review only. |
 
 For example, with `s` and `t` both `const u8[:]`, the second initializer has a JSON `fix` with
@@ -48,12 +52,13 @@ for performance results without unrelated compiler warnings.
 
 ### Why these edits are narrow
 
-1. **Binding and scope.** Two adjacent inferred immutable bindings in one reachable function use
-   direct checked calls. Their arguments resolve to the same immutable byte parameters of that function,
-   or the exact reversed pair for the comparison rule. The checker identifies the result types.
-   Each declaration must have the simple single-line token sequence accepted by `perf_plain_let`.
-   No conversions, slices, discarded names, intervening statements or comments inside the replaced
-   call. The edit reuses checked identifier spellings. Comments between declarations remain untouched.
+1. **Binding and scope.** Each candidate is an inferred immutable declaration in a live block.
+   Its arguments resolve to immutable byte parameters in that function. Reuse requires identical
+   symbols, or the exact reversed pair for the comparison rule. The pass looks back at most eight
+   declarations. It can cross other approved queries and simple immutable scalar bindings such as
+   `let seen = index >= 0;`. Writes, shadowing, branches, unrecognized calls and conversions end the
+   window. The single-line token check rejects slices, discarded names and comments inside the
+   matched declaration. Comments between declarations remain untouched.
 2. **Effects and ownership.** The library source must equal the pinned file byte for byte. The checker’s
    mutation summaries and linear-effect lists veto candidates. An empty summary alone cannot prove
    purity. The pass also inspects the actual specialized helper graph and restricts it to the pinned
@@ -72,6 +77,12 @@ for performance results without unrelated compiler warnings.
    is at most `s.len - t.len`. The missing sentinel short circuits the suffix expression, so the sum
    stays in range. The pinned byte comparator returns only -1, 0 or 1. Its negation is representable
    and reverses the order.
+5. **Predicates.** For a signed index, `>= 0`, `!= -1` and `> -1` mean a hit. Their complements mean
+   a miss. First and last match indices are interchangeable only under these predicates. For example,
+   in `"ababa"` the first `"aba"` starts at 0 and the last at 2. A prefix test accepts only the first
+   search direction. A single-byte offset-zero test becomes `s.len > 0 && s[0] == q`, or
+   `s.len == 0 || s[0] != q` for inequality. Short circuiting protects the empty slice. The direct
+   edit requires immutable `const u8[:]` and `u8` parameters and introduces no function lookup.
 
 These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is

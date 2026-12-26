@@ -9,12 +9,14 @@ fn trial(
 ) {
     let a = find(s, t);
     let b = ends_with(s, t);
+    print(a, b);
     let c = rfind(s, t);
     let d = starts_with(s, t);
     let e = position(s, q);
     let f = contains(s, r);
     let g = compare(s, t);
     let h = compare(t, u);
+    print(g, h);
     let i = find(s, t);
     let j = starts_with(t, s);
     let k = rfind(s, t);

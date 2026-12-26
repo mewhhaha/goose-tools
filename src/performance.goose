@@ -4,6 +4,7 @@ import performance.materials;
 import performance.dictionaries;
 import performance.passes;
 import performance.queries;
+import performance.reuse;
 
 // Source bytes can be program data. source_embed_file leaves a T_STRLIT
 // pointing to the whole embedded file, even for an import or a constant
@@ -112,7 +113,7 @@ fn performance_checks(
         uses.resize(p.symbols.len, 0);
     }
     var single_thread = !p.has_unsafe_ref_cast;
-    // Only nested trims and adjacent query bindings can emit warnings.
+    // Only nested trims and checked query bindings can emit warnings.
     // Reuse the token census to avoid a whole-program walk in their absence.
     // These are necessary conditions only. The live walk still has to prove
     // every contract, including which specialization the caller reached.
@@ -123,11 +124,15 @@ fn performance_checks(
                 let name = perf_std(p, lib, id);
                 possible = name == "trim" || name == "trim_start" || name == "trim_end";
             } else if n.kind == N_VARIABLE &&
-                n.next >= 0 &&
-                p.nodes[n.next].kind == N_VARIABLE &&
-                perf_std(p, lib, n.right).len > 0 &&
-                perf_std(p, lib, p.nodes[n.next].right).len > 0 {
-                possible = perf_plain_let(p, n) && perf_plain_let(p, p.nodes[n.next]);
+                n.right >= 0 &&
+                (p.nodes[n.right].kind == N_BINARY ||
+                        n.next >= 0 &&
+                        p.nodes[n.next].kind == N_VARIABLE) {
+                let q = perf_plain_let(p, n);
+                if q.call >= 0 {
+                    let name = perf_std(p, lib, q.call);
+                    possible = perf_query_name(name) && (q.test == 0 || name == "position");
+                }
             }
         }
         if advice &&
@@ -160,6 +165,7 @@ fn performance_checks(
     walked.resize(p.nodes.len, false);
     var c = Checker {};
     var work: PerfStep[>..] = [];
+    var past: PerfQuery[>..] = [];
     // A checked callee can be reached only from a folded-out branch.
     // Start at the same program roots as goosew and discover direct calls
     // while walking live expression positions. A check-only module can
@@ -240,6 +246,23 @@ fn performance_checks(
                     pending.push(callee.node);
                 }
             }
+            if report &&
+                single_thread &&
+                lib >= 0 &&
+                n.kind == N_BLOCK &&
+                n.first >= 0 {
+                perf_bindings(
+                    p,
+                    scopes,
+                    lib,
+                    owner,
+                    n,
+                    c,
+                    seen,
+                    past,
+                    rows
+                );
+            }
             if report && seen[n.token] == 1 {
                 if advice &&
                     lib >= 0 &&
@@ -300,14 +323,6 @@ fn performance_checks(
                                 rows
                             );
                         }
-                        perf_pair(
-                            p,
-                            scopes,
-                            lib,
-                            owner,
-                            n,
-                            rows
-                        );
                     }
                     if advice {
                         perf_accumulate(

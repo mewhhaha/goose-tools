@@ -60,7 +60,7 @@ class Performance(unittest.TestCase):
         forms = 0
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
-                status = int(path.stem in ("costs", "queries", "relations"))
+                status = int(path.stem in ("costs", "queries", "relations", "searches"))
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
@@ -80,7 +80,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (11, 85, 10, 15))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (15, 85, 14, 27))
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings - edited, {"repeat-trim"})
         guide = (ROOT / "PERFORMANCE.md").read_text()
@@ -374,6 +374,80 @@ class Performance(unittest.TestCase):
             after = self.rows(self.entry, int(len(subset) < len(rows)), "--advice")
             self.assertEqual(len(after), len(rows) - len(subset))
         self.assertEqual(self.rows(COSTS.with_name("relations_controls.goose"), 0, "--advice"), [])
+
+    def test_search_reuse_and_ranges(self):
+        path = COSTS.with_name("searches.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual(self.rows(path, 1, "--advice"), rows)
+        expected = [
+            ("reuse-search-hit", "rfind(s, t)", "index"),
+            ("duplicate-hash", "hash(s)", "fingerprint"),
+            ("reuse-prefix", "starts_with(s, t)", "index == 0"),
+            ("reuse-search-hit", "find(s, t) == -1", "!hit"),
+            ("reuse-search-hit", "find(t, s)", "last"),
+            ("reuse-prefix-test", "find(s, t) != 0", "!head"),
+            ("reuse-prefix-test", "find(t, s) == 0", "same"),
+            ("reuse-byte-test", "position(s, q) < 0", "!member"),
+            ("reuse-byte-test", "contains(t, q)", "present"),
+            ("first-byte-test", "position(s, q) == 0", "s.len > 0 && s[0] == q"),
+            ("first-byte-test", "position(t, q) != 0", "t.len == 0 || t[0] != q"),
+            ("duplicate-scan", "find(s, t)", "initial"),
+        ]
+        self.assertEqual(len(rows), len(expected))
+        for row, (rule, old, new) in zip(rows, expected):
+            self.assertEqual((row["rule"], row["fix"]["newText"]), (rule, new))
+            self.assertEqual(row["range"], row["fix"]["range"])
+            a, b = row["range"]["start"], row["range"]["end"]
+            self.assertEqual(a["line"], b["line"])
+            self.assertEqual(before.splitlines()[a["line"]][a["character"]:b["character"]], old.encode())
+        self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_search_predicate_matrix(self):
+        # Opposite directions have the same hit set, not the same index.
+        # Check both polarities of sentinel tests and reject near misses.
+        hit = (">= 0", "!= -1", "> -1")
+        miss = ("< 0", "== -1", "<= -1")
+        other = ("== 0", "!= 0", "> 0", "<= 0", "== 1", ">= -1")
+        body, expected = [], []
+        for left, right in [("find", "rfind"), ("rfind", "find")]:
+            for a in ("", *hit, *miss):
+                for b in (*hit, *miss, *other):
+                    i = len(body)
+                    body.append(f"let a{i} = {left}(s,t) {a}; let b{i} = {right}(s,t) {b}; print(a{i}, b{i});")
+                    if b in other:
+                        continue
+                    negate = a and ((a in hit) != (b in hit))
+                    expected.append((i + 1, ("!" if negate else "") + f"a{i}"))
+        self.entry.write_text("import std; fn f(s: const u8[:], t: const u8[:]) {\n" +
+                              "\n".join(body) + '\n} fn main(){f("aba","a");}')
+        rows = self.rows(self.entry, 1)
+        self.assertEqual([(r["range"]["start"]["line"], r["fix"]["newText"]) for r in rows], expected)
+        self.assertEqual(set(r["rule"] for r in rows), {"reuse-search-hit"})
+        self.entry.write_bytes(edit(self.entry.read_bytes(), [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
+
+    def test_query_window_and_shadow_barriers(self):
+        def query(gap, status=0):
+            self.entry.write_text('import std; fn f(s:const u8[:],t:const u8[:],q:u8){ '
+                                  'let a=find(s,t); ' + gap + ' let b=find(s,t); print(a,b); } '
+                                  'fn main(){f("xyz","x",1);}')
+            return self.rows(self.entry, status)
+        self.assertEqual(query("let byte=position(s,q); let a=position(s,q);"), [])
+        self.assertEqual(query("let a=1;"), [])
+        self.assertEqual(query("let x=a+1;"), [])
+        self.assertEqual(query("let x=1; print(x);"), [])
+        quiet = " ".join(f"let n{i}=a>=0;" for i in range(7))
+        self.assertEqual(query(quiet, 1)[0]["fix"]["newText"], "a")
+        self.assertEqual(query(quiet + " let n7=0;"), [])
+        # Replacing a call may preserve following comments, never erase one.
+        self.entry.write_text('import std; fn f(s:const u8[:],q:u8){ '
+                              'let a=position(s, /* keep */ q)==0; print(a); '
+                              'let b=position(s,q) !=\n0; print(b); } fn main(){f("",0);}')
+        self.assertEqual(self.rows(self.entry, 0), [])
+        self.assertEqual([r["rule"] for r in self.rows(self.entry, 0, "--advice")],
+                         ["first-byte-search", "first-byte-search"])
 
     def test_obviously_empty_inputs(self):
         for expr in ['words("").len', '(map("") { it ^ 1 }).len',

@@ -63,6 +63,44 @@ fn main() {
     dst.push((v >> 16) as! u8);
     dst.push((v >> 24) as! u8);""",
          "dst.append([v as! u8,(v>>8) as! u8,(v>>16) as! u8,(v>>24) as! u8]);"),
+    "first-byte-test": ("""
+import std;
+fn check(s: const u8[:], q: u8) -> bool {
+    let hit = position(s, q) == 0;
+    return hit;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,1);
+    data[262143] = 2;
+    var n = 0;
+    for i in 96 {
+        data[0] = (i % 3) as! u8;
+        if check(data,2) { n += i; }
+    }
+    print(n,check("",2));
+}
+""", "let hit = position(s, q) == 0;", "let hit = s.len > 0 && s[0] == q;"),
+    "reuse-search-hit": ("""
+import std;
+fn scan(s: const u8[:], t: const u8[:]) -> i64 {
+    let first = find(s,t);
+    let known = first >= 0;
+    let hit = rfind(s,t) >= 0;
+    return if hit && known { first } else { -1 };
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    var total = 0;
+    for i in 48 {
+        data[i] = 98;
+        total += scan(data,"no");
+        total += scan(data,"ba");
+    }
+    print(total);
+}
+""", "let hit = rfind(s,t) >= 0;", "let hit = first >= 0;"),
     "duplicate-scan": ("""
 import std;
 fn scan(s: const u8[:], t: const u8[:]) -> i64 {
