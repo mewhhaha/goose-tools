@@ -48,14 +48,16 @@ fn performance_checks(
         if s.library && s.text_len > 0 && source_text(p, i) == PERF_STD {
             lib = i;
         }
-        if s.library && s.text_len > 0 && source_text(p, i) == PERF_DICTIONARY {
+        if advice &&
+            s.library &&
+            s.text_len > 0 &&
+            source_text(p, i) == PERF_DICTIONARY {
             dict = i;
         }
     }
+    if !advice && (lib < 0 || p.has_unsafe_ref_cast) { return; }
     var seen: u8[>..] = [];
     seen.resize(p.tokens.len, 0);
-    var walked: bool[>..] = [];
-    walked.resize(p.nodes.len, false);
     // Saturate at four. Include reads outside our flow walk, even in
     // potentially dead arms. Missing an optimization is safer than silently
     // treating a second observation of an array as a single-use value.
@@ -64,7 +66,24 @@ fn performance_checks(
         uses.resize(p.symbols.len, 0);
     }
     var single_thread = !p.has_unsafe_ref_cast;
-    for n in p.nodes {
+    // Only nested trims and adjacent query bindings can emit warnings.
+    // Reuse the token census to avoid a whole-program walk in their absence.
+    // These are necessary conditions only. The live walk still has to prove
+    // every contract, including which specialization the caller reached.
+    var possible = advice;
+    for &n, id in p.nodes {
+        if !possible && (n.flags & F_CHECKED) != 0 {
+            if n.kind == N_CALL && n.first >= 0 && p.nodes[n.first].kind == N_CALL {
+                let name = perf_std(p, lib, id);
+                possible = name == "trim" || name == "trim_start" || name == "trim_end";
+            } else if n.kind == N_VARIABLE &&
+                n.next >= 0 &&
+                p.nodes[n.next].kind == N_VARIABLE &&
+                perf_std(p, lib, n.right).len > 0 &&
+                perf_std(p, lib, p.nodes[n.next].right).len > 0 {
+                possible = perf_plain_let(p, n) && perf_plain_let(p, p.nodes[n.next]);
+            }
+        }
         if advice &&
             n.kind == N_NAME &&
             n.symbol >= 0 &&
@@ -90,6 +109,9 @@ fn performance_checks(
             }
         }
     }
+    if !possible || !advice && !single_thread { return; }
+    var walked: bool[>..] = [];
+    walked.resize(p.nodes.len, false);
     var c = Checker {};
     var work: PerfStep[>..] = [];
     // A checked callee can be reached only from a folded-out branch.
@@ -97,7 +119,7 @@ fn performance_checks(
     // while walking live expression positions. A check-only module can
     // have no main. In that case keep the checker's reachable declarations.
     var pending: i64[>..] = [];
-    for sym, sid in p.symbols {
+    for &sym, sid in p.symbols {
         if (sym.flags & S_FUNCTION) == 0 || sym.node < 0 { continue; }
         let f = p.nodes[sym.node];
         if f.kind == N_FUNCTION &&
