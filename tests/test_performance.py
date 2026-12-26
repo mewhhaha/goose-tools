@@ -144,6 +144,15 @@ class Performance(unittest.TestCase):
         helper.write_text('import std;\n' + pair)
         self.entry.write_text('import helper; const NAME="./helper.goose"; const CODE=embed_file(NAME);\n' + main)
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        # A veto applies to the observed file, not to independent fixes
+        # in another import with equally long source and identical queries.
+        second = helper.with_name('second.goose')
+        second.write_text('import std;\n' + pair.replace("fn pair(", "fn some("))
+        self.entry.write_text('import helper; import second; const CODE=embed_file("helper.goose");\n' +
+                              main.replace('pair("abc","bc");', 'pair("abc","bc");some("abc","bc");'))
+        row, = self.rows(self.entry, 1)
+        self.assertEqual(row['path'], str(second))
+        self.assertEqual(row["fix"]["newText"], "a")
         helper.with_name('text.bin').write_bytes(b"an unrelated resource")
         self.entry.write_text('import helper; const CODE=embed_file("text.bin");\n' + main)
         row, = self.rows(self.entry, 1)
