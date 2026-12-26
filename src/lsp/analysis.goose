@@ -2,6 +2,7 @@
 import std;
 import os;
 import lsp.documents;
+import lsp.text;
 import frontend.model;
 import frontend.sources;
 import frontend.checker;
@@ -81,4 +82,19 @@ fn analyze_lifetimes(p: Program&, scopes: Scopes&) {
     pools.append(scopes.pools);
     check_lifetimes(p, parents, depths, functions, pools);
     if p.diagnostics.len == 0 { check_validate_thread_globals(p); }
+}
+
+// The pinned front end gives warnings text but no rule codes. Keep lint
+// and the editor's quick fixes in agreement about which ones these are.
+fn is_redundant_cast(message: const u8[:]) -> bool { return starts_with(message, "redundant `as"); }
+fn is_redundant_reference(message: const u8[:]) -> bool { return starts_with(message, "redundant &"); }
+
+// From program offsets to the source file's half-open byte range.
+fn diagnostic_span(text: const u8[:], base: i64, d: Diagnostic) -> i64, i64 {
+    var start = d.start - base;
+    var end = d.end - base;
+    // One about code the compiler wrote itself has only a line.
+    if start < 0 || start > text.len { start = min(line_start(text, d.line - 1) + max(d.column - 1, 0), text.len); end = start; }
+    if end <= start && start < text.len && text[start] != '\n' { end = start + char_bytes(text[start]); }
+    return start, end;
 }

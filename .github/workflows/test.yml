@@ -23,4 +23,5 @@ jobs:
       - run: ./build.sh
       - run: python3 tests/test_format.py
       - run: python3 tests/test_lsp.py
+      - run: python3 tests/test_lint.py
       - run: git ls-files -z '*.goose' | xargs -0 bin/goose-tools fmt --check

@@ -5,6 +5,7 @@ import lsp.main;
 
 const USAGE: const u8[:] = """
     usage: goose-tools fmt [--check | --verify] [path...]
+           goose-tools lint [--json] [--stdlib dir] entry.goose
            goose-tools lsp [--stdlib dir]
            goose-tools --version
 
@@ -17,7 +18,7 @@ fn tools_main() -> i64 {
     if a.len < 2 { write_stderr(USAGE); return 2; }
     let command = a[1];
     if command == "fmt" || command == "format" { return fmt_main(a[2..]); }
-    if command == "lsp" { return lsp_main(a[2..]); }
+    if command == "lsp" || command == "lint" { return checker_main(a[2..], command == "lint"); }
     if command == "--version" { write_stdout("goose-tools "); write_stdout(VERSION); write_stdout("\n"); return 0; }
     if command == "--help" || command == "help" { write_stdout(USAGE); return 0; }
     write_stderr("goose-tools: unknown command ");

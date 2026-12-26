@@ -44,10 +44,10 @@ fn column_of(line: const u8[:]) -> i64 {
     return n;
 }
 
-// Appends {"line":..,"character":..}, going on from the last position given:
+// Move from the last position given:
 // ranges mostly come in order, and a file can hold thousands.
 struct LineCursor { text: const u8[:], at: i64 = 0, line: i64 = 0, start: i64 = 0 }
-fn put_position(out: u8[>..]&, c: LineCursor&, offset: i64) {
+fn seek_column(c: LineCursor&, offset: i64) -> i64 {
     let to = max(0, min(offset, c.text.len));
     // Back over the lines between, which for a diagnostic are often few.
     if to < c.start {
@@ -64,7 +64,11 @@ fn put_position(out: u8[>..]&, c: LineCursor&, offset: i64) {
         c.at++;
     }
     c.at = to;
-    format(out, "{\"line\":", c.line, ",\"character\":", column_of(c.text[c.start..to]), "}");
+    return column_of(c.text[c.start..to]);
+}
+fn put_position(out: u8[>..]&, c: LineCursor&, offset: i64) {
+    let column = seek_column(c, offset);
+    format(out, "{\"line\":", c.line, ",\"character\":", column, "}");
 }
 fn put_range(out: u8[>..]&, c: LineCursor&, start: i64, end: i64) {
     out.append("{\"start\":");

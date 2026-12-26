@@ -69,8 +69,6 @@ fn drop_cast(text: const u8[:], l: const syn::Lexed&, start: i64, f: Fix&) -> bo
     return true;
 }
 
-fn is_redundant_cast(message: const u8[:]) -> bool { return starts_with(message, "redundant `as"); }
-
 // Adds the arms that the match at token `at` lacks, by what `message` says.
 fn add_arms(text: const u8[:], l: const syn::Lexed&, at: i64, message: const u8[:], f: Fix&) -> bool {
     if l.toks[at].kind != syn::T_MATCH { return false; }
@@ -157,7 +155,7 @@ fn suggest_fix(p: const Program&, source: i64, text: const u8[:], l: const syn::
         f.title.append("Remove the redundant cast");
         return drop_cast(text, l, start, f);
     }
-    if starts_with(message, "redundant &") {
+    if is_redundant_reference(message) {
         var amp = at;
         if l.toks[amp].kind != syn::T_BITAND && amp > 0 { amp--; }
         if l.toks[amp].kind != syn::T_BITAND { return false; }
