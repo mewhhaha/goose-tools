@@ -225,6 +225,67 @@ class Performance(unittest.TestCase):
             self.entry.write_bytes(changed)
             self.assertEqual(self.rows(self.entry, 0, '--advice'), [])
 
+    def test_wide_byte_after_store(self):
+        from performance.measure import store_control
+
+        def check(source, expected=0):
+            self.entry.write_text(source)
+            rows = self.rows(self.entry, int(bool(expected)), "--advice")
+            self.assertEqual([r["rule"] for r in rows], ["wide-byte-load"] * expected, source)
+            if expected:
+                self.entry.write_bytes(edit(source.encode(), [r["fix"] for r in rows]))
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+            else:
+                self.assertEqual(lint("--diff", self.entry), (0, "", ""))
+                self.assertEqual(self.rows(self.entry, 0, "--no-fixes"), [])
+
+        source, old, new = store_control()
+        check(source)
+        check(source.replace(old, new))
+        for width in (2, 4, 8):
+            ty = f"u{8 * width}"
+            expr = "b[0]" + "".join(f" + ((b[{j}] as {ty}) << {8*j})" for j in range(1, width))
+            word = (f"fn word(b: const u8[:]) -> {ty} {{ if b.len < {width} {{return 0;}}"
+                    f" return {expr}; }}")
+            main = ("fn main(){var data:u8[>..]=[]; data.resize(32,13);"
+                    "var other:u8[>..]=[]; other.resize(32,13);"
+                    f"var total:{ty}=0; for i in 12 {{ BODY }} print(total,other.len); }}")
+            read = "total ^= word(data[i..]);"
+            write = "data[i]=1; "
+            for at in range(width + 1):
+                with self.subTest(width=width, lane=at):
+                    store = f"data[i+{at}]=1; "
+                    check(word + main.replace("BODY", store + read), int(at == width))
+            for body, expected in [
+                (write + "print(word(data[i..]));", 0),
+                (write + "let x=word(data[i..]); total ^= x;", 0),
+                (write + read + read, 0),
+                (read + write + read, 0),
+                (f"data[{width+1}]=1; total ^= word(data[2..]);", 0),
+                ("data[i+3]=1; total ^= word(data[i+2..]);", 0),
+                ("data[1]=1; total ^= word(data[2..]);", 1),
+                ("other[i]=1; " + read, 1),
+                (read + write, 1),
+                ("if false {" + write + read + "}" + read, 1),
+            ]:
+                with self.subTest(width=width, body=body):
+                    check(word + main.replace("BODY", body), expected)
+
+            # A caller found after visiting the reader must still veto it.
+            late = "fn update(data:u8[>..]&){data[0]=1; print(word(data[..]));}"
+            check(word + late + main.replace("BODY", "update(data); " + read))
+            # The veto belongs to a symbol, not every function spelled with b.
+            check(word + word.replace("word", "safe") +
+                  main.replace("BODY", write + read + read.replace("word", "safe")), 1)
+            local = "fn main(){var b:u8[16]=[1;16]; b[AT]=1; let x=" + expr + "; print(x);}"
+            check(local.replace("AT", str(width - 1)))
+            check(local.replace("AT", str(width)), 1)
+            for guard in (f"if b.len >= {width} {{ READ }}", f"if b.len < {width} {{return;}} READ"):
+                read = guard.replace("READ", f"let x={expr}; print(x);")
+                owned = "fn main(){var b:u8[>..]=[]; b.resize(16,13); b[AT]=1; " + read + "}"
+                check(owned.replace("AT", "0"))
+                check(owned.replace("AT", str(width)), 1)
+
     def test_wide_byte_guard_invalidation(self):
         # The left clause of OR can be false and a later call can still
         # empty the buffer, even if the whole condition is false.

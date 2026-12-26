@@ -57,7 +57,7 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `counted-pop` | A counted loop discards scalar pops with a proven lower bound or the same length snapshot. | Rewind once, keeping a guard when zero trips are possible. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
 | `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
-| `wide-byte-load` | Separate raw byte reads assemble a little-endian word using disjoint arithmetic lanes. | Use shift and OR to expose a single wide load to direct Wasm. |
+| `wide-byte-load` | Separate raw byte reads assemble a little-endian word using disjoint arithmetic lanes. | Use shift and OR to expose a single wide load to direct Wasm. Avoid this after an overlapping byte store. |
 | `shift-left` | A forward loop copies an integer sequence to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
 | `shift-right` | A descending unit-step loop copies the preceding element to the same array. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
 | `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
@@ -355,6 +355,13 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
 - Only a complete initializer, simple assignment or explicit return qualifies.
   A partial expression, an intervening call, a different base, an interior comment,
   dynamic offsets, reversed lanes and code already joined with OR are left alone.
+- After a narrow store, a wide load that includes the stored byte can be slower
+  than separate reads. Withhold the finding for a recognized adjacent byte assignment
+  to any lane, including at a live direct call to a one-argument reader. Match the
+  checked buffer and either constant positions or the same index plus literal
+  offsets. A single such caller is enough to withhold the edit everywhere in this
+  entry. This filter cannot track all aliases, indirect calls or store histories.
+  Measure the actual callers, especially when collecting bytes into a mutable buffer.
 
 ## Opt-in suggestions
 
@@ -551,7 +558,10 @@ covers every default warning and selected manual alternatives. For one rule, run
 `python3 -B tests/performance/measure.py shift-right`. This includes long byte shifts,
 one-to-four-byte shifts and packed records. Use `shift-right/short` to isolate the small input.
 The tests require exact CLI replacements for warning cases and a clean result on every
-alternative. Wall-clock times are never test thresholds.
+alternative. For the excluded store-before-read order, use
+`python3 -B tests/performance/measure.py wide-byte-load --store-control`. This control
+compares a manual change with the original on the same input. Both must be lint-clean.
+Wall-clock times are never test thresholds.
 
 `measure_lint.py` accepts
 `--baseline path/to/previous/bin/goose-tools`. Use the same input paths for both versions.

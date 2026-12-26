@@ -19,7 +19,7 @@ import performance.reuse;
 // pointing to the whole embedded file, even for an import or a constant
 // path. Compare actual content so a second spelling cannot hide an alias.
 // Scan tokens once for the whole entry, and only if there are edits.
-fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&) {
+fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&, lanes: const u8[:]) {
     var pending: bool[>..] = [];
     var blocked = false;
     for &row in rows {
@@ -47,13 +47,16 @@ fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&) {
             }
         }
     }
-    if !blocked { return; }
-    // Withhold the suggestion too. Even a scalar substitution can
-    // change the program's output when the source is embedded.
+    if !blocked && lanes.len == 0 { return; }
+    // Withhold the entire suggestion for an observed source or a
+    // wide load next to a recognized overlapping store.
     var kept = 0;
     for i in rows.len {
         let row = rows[i];
         if row.reuse >= 0 && !pending[row.d.source] { continue; }
+        if lanes.len > 0 &&
+            row.rule == "wide-byte-load" &&
+            lanes[p.nodes[row.evidence.input].symbol] < row.evidence.operations { continue; }
         if kept != i {
             rows[kept] = row;
         }
@@ -243,6 +246,7 @@ fn performance_checks(
     var c = Checker {};
     var work: PerfStep[>..] = [];
     var past: PerfQuery[>..] = [];
+    var lanes: u8[>..] = [];
     // A checked callee can be reached only from a folded-out branch.
     // Start at the same program roots as goosew and discover direct calls
     // while walking live expression positions. A check-only module can
@@ -319,9 +323,11 @@ fn performance_checks(
             if n.kind == N_CALL && n.symbol >= 0 {
                 let callee = p.symbols[n.symbol];
                 if (callee.flags & (S_FUNCTION | S_BUILTIN | S_EXTERN)) == S_FUNCTION &&
-                    callee.node >= 0 &&
-                    !walked[callee.node] {
-                    pending.push(callee.node);
+                    callee.node >= 0 {
+                    if single_thread {
+                        perf_word_caller(p, step, callee.node, lanes);
+                    }
+                    if !walked[callee.node] { pending.push(callee.node); }
                 }
             }
             if report &&
@@ -523,5 +529,5 @@ fn performance_checks(
             );
         }
     }
-    perf_guard_edits(p, rows);
+    perf_guard_edits(p, rows, lanes);
 }

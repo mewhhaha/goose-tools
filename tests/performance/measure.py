@@ -230,8 +230,8 @@ fn main() {
     var total:u32 = 0;
     for k in 64 {
         for i in 65536 {
-            data[i] = (i+k) as! u8;
             total ^= word(data[i..]);
+            data[i] = (i+k) as! u8;
         }
     }
     print(total);
@@ -601,6 +601,16 @@ fn main() {
 }
 
 
+def store_control():
+    """Manually compare the excluded order. Both versions must be lint-clean."""
+    source, old, new = PAIRS["wide-byte-load"]
+    store = "data[i] = (i+k) as! u8;"
+    load = "total ^= word(data[i..]);"
+    gap = "\n            "
+    assert source.count(load + gap + store) == 1
+    return source.replace(load + gap + store, store + gap + load), old, new
+
+
 def run(args, ok=(0,)):
     r = subprocess.run(args, capture_output=True, timeout=180, env=ENV)
     if r.returncode not in ok:
@@ -656,18 +666,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     rules = {key.partition("/")[0] for key in PAIRS}
     parser.add_argument("workload", nargs="?", choices=sorted(PAIRS.keys() | rules))
-    selected = parser.parse_args().workload
+    parser.add_argument("--store-control", action="store_true",
+                        help="Measure the excluded write-before-read order for wide-byte-load.")
+    args = parser.parse_args()
+    selected = args.workload
+    workloads = PAIRS
+    if args.store_control:
+        if selected != "wide-byte-load":
+            parser.error("--store-control requires wide-byte-load")
+        workloads = {selected: store_control()}
     with tempfile.TemporaryDirectory(dir="build") as directory:
         root = Path(directory).resolve()
-        for label, (source, old, new) in PAIRS.items():
+        for label, (source, old, new) in workloads.items():
             rule = label.partition("/")[0]
             if selected and selected not in (label, rule):
                 continue
             assert source.count(old) == 1
             for opt in ("-O0", "-O2"):
-                print(label, opt, flush=True)
+                print(label + ("/store-control" if args.store_control else ""), opt, flush=True)
+                expected_rule = None if args.store_control else rule
                 replacement = source.replace(old, new).encode()
-                compare([compile_one(root / "before", source.encode(), opt, rule, replacement),
+                compare([compile_one(root / "before", source.encode(), opt, expected_rule, replacement),
                          compile_one(root / "after", replacement, opt, None)])
 
 
