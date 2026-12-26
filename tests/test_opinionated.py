@@ -1,9 +1,10 @@
 """Exercise the installed entry point, with no editor or lint options."""
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from test_format import fmt
+from test_format import TOOL, fmt
 
 
 class Opinionated(unittest.TestCase):
@@ -175,6 +176,55 @@ fn run(
                     self.assertIn(a.name + ':', err)
                     self.assertIn(why, err)
                     self.assertEqual(a.read_bytes(), original)
+
+    def test_patch_round_trip(self):
+        # Apply the bytes as a reviewer would. Test git's actual parser,
+        # including quoted names, a removed BOM, CRLF and missing final LF.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sources = {
+                'a.goose': b'\n\n\nfn same() {}\n\n',
+                'two contexts 🪿.goose': b'fn f(){a;}\n' + b'// repeat\n' * 40 + b'fn g(){b;}',
+                'case"quote.goose': b'\xef\xbb\xbffn f(){\r\nprint(0);\r\n}\r\n',
+                'empty.goose': b'\r\n\r\n',
+                'vertical.goose': b'fn f(){\n' + b'print(1,2,3,4);\n' * 225 + b'}\n',
+            }
+            def review(*args):
+                return subprocess.run([TOOL, 'fmt', '--diff', *args], cwd=root,
+                                      capture_output=True, timeout=30)
+            for name, data in sources.items():
+                (root / name).write_bytes(data)
+            patch = review('.', 'a.goose', './a.goose')
+            self.assertEqual((patch.returncode, patch.stderr), (1, b''))
+            self.assertEqual(review(*reversed(sources)).stdout, patch.stdout)
+            self.assertEqual(patch.stdout.count(b'--- '), len(sources))
+            self.assertIn(rb'\ No newline at end of file', patch.stdout)
+            self.assertIn(b' fn same() {}\n', patch.stdout)
+            self.assertNotIn(b'-fn same()', patch.stdout)
+            self.assertEqual(patch.stdout.count(b'@@ -'), len(sources) + 1)
+            for name, data in sources.items():
+                self.assertEqual((root / name).read_bytes(), data)
+            subprocess.run(['git', 'apply', '--whitespace=nowarn', '-'],
+                           cwd=root, input=patch.stdout, check=True, timeout=30)
+            for name, data in sources.items():
+                expected = subprocess.check_output([TOOL, 'fmt', '-'], input=data)
+                self.assertEqual((root / name).read_bytes(), expected)
+            clean = review('.')
+            self.assertEqual((clean.returncode, clean.stdout, clean.stderr), (0, b'', b''))
+
+    def test_diff_refuses_partial_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'a.goose').write_text('fn main(){}')
+            (root / 'bad.goose').write_text('fn bad({')
+            code, out, err = fmt('--diff', root)
+            self.assertEqual((code, out), (2, ''))
+            self.assertIn('bad.goose', err)
+            self.assertEqual((root / 'a.goose').read_text(), 'fn main(){}')
+        self.assertEqual(fmt('--diff', '--verify')[0], 2)
+        code, out, err = fmt('--check', '--diff', '-', stdin='fn f(){}')
+        self.assertEqual((code, err), (1, ''))
+        self.assertTrue(out.startswith('--- a/<stdin>\n+++ b/<stdin>\n'))
 
     def test_file_and_error(self):
         with tempfile.TemporaryDirectory() as folder:

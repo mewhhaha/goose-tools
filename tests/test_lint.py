@@ -131,6 +131,64 @@ class Lint(unittest.TestCase):
         self.main.write_text("fn main() { let n: u8 = 1; let m: i64 = n as i64; print(m, nope); }")
         self.assertEqual([r["rule"] for r in self.report(self.main, 2)], ["redundant-cast", "goose-error"])
 
+    def test_performance_focus_and_error_precedence(self):
+        self.assertEqual(lint('--performance-only', '--json', WARNINGS), (0, '[]\n', ''))
+        self.main.write_text('import std; deprecated fn old(){} fn main(){old(); print(words("hi").len);}')
+        rc, data, err = lint('--performance-only', '--json', '--advice', self.main)
+        self.assertEqual((rc, err), (0, ''))
+        row, = json.loads(data)
+        self.assertEqual((row['severity'], row['rule']), ('advice', 'word-count'))
+        self.assertEqual(lint('--performance-only', '--diff', self.main), (0, '', ''))
+        self.main.write_text('import std; fn main(){print(words("hi").len, bad);}')
+        rc, data, err = lint('--performance-only', '--json', '--advice', self.main)
+        self.assertEqual((rc, err), (2, ''))
+        self.assertEqual([r['rule'] for r in json.loads(data)], ['goose-error'])
+        rc, data, err = lint('--diff', '--advice', self.main)
+        self.assertEqual((rc, data), (2, ''))
+        self.assertIn('goose-error', err)
+        self.assertEqual(lint('--diff', '--json', self.main)[:2], (2, ''))
+
+    def test_import_patch_is_the_checked_json_edit_set(self):
+        # Two files in the same trial, edits on one line, multibyte text,
+        # a comment between statements and separate newline conventions.
+        other = self.root / 'other.goose'
+        other.write_bytes(('import std;\r\nfn helper(s:const u8[:],t:const u8[:]) { '
+                           'print("🪿"); let i=find(s,t); /*keep*/ let yes=starts_with(s,t); '
+                           'let n=hash(s); let m=hash(s); print(i,yes,n,m); }\r\n').encode())
+        self.main.write_bytes(b'import std; import other;\n'
+                              b'fn run(s:const u8[:],t:const u8[:]) { let a=compare(s,t); '
+                              b'let b=compare(t,s);print(a,b);helper(s,t); }\n'
+                              b'fn main(){run("abc","bc");}')
+        before = {p: p.read_bytes() for p in (self.main, other)}
+        rows = self.report(self.main, 1)
+        self.assertEqual([r['rule'] for r in rows], ['reverse-comparison', 'reuse-prefix', 'duplicate-hash'])
+        result = subprocess.run([TOOL, 'lint', '--diff', '--performance-only', 'main.goose'],
+                                capture_output=True, cwd=self.root, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout.count(b'--- a/'), 2)
+        self.assertNotIn(b'warning[', result.stdout)
+        self.assertIn(b'replace with: i == 0', result.stderr)
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+        subprocess.run(['git', 'apply', '--whitespace=nowarn', '-'], input=result.stdout,
+                       cwd=self.root, check=True, timeout=30)
+        for path, data in before.items():
+            from test_performance import edit
+            expected = edit(data, [r['fix'] for r in rows if Path(r['path']) == path])
+            self.assertEqual(path.read_bytes(), expected)
+        self.assertEqual(lint('--diff', self.main), (0, '', ''))
+        self.assertEqual(self.report(self.main, 0), [])
+
+    def test_diff_never_rewrites_advice_or_compiler_warnings(self):
+        rc, patch, err = lint('--diff', WARNINGS)
+        self.assertEqual((rc, patch), (1, ''))
+        self.assertIn('redundant-reference', err)
+        src = ROOT / 'tests/performance/buffers.goose'
+        rc, patch, err = lint('--diff', '--advice', src)
+        self.assertEqual((rc, patch), (0, ''))
+        self.assertIn('advice[', err)
+        self.assertNotIn('replace with:', err)
+
     def test_arguments(self):
         self.assertIn("entry.goose", lint("--help")[1])
         for args in [(), ("--stdio",), ("--bad",), (CLEAN, WARNINGS), (self.main,), (self.root,),

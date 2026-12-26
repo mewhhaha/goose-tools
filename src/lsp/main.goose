@@ -10,18 +10,25 @@ import lint;
 fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
     let name = if lint { "goose-tools lint: " } else { "goose-tools lsp: " };
     var entry: u8[>..] = [];
-    var machine = false;
-    var advice = false;
+    var options = LintOptions {};
     var i = 0;
     while i < arguments.len {
         let a = arguments[i];
         i++;
         if lint && a == "--advice" {
-            advice = true;
+            options.advice = true;
             continue;
         }
         if lint && a == "--json" {
-            machine = true;
+            options.json = true;
+            continue;
+        }
+        if lint && a == "--performance-only" {
+            options.performance_only = true;
+            continue;
+        }
+        if lint && a == "--diff" {
+            options.diff = true;
             continue;
         }
         if !lint && a == "--stdio" { continue; }
@@ -50,6 +57,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             continue;
         }
         fmt_error(name, "unknown option ", a);
+        return 2;
+    }
+    if options.diff && options.json {
+        fmt_error(name, "--diff cannot be combined with --json");
         return 2;
     }
     if lint && entry.len == 0 {
@@ -124,14 +135,6 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
         cache_probe_text: cache_probe_text_a,
         coro: coro_a,
     };
-    if lint {
-        return lint_program(
-            a,
-            entry,
-            machine,
-            advice
-        );
-    }
     var text_b: u8[>..] = [];
     var messages_b: u8[>..] = [];
     var sources_b: Source[>..] = [];
@@ -190,6 +193,14 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
         cache_probe_text: cache_probe_text_b,
         coro: coro_b,
     };
+    if lint {
+        return lint_program(
+            a,
+            b,
+            entry,
+            options
+        );
+    }
     var state = State {};
     var v = Server {
         s: state,

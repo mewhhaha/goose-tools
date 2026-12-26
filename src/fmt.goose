@@ -3,20 +3,22 @@ import std;
 import os;
 import syntax.format;
 import paths;
+import patch;
 
 const FMT_USAGE: const u8[:] = """
-    usage: goose-tools fmt [--check | --verify] [path...]
-           goose-tools fmt [--check | --verify] [-]
+    usage: goose-tools fmt [--check | --diff | --verify] [path...]
+           goose-tools fmt [--check | --diff | --verify] [-]
 
     Rewrites Goose files in the project layout. A directory stands for the
     .goose files under it. With no path, or -, formats standard input to
     standard output.
 
       --check    Write nothing; list the files that are not formatted.
+      --diff     Print a unified diff without writing files. Implies --check.
       --verify   Write nothing; check that every file formats to the same
                  program, and that formatting the result changes nothing.
 
-    Exit status: 0 formatted, 1 --check found a file that is not, 2 an error.
+    Exit status: 0 formatted, 1 --check or --diff found a difference, 2 an error.
 
     """;
 
@@ -29,6 +31,74 @@ struct FmtWork {
     out: u8[>..]&, // The formatted text.
     again: syn::Lexed&,
     refused: bool = false,
+}
+
+// The CLI preview and editor use the same token and comment anchors.
+// Map line boundaries back to the original bytes, including BOM and CRLF.
+fn format_changes(
+    w: const FmtWork&,
+    input: const u8[:],
+    changes: LinePatch&
+) -> bool {
+    var original = syn::Layout {};
+    syn::collect(w.text, w.lexed, original);
+    if original.items.len != w.layout.items.len { return false; }
+    patch_open(changes, input, w.out);
+    var a = 0;
+    var x = 0;
+    for it, i in original.items {
+        if it.nl == 0 { continue; }
+        let b = syn::line_of(w.lexed, it.start);
+        let y = syn::line_of(w.again, w.layout.items[i].start);
+        if b < a || y < x { continue; }
+        if b >= changes.old.len || y >= changes.new.len { return false; }
+        patch_interval(
+            changes,
+            input,
+            w.out,
+            LineChange {
+                a: a,
+                b: b,
+                x: x,
+                y: y
+            }
+        );
+        a = b;
+        x = y;
+    }
+    patch_interval(
+        changes,
+        input,
+        w.out,
+        LineChange {
+            a: a,
+            b: changes.old.len - 1,
+            x: x,
+            y: changes.new.len - 1
+        }
+    );
+    return input == w.out || changes.edits.len > 0;
+}
+
+fn format_preview(
+    w: const FmtWork&,
+    input: const u8[:],
+    path: const u8[:],
+    out: u8[>..]&
+) -> bool {
+    var changes = LinePatch {};
+    if !format_changes(w, input, changes) {
+        fmt_error(path, ": error: could not align the verified formatting edits");
+        return false;
+    }
+    patch_write(
+        out,
+        path,
+        input,
+        w.out,
+        changes
+    );
+    return true;
 }
 
 // Source observations across the files supplied to a single invocation.
@@ -472,11 +542,17 @@ fn fmt_error(
 
 fn fmt_main(arguments: u8[:][:]) -> i64 {
     var check = false;
+    var diff = false;
+    var patch: u8[>..] = [];
     var verify = false;
     var use_stdin = arguments.len == 0;
     var named = Paths {};
     for a in arguments {
         if a == "--check" {
+            check = true;
+        }
+        else if a == "--diff" {
+            diff = true;
             check = true;
         }
         else if a == "--verify" {
@@ -505,7 +581,7 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
         return 2;
     }
     if check && verify {
-        fmt_error("goose-tools fmt takes --check or --verify, not both");
+        fmt_error("goose-tools fmt --verify cannot be combined with --check or --diff");
         return 2;
     }
 
@@ -544,7 +620,17 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
             return 0;
         }
         if input == w.out { return 0; }
-        write_stdout("<stdin>\n");
+        if diff {
+            if !format_preview(
+                w,
+                input,
+                "<stdin>",
+                patch
+            ) { return 2; }
+            write_stdout(patch);
+        } else {
+            write_stdout("<stdin>\n");
+        }
         return 1;
     }
 
@@ -552,7 +638,12 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
     var absolute: u8[>..] = [];
     for s in named.spans {
         absolute.clear();
-        if !plain_path(named.text[s.start..s.end], absolute) {
+        let spelling = named.text[s.start..s.end];
+        if !(if diff {
+                absolute_path(spelling, absolute)
+            } else {
+                plain_path(spelling, absolute)
+            }) {
             fmt_error(
                 "the working directory is unknown ($PWD is not set), so this path cannot be found: ",
                 named.text[s.start..s.end]
@@ -582,8 +673,18 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
     fmt_references(files, refs);
     var verified = 0;
     var skipped = 0;
-    for s in files.spans {
+    if diff {
+        let names: const u8[:] = files.text;
+        sort(files.spans) { a, b =>
+            path_less(names[a.start..a.end], names[b.start..b.end])
+        };
+    }
+    for s, i in files.spans {
         let path = files.text[s.start..s.end];
+        if diff && i > 0 {
+            let prev = files.spans[i - 1];
+            if path == files.text[prev.start..prev.end] { continue; }
+        }
         input.clear();
         if !read_file(path, input) {
             fmt_error("cannot read ", path);
@@ -615,7 +716,19 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
             continue;
         }
         if input == w.out { continue; }
-        if check {
+        if diff {
+            if !format_preview(
+                w,
+                input,
+                path,
+                patch
+            ) {
+                code = 2;
+            }
+            if code == 0 {
+                code = 1;
+            }
+        } else if check {
             write_stdout(path);
             write_stdout("\n");
             if code == 0 {
@@ -625,6 +738,9 @@ fn fmt_main(arguments: u8[:][:]) -> i64 {
             fmt_error("cannot write ", path);
             code = 2;
         }
+    }
+    if diff && code == 1 {
+        write_stdout(patch);
     }
     if verify {
         print(

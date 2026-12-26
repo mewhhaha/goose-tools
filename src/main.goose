@@ -4,8 +4,8 @@ import version;
 import lsp.main;
 
 const USAGE: const u8[:] = """
-    usage: goose-tools fmt [--check | --verify] [path...]
-           goose-tools lint [--json] [--advice] [--stdlib dir] entry.goose
+    usage: goose-tools fmt [--check | --diff | --verify] [path...]
+           goose-tools lint [--json | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version

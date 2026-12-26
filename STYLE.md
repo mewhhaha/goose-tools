@@ -1,6 +1,7 @@
 # Goose style for review
 
 Run `bin/goose-tools fmt src` to rewrite a tree, or `bin/goose-tools fmt --check src` to list differences.
+Use `bin/goose-tools fmt --diff src` to inspect a unified patch without editing the files.
 The CLI, editor and delegated `goosew fmt` use one layout. There are no style settings.
 
 ## Keep the diff local

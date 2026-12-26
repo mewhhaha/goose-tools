@@ -41,7 +41,10 @@ let prefix = starts_with(s, t);
 ```
 
 Edits refer to the exact input snapshot. Apply disjoint replacements in descending byte order per
-file and recheck. The CLI has no write mode. Conditional suggestions are deliberately separate.
+file and recheck. Every proposed set of replacements is type- and lifetime-checked together on the in-memory editor
+overlay. This detects a broken replacement or mismatched import, but cannot prove semantic equivalence.
+The CLI has no write mode. Use `lint --diff` for a review patch or `--performance-only --advice`
+for performance results without unrelated compiler warnings.
 
 ### Why these edits are narrow
 

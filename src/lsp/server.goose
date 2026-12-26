@@ -1867,55 +1867,28 @@ fn formatting(
         }
         return false;
     }
-    // The verified output has exactly the same ordered tokens and comments.
-    // The renderer can split a line but never joins two nonblank lines. Match
-    // these anchors instead of guessing where runs of similar lines align.
-    var original = syn::Layout {};
-    syn::collect(text, lexed, original);
-    if original.items.len != layout.items.len { return false; }
+    var changes = LinePatch {};
+    if !format_changes(w, input, changes) { return false; }
     out.push('[');
     var c = LineCursor { text: input };
-    var a = 0;
-    var b = 0;
-    var line = 0;
     var first = true;
-    fn emit(x: i64, y: i64) {
-        if line >= from && line <= to && input[a..x] != result[b..y] {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.append("{\"range\":");
-            put_range(
-                out,
-                c,
-                a,
-                x
-            );
-            out.append(",\"newText\":");
-            put_string(out, result[b..y]);
-            out.push('}');
+    for e in changes.edits {
+        if e.a < from || e.a > to { continue; }
+        if !first {
+            out.push(',');
         }
-        a = x;
-        b = y;
+        first = false;
+        out.append("{\"range\":");
+        put_range(
+            out,
+            c,
+            changes.old[e.a],
+            changes.old[e.b]
+        );
+        out.append(",\"newText\":");
+        put_string(out, result[changes.new[e.x]..changes.new[e.y]]);
+        out.push('}');
     }
-    for it, i in original.items {
-        if it.nl == 0 { continue; }
-        let next = syn::line_of(lexed, it.start);
-        // Positions in the editor count the BOM and both bytes of CRLF.
-        var x = a;
-        var n = line;
-        while n < next && x < input.len {
-            if input[x] == '\n' {
-                n++;
-            }
-            x++;
-        }
-        let target = syn::line_of(again, layout.items[i].start);
-        emit(x, again.lines[target]);
-        line = next;
-    }
-    emit(input.len, result.len);
     out.push(']');
     return true;
 }

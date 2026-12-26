@@ -2,25 +2,37 @@
 import std;
 import os;
 import fmt;
+import patch;
+import lsp.documents;
 import performance;
 import lsp.analysis;
 import lsp.lookup;
 import lsp.text;
 
 const LINT_USAGE: const u8[:] = """
-    usage: goose-tools lint [--json] [--advice] [--stdlib dir] entry.goose
+    usage: goose-tools lint [--json | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
 
     Check an entry file and its imports without writing files.
     Text positions are one-based. JSON uses zero-based LSP positions.
     Columns count UTF-8 bytes and ranges exclude the end.
 
       --json         Print an array of diagnostics, even when clean.
+      --diff         Preview rechecked edits on stdout. Diagnostics go to stderr.
+      --performance-only
+                     Omit compiler warnings. Errors still fail the check.
       --advice       Include conditional performance suggestions (no exit penalty).
       --stdlib dir   Override the bundled standard library.
 
     Exit 0 if clean, 1 for warnings, 2 for errors or bad arguments.
 
     """;
+
+struct LintOptions {
+    json: bool = false,
+    diff: bool = false,
+    advice: bool = false,
+    performance_only: bool = false,
+}
 
 fn lint_rule(message: const u8[:], warning: bool) -> const u8[:] {
     if !warning {
@@ -70,12 +82,10 @@ fn lint_less(
 
 fn print_lint(
     p: const Program&,
-    found: LintRow[:],
-    machine: bool
+    found: const LintRow[:],
+    options: LintOptions
 ) {
-    sort(found) { a, b =>
-        lint_less(p, a, b)
-    };
+    let machine = options.json;
     utf8_columns = true;
     if machine {
         write_stdout("[");
@@ -159,18 +169,110 @@ fn print_lint(
                 "\n"
             );
         }
-        write_stdout(out);
+        if !machine && row.reuse >= 0 {
+            out.append("  replace with: ");
+            perf_replacement(p, row, out);
+            out.push('\n');
+        }
+        if options.diff {
+            write_stderr(out);
+        } else {
+            write_stdout(out);
+        }
     }
     if machine {
         write_stdout("]\n");
     }
 }
 
+// Plan a complete patch against the same source snapshots used by the
+// diagnostics. Do not release even a partial patch until the edited entry
+// and its imports pass the compiler's type and lifetime checks together.
+fn lint_preview(
+    p: const Program&,
+    trial: Program&,
+    entry: const u8[:],
+    rows: const LintRow[:],
+    diff: bool,
+    out: u8[>..]&
+) -> bool {
+    var i = 0;
+    var candidate: u8[>..] = [];
+    var changes = LinePatch {};
+    while i < rows.len {
+        let source = rows[i].d.source;
+        let path = source_path(p, source);
+        let text = source_text(p, source);
+        var at = 0;
+        candidate.clear();
+        while i < rows.len && rows[i].d.source == source {
+            let row = rows[i];
+            i++;
+            if row.reuse < 0 { continue; }
+            let d = row.d;
+            if d.start < at || d.start >= d.end || d.end > text.len { return false; }
+            candidate.append(text[at..d.start]);
+            perf_replacement(p, row, candidate);
+            at = d.end;
+        }
+        if at == 0 { continue; }
+        candidate.append(text[at..]);
+        if find_document(path) >= 0 { return false; }
+        set_document(
+            path,
+            "",
+            candidate,
+            1
+        );
+        if diff {
+            // Every approved replacement is confined to its original line.
+            patch_open(changes, text, candidate);
+            if changes.old.len != changes.new.len { return false; }
+            for line in 0..changes.old.len - 1 {
+                patch_interval(
+                    changes,
+                    text,
+                    candidate,
+                    LineChange {
+                        a: line,
+                        b: line + 1,
+                        x: line,
+                        y: line + 1
+                    }
+                );
+            }
+            patch_write(
+                out,
+                path,
+                text,
+                candidate,
+                changes
+            );
+        }
+    }
+    if documents.len == 0 { return true; }
+    var scopes = Scopes {};
+    if !analyze(trial, entry, scopes) { return false; }
+    analyze_lifetimes(trial, scopes);
+    if trial.diagnostics.len > 0 { return false; }
+    // An override that did not bind, or a disk change in another input,
+    // makes the trial unrepresentative. Do not publish those edits.
+    if trial.sources.len != p.sources.len { return false; }
+    for s, i in p.sources {
+        let path = source_path(p, i);
+        if source_path(trial, i) != path { return false; }
+        let open = find_document(path);
+        let expected = if open >= 0 { document_text(open) } else { source_text(p, i) };
+        if source_text(trial, i) != expected { return false; }
+    }
+    return true;
+}
+
 fn lint_program(
     p: Program&,
+    trial: Program&,
     entry: const u8[:],
-    machine: bool,
-    advice: bool
+    options: LintOptions
 ) -> i64 {
     if is_dir(entry) || !file_exists(entry) {
         fmt_error("goose-tools lint: cannot open file: ", entry);
@@ -205,7 +307,7 @@ fn lint_program(
         found.push(LintRow { d: d });
     }
     for d in p.warnings {
-        if !p.sources[d.source].library {
+        if !options.performance_only && !p.sources[d.source].library {
             found.push(LintRow { d: d });
         }
     }
@@ -213,7 +315,7 @@ fn lint_program(
         performance_checks(
             p,
             scopes,
-            advice,
+            options.advice,
             found
         );
     }
@@ -236,7 +338,33 @@ fn lint_program(
         found[i].d.start = start;
         found[i].d.end = end;
     }
-    print_lint(p, found, machine);
+    sort(found) { a, b =>
+        lint_less(p, a, b)
+    };
+    var preview: u8[>..] = [];
+    let valid = lint_preview(
+        p,
+        trial,
+        entry,
+        found,
+        options.diff,
+        preview
+    );
+    if !valid {
+        for i in found.len {
+            found[i].reuse = -1;
+        }
+    }
+    print_lint(p, found, options);
+    if !valid && options.diff {
+        fmt_error(
+            "goose-tools lint: the combined edits failed rechecking, no patch was emitted"
+        );
+        return 2;
+    }
+    if options.diff {
+        write_stdout(preview);
+    }
     if p.diagnostics.len > 0 { return 2; }
     return if warnings { 1 } else { 0 };
 }

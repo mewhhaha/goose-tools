@@ -7,7 +7,8 @@ them without an upstream Goose installation.
 ```sh
 ./build.sh                          # Linux x86-64; fetches pinned tools
 bin/goose-tools fmt src             # rewrite files in the project layout
-bin/goose-tools fmt --check src     # list the files that are not
+bin/goose-tools fmt --check src     # list files that need formatting
+bin/goose-tools fmt --diff src      # preview the formatting patch
 bin/goose-tools lint src/main.goose # check a program and its imports
 bin/goose-tools lsp                 # for an editor to start
 ```
@@ -21,8 +22,10 @@ There is [one layout for review](STYLE.md) in the CLI and editor. It keeps field
 independent of neighboring lines, splits long conditions and keeps expanded lists vertical.
 Formatting never runs lint.
 
-`fmt` accepts files, directories, `-` for standard input, `--check` and `--verify`. It exits 0 for
-formatted, 1 when `--check` finds differences, and 2 for an error. When migrating a repository, make
+`fmt` accepts files, directories, `-` for standard input, `--check`, `--diff` and `--verify`. It exits 0 for
+formatted, 1 when `--check` or `--diff` finds differences, and 2 for an error. The read-only `--diff`
+preview uses the editor’s token and comment positions to align repeated lines. It sorts and deduplicates
+input paths, shows three context lines and never emits a partial patch on a formatting error. When migrating a repository, make
 the initial formatting pass a separate commit so reviewers can skip it.
 
 With `GOOSE_UPSTREAM` set to `bin/goose-tools`, `goosew fmt` uses it:
@@ -41,7 +44,7 @@ Compatibility and limits
 
 ## Linter
 
-`bin/goose-tools lint [--json] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+`bin/goose-tools lint [--json | --diff] [--performance-only] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
 program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
 goosew front end as the language server, including lifetime checks after a successful type check. It never writes
 fixes or fetches packages. The wrapper supplies the standard library unless you override it.
@@ -58,7 +61,7 @@ Library warnings are omitted. Use the rule IDs for CI. The checker supplies the 
 with a compiler update. Exit status is **0** for clean, **1** for warnings and **2** for errors, including bad
 arguments and unreadable input. Errors take precedence. Usage and setup failures go to stderr.
 
-Diagnostics go to stdout in order of absolute path, start, end, severity (errors first), rule and message.
+Except with `--diff`, diagnostics go to stdout in order of absolute path, start, end, severity (errors first), rule and message.
 Text output uses one-based positions, for example
 
 ```text
@@ -73,6 +76,30 @@ bytes and exclude the end. A clean run prints nothing in text mode and `[]` in J
 bin/goose-tools lint --advice tests/performance/costs.goose
 bin/goose-tools lint tests/lint/clean.goose              # exits 0
 bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits 1
+```
+
+### Review a patch
+
+`--performance-only` hides compiler warnings and excludes them from the exit status. Parse, type and
+lifetime errors always fail the check. Combine it with `--advice` to inspect performance in an existing
+project. Advice alone exits 0.
+
+`lint --diff` sends diagnostics to stderr and writes a unified patch to stdout. Only checked performance
+edits enter the patch. A warning without an edit can still give exit status 1 with an empty patch.
+The linter rechecks all proposed edits together against in-memory copies of the entry and imports
+before offering them in **any** output format. If the combined trial fails, it withholds replacements.
+In diff mode that failure exits 2. A successful recheck establishes that the program checks, while the
+[rule contracts](PERFORMANCE.md#why-these-edits-are-narrow) explain why each substitution is valid.
+
+Run both preview commands from the project root for Git paths. Files outside that directory use
+absolute display paths. Standard input uses `<stdin>`. Review a patch against the same snapshot.
+
+```sh
+bin/goose-tools lint --performance-only --advice tests/performance/buffers.goose
+# The fixture below triggers four warnings. Check the patch without editing anything.
+status=0
+bin/goose-tools lint --diff tests/performance/relations.goose >build/review.patch || status=$?
+test "$status" -eq 1 && git apply --check build/review.patch
 ```
 
 ### Performance
