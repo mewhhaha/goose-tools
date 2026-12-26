@@ -259,13 +259,29 @@ For an original forward range from `s` to the length and displacement `d`, requi
 writes are strictly below every later read. The destination starts at `s - d` and ends at
 `a.len - d`. Both views have `a.len - s` elements. The other accepted form counts to
 `a.len - d` and reads `a[i + d]`. A nonpositive signed bound gives zero iterations.
-Only small positive integer literals up to 2,147,483,647 qualify. The pinned array member
+The displacement is a positive integer literal up to 2,147,483,647. The pinned array member
 builtin takes priority over user functions and lowers to overlap-safe `memory.copy`. The
 compiler's `cg_bulk_loop` requires direct counter indices and misses these displaced indices.
 
+For `for i in at + 1..s.len { s[i - 1] = s[i]; }` with a by-value i64 parameter,
+the offset can be negative or the addition can overflow. The edit keeps that addition in
+the first test and repeats it only on success with the same immutable operands.
+
+```goose
+if at + 1 < s.len {
+    let i = at + 1;
+    s[i - 1] = s[i];
+    s[i..s.len - 1].move_from(s[i + 1..]);
+}
+```
+
+The first checked assignment stays on its original line. If it succeeds, both indices are
+in bounds, so `1 <= i < s.len`. The next index is representable and the two remaining
+views have the same length, possibly zero. A short suffix can cost more. The actual CLI
+edit keeps line breaks in place. Run `fmt` separately for the layout above.
+
 The opposite loop `a[i] = a[i - 1]` propagates earlier writes. Different receivers may
-alias, a variable starting offset can be negative and a mismatched shift can trap.
-None of these cases gets a replacement.
+alias and a mismatched shift can trap. Neither case gets a replacement.
 
 ### Little-endian byte assembly
 

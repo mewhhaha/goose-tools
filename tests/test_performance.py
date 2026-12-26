@@ -88,7 +88,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (29, 90, 29, 84))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (29, 90, 29, 85))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -988,11 +988,14 @@ class Performance(unittest.TestCase):
         before = path.read_bytes()
         rows = self.rows(path, 1)
         self.assertEqual(self.rows(path, 1, "--no-fixes"), [{k:v for k,v in r.items() if k != "fix"} for r in rows])
-        self.assertEqual([r["rule"] for r in rows], ["shift-left"] * 6)
-        self.assertEqual([r["evidence"]["receiver"] for r in rows], ["a", "a", "a", "s", "b.units", "buf"])
-        self.assertEqual([r["evidence"]["elementBytes"] for r in rows], [1, 1, 1, 1, 2, 1])
+        self.assertEqual([r["rule"] for r in rows], ["shift-left"] * 7)
+        self.assertEqual([r["evidence"]["receiver"] for r in rows], ["a", "a", "a", "s", "b.units", "s", "buf"])
+        self.assertEqual([r["evidence"]["elementBytes"] for r in rows], [1, 1, 1, 1, 2, 1, 1])
         self.assertEqual([before[slice(*span(before, r["evidence"]["range"]))] for r in rows],
-                         [b"1", b"3", b"2", b"2", b"1", b"2"])
+                         [b"1", b"3", b"2", b"2", b"1", b"1", b"2"])
+        self.assertEqual(rows[5]["evidence"]["input"], "at")
+        self.assertEqual(rows[5]["fix"]["newText"], "if at + 1 < s.len {\n"
+                         "        let i = at + 1; s[i - 1] = s[i]; s[i..s.len - 1].move_from(s[i + 1..]);\n    }")
         self.assertEqual(rows[2]["fix"]["newText"], "if a.len > 4 {\n        a[2..a.len - 2].move_from(a[4..]);\n    }")
         self.assertEqual(rows[3]["fix"]["newText"], "if s.len > 2 {\n        s[..s.len - 2].move_from(s[2..]);\n    }")
         self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
@@ -1000,6 +1003,31 @@ class Performance(unittest.TestCase):
         suffix, = self.rows(self.entry, 0, "--advice")
         self.assertEqual(suffix["rule"], "offset-shift")
         self.assertNotIn("fix", suffix)
+
+    def test_suffix_boundaries(self):
+        for body in [
+            "for i in k+1..a.len {a[i-1]=a[i];/* keep */}",
+            "for i in k+1..a.len {a[i-1]=a[i];print(i);}",
+            "for i in k+1..a.len {a[i-1]=a[i+1];}",
+            "for i in k+1..a.len {a[i]=a[i-1];}",
+            "for i in k+1..a.len {a[i-1]=a[i];return;}",
+            "for i in k+1..a.len {a[i-1]=a[i];} print(a);",
+            "let m=k; for i in m+1..a.len {a[i-1]=a[i];}",
+            "for i in k+1..a.len {a[i-1]=a[i] + 1;}",
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text("fn f(a:i64[:], k:i64){" + body + "}"
+                                      "fn main(){var x:i64[>..] = [];x.resize(20,1);f(x[..],1);print(x);}")
+                rows = self.rows(self.entry, 0, "--advice", "--performance-only")
+                self.assertTrue(all("fix" not in r and r["severity"]=="advice" for r in rows))
+        original = (b"fn f(a:u8[:], k:i64){for j in k+1..a.len {\r\n a[j-1]=a[j];\r\n} print(src_line());}"
+                    b"fn main(){var x:u8[>..] = [];x.append(\"data\");f(x[..],1);print(x);}")
+        self.entry.write_bytes(original)
+        row, = self.rows(self.entry, 1)
+        result = edit(original, [row["fix"]])
+        self.assertIn(b"if k+1 < a.len {\r\n let j = k+1; a[j-1]=a[j]; a[j..a.len - 1].move_from(a[j + 1..]);\r\n}", result)
+        self.entry.write_bytes(result)
+        self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
     def test_shift_range_and_order(self):
         for body in [

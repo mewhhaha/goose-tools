@@ -88,6 +88,24 @@ fn main() {
     print(total);
 }
 """, "for i in 64 { if contains(s,q) {", "if contains(s,q) { for i in 64 {"),
+    "shift-left/offset": ("""
+fn shift(data: u8[:], at: i64) {
+    for i in at + 1..data.len { data[i - 1] = data[i]; }
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(131072, 7);
+    var total = 0;
+    for n in 64 {
+        data[131071] = (n+1) as! u8;
+        shift(data[..], n * 3);
+        total += data[131070];
+    }
+    for b in data { total += b; }
+    print(total);
+}
+""", "for i in at + 1..data.len { data[i - 1] = data[i]; }",
+        "if at + 1 < data.len { let i = at + 1; data[i - 1] = data[i]; data[i..data.len - 1].move_from(data[i + 1..]); }"),
     "shift-left": ("""
 fn main() {
     var data: u8[>..] = [];

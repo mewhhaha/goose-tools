@@ -143,8 +143,8 @@ CASES = {
     "literal-appends": ('dst.append("x"); dst.append("yz");', 'dst.append("xyz");'),
     "contiguous-appends": ("dst.append(s[..n]); dst.append(s[n..]);", "dst.append(s);"),
     "pop-loop": ("for i in n { values.pop(); } print(values);", "values.pop_n(n); print(values);"),
-    "offset-shift": ("for i in n+1..values.len { values[i-1] = values[i]; } print(values);",
-                     "if values.len>n+1 { values[n..values.len-1].move_from(values[n+1..]); } print(values);"),
+    "offset-shift": ("for i in n+2..values.len { values[i-2] = values[i]; } print(values);",
+                     "if values.len>n+2 { values[n..values.len-2].move_from(values[n+2..]); } print(values);"),
     "truncate-loop": ("while values.len > n { values.pop(); } print(values);",
                       "if values.len > n { values.pop_n(values.len - n); } print(values);"),
     "resize-tail-copy": ("""let base = values.len;

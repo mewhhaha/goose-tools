@@ -13,7 +13,7 @@ from test_performance import COSTS, edit
 
 EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
          "buffers": 1, "builders": 1, "shrink": 9, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
-         "cursor": 5, "tails": 1, "shifts": 6, "heads": 7, "words": 6, "counted": 5}
+         "cursor": 5, "tails": 1, "shifts": 7, "heads": 7, "words": 6, "counted": 5}
 
 
 def fix_rows(path):
@@ -145,6 +145,40 @@ fn main(){
     }
 }
 """, 2, False)
+        # Peeling the first checked assignment keeps the original failures.
+        # Compare all owner bytes around the overlapping subslice, including
+        # empty views, a singleton move, a longer suffix and a zero-trip start.
+        suffix = b"""
+fn trial(s:u8[:], at:i64) {
+    for j in at + 1..s.len {
+        s[j-1] = s[j];
+    }
+    print(src_line());
+}
+"""
+        check(path, "shift-offset", suffix + b"""
+fn main(){
+    var a:u8[>..] = [];
+    for n in 65 {
+        for k in n+3 {
+            a.clear();
+            for j in n+2 { a.push((j*13+1) as! u8); }
+            trial(a[1..n+1],k);
+            print(a);
+        }
+    }
+    trial(a[..],9223372036854775806);
+    print(a);
+}
+""", 1, False)
+        for k in ("-1", "-2", "9223372036854775807", "-9223372036854775807-1"):
+            check(path, "shift-trap-" + k, suffix + ("""
+fn main(){
+    var a:u8[>..] = [];
+    a.append("sentinel");
+    trial(a[..],%s);
+}
+""" % k).encode(), 1, b"array index out of bounds")
         # Keep line observability and outer bindings intact on both forms.
         check(path, "hoist-scope", b"""
 import std;

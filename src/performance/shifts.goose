@@ -131,6 +131,45 @@ fn perf_shift(
         p.nodes[base.left].type_id == TYPE_I64 &&
         perf_scalar(p, base.left) &&
         perf_number(p, base.right, delta.integer) {
+        // A variable start can be negative, or the addition may overflow.
+        // Leave the first test and scalar copy on the original lines. Only
+        // their success establishes the bounds for a move of the remainder.
+        let at = p.nodes[base.left];
+        if delta.integer == 1 &&
+            at.symbol >= 0 &&
+            p.symbols[at.symbol].flags == S_PARAMETER &&
+            at.token == n.token + 3 &&
+            base.token == n.token + 4 &&
+            p.nodes[base.right].token == n.token + 5 &&
+            n.token + 6 < p.tokens.len &&
+            p.tokens[at.token].kind == T_IDENT &&
+            p.tokens[base.token].kind == T_PLUS &&
+            p.tokens[n.token + 5].kind == T_INTLIT &&
+            p.tokens[n.token + 6].kind == T_DOTDOT &&
+            !token_is(p, n.token + 1, token_text(p, at.token)) &&
+            perf_shift_editable(
+                p,
+                n,
+                dst,
+                src,
+                true
+            ) {
+            perf_note(
+                p,
+                rows,
+                n.token,
+                "shift-left",
+                "The first checked assignment proves both indices valid. Keep it and the original start test, then move the remaining overlapping suffix once. Short tails can cost more.",
+                false,
+                body.token,
+                src.token + 4,
+                id
+            );
+            rows[rows.len - 1].evidence = fact;
+            rows[rows.len - 1].evidence.input = base.left;
+            rows[rows.len - 1].evidence.fact = "first copy proves the suffix bounds";
+            return true;
+        }
         if !advice { return false; }
         perf_note(
             p,
@@ -191,6 +230,43 @@ fn perf_shift_replacement(
     let path = p.text[p.tokens[open + 1].start..p.tokens[dst.token - 1].end];
     let leading = p.text[p.tokens[open].end..p.tokens[open + 1].start];
     let trailing = p.text[p.tokens[end - 1].end..p.tokens[end].start];
+    if ranged && p.nodes[seq.left].kind == N_BINARY {
+        let i = token_text(p, n.token + 1);
+        let first = p.text[p.tokens[n.token + 3].start..p.tokens[n.token + 5].end];
+        let copy = p.text[p.tokens[open + 1].start..p.tokens[end - 1].end];
+        format(
+            out,
+            "if ",
+            first,
+            " < ",
+            path,
+            ".len {",
+            leading,
+            "let ",
+            i,
+            " = ",
+            first,
+            "; "
+        );
+        out.append(copy);
+        format(
+            out,
+            " ",
+            path,
+            "[",
+            i,
+            "..",
+            path,
+            ".len - 1].move_from(",
+            path,
+            "[",
+            i,
+            " + 1..]);",
+            trailing,
+            "}"
+        );
+        return;
+    }
     format(
         out,
         "if ",

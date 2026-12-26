@@ -43,6 +43,12 @@ fn suffix(s: u8[:], at: i64) {
     }
 }
 
+fn pair(s: u8[:], at: i64) {
+    for i in at + 2..s.len {
+        s[i - 2] = s[i];
+    }
+}
+
 fn main() {
     var buf: u8[..32] = [];
     buf.append("0123456789");
@@ -51,6 +57,8 @@ fn main() {
     }
     print(buf);
     suffix(buf[..], 3);
+    print(buf);
+    pair(buf[..], 1);
     print(buf);
     shift("");
     shift("a");
