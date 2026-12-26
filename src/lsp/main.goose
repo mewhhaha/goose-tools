@@ -27,6 +27,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             options.performance_only = true;
             continue;
         }
+        if lint && a == "--no-fixes" {
+            options.no_fixes = true;
+            continue;
+        }
         if lint && a == "--diff" {
             options.diff = true;
             continue;
@@ -57,6 +61,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             continue;
         }
         fmt_error(name, "unknown option ", a);
+        return 2;
+    }
+    if options.diff && options.no_fixes {
+        fmt_error(name, "--diff cannot be combined with --no-fixes");
         return 2;
     }
     if options.diff && options.json {

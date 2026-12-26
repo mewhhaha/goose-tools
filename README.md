@@ -44,7 +44,7 @@ Compatibility and limits
 
 ## Linter
 
-`bin/goose-tools lint [--json | --diff] [--performance-only] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+`bin/goose-tools lint [[--json] [--no-fixes] | --diff] [--performance-only] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
 program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
 goosew front end as the language server, including lifetime checks after a successful type check. It never writes
 fixes or fetches packages. The wrapper supplies the standard library unless you override it.
@@ -77,6 +77,11 @@ bin/goose-tools lint --advice tests/performance/costs.goose
 bin/goose-tools lint tests/lint/clean.goose              # exits 0
 bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits 1
 ```
+
+For a CI gate that only needs diagnostics, run `bin/goose-tools lint --no-fixes --json entry.goose`.
+It keeps the same findings, evidence and exit status, omits replacements and skips the second compiler
+pass on proposed edits. It can be combined with `--advice` or `--performance-only`. A patch
+request (`--diff`) is incompatible with both `--json` and `--no-fixes`.
 
 ### Review a patch
 

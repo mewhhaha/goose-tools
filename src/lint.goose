@@ -11,7 +11,7 @@ import lsp.lookup;
 import lsp.text;
 
 const LINT_USAGE: const u8[:] = """
-    usage: goose-tools lint [--json | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
+    usage: goose-tools lint [[--json] [--no-fixes] | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
 
     Check an entry file and its imports without writing files.
     Text positions are one-based. JSON uses zero-based LSP positions.
@@ -19,6 +19,7 @@ const LINT_USAGE: const u8[:] = """
 
       --json         Print an array of diagnostics, even when clean.
       --diff         Preview rechecked edits on stdout. Diagnostics go to stderr.
+      --no-fixes     Report diagnostics without constructing or checking replacements.
       --performance-only
                      Omit compiler warnings. Errors still fail the check.
       --advice       Include conditional performance suggestions (no exit penalty).
@@ -31,6 +32,7 @@ const LINT_USAGE: const u8[:] = """
 struct LintOptions {
     json: bool = false,
     diff: bool = false,
+    no_fixes: bool = false,
     advice: bool = false,
     performance_only: bool = false,
 }
@@ -461,15 +463,18 @@ fn lint_program(
         lint_less(p, a, b)
     };
     var preview: u8[>..] = [];
-    let valid = lint_preview(
-        p,
-        trial,
-        entry,
-        found,
-        options.diff,
-        preview
-    );
-    if !valid {
+    // Keep diagnostic filtering (including embedded sources) identical.
+    // CI can opt out of generating edits and of checking a second program.
+    let valid = options.no_fixes ||
+        lint_preview(
+            p,
+            trial,
+            entry,
+            found,
+            options.diff,
+            preview
+        );
+    if options.no_fixes || !valid {
         for i in found.len {
             found[i].reuse = -1;
         }

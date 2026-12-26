@@ -21,7 +21,9 @@ def sample(tool, extra, entry):
 
 
 def compare(entry, baseline, rounds):
-    commands = {"default": (TOOL, []), "advice": (TOOL, ["--advice"])}
+    commands = {"default": (TOOL, []), "advice": (TOOL, ["--advice"]),
+                "diagnostics": (TOOL, ["--no-fixes"]),
+                "diagnostics-advice": (TOOL, ["--no-fixes", "--advice"])}
     if baseline:
         commands.update({"baseline": (baseline, []), "baseline-advice": (baseline, ["--advice"])})
     times = {key: [] for key in commands}
@@ -39,6 +41,9 @@ def compare(entry, baseline, rounds):
     for key, other in [("default", "advice"), ("baseline", "baseline-advice")]:
         if key in reports:
             assert reports[key] == [r for r in reports[other] if r["severity"] != "advice"]
+    for key, other in [("default", "diagnostics"), ("advice", "diagnostics-advice")]:
+        expected = [{k: v for k, v in row.items() if k != "fix"} for row in reports[key]]
+        assert expected == reports[other], (entry, key, "diagnostics changed without fixes")
     print(json.dumps({
         "entry": str(entry), "rounds": rounds,
         "rows": {key: len(rows) for key, rows in reports.items()},

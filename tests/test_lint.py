@@ -189,6 +189,33 @@ class Lint(unittest.TestCase):
         self.assertIn('advice[', err)
         self.assertNotIn('replace with:', err)
 
+    def test_diagnostics_only(self):
+        for path, status in [(CLEAN, 0), (WARNINGS, 1),
+                             (ROOT / 'tests/performance/bounded.goose', 1),
+                             (ROOT / 'tests/performance/costs.goose', 1)]:
+            for opts in ([], ['--advice']):
+                with self.subTest(path=path.name, opts=opts):
+                    rc, out, err = lint('--json', *opts, path)
+                    self.assertEqual((rc, err), (status, ''))
+                    expected = [{k: v for k, v in row.items() if k != 'fix'} for row in json.loads(out)]
+                    rc, out, err = lint('--no-fixes', '--json', *opts, path)
+                    self.assertEqual((rc, err, json.loads(out)), (status, '', expected))
+                    rc, out, err = lint('--no-fixes', *opts, path)
+                    self.assertEqual((rc, err), (status, ''))
+                    self.assertNotIn('replace with:', out)
+                    for row in expected:
+                        self.assertIn(row['message'], out)
+        self.main.write_text('fn main(){missing();}')
+        self.assertEqual(lint('--no-fixes', '--json', self.main), lint('--json', self.main))
+        self.main.write_text('const B=embed_file("main.goose");fn main(){var x:u8[>..] = [];'
+                             'x.resize(0); print(B.len);}')
+        self.assertEqual(lint('--no-fixes', '--json', self.main), (0, '[]\n', ''))
+        self.assertEqual(lint('--no-fixes', '--performance-only', WARNINGS), (0, '', ''))
+        for opts in (['--diff', '--no-fixes'], ['--no-fixes', '--diff']):
+            rc, patch, err = lint(*opts, CLEAN)
+            self.assertEqual((rc, patch), (2, ''))
+            self.assertIn('--diff cannot be combined with --no-fixes', err)
+
     def test_arguments(self):
         self.assertIn("entry.goose", lint("--help")[1])
         for args in [(), ("--stdio",), ("--bad",), (CLEAN, WARNINGS), (self.main,), (self.root,),
