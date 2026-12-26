@@ -122,7 +122,7 @@ class Performance(unittest.TestCase):
             'if true || words(s).len > n { print(s); }',
             'if true { return; } SITE',
             'while false { SITE }', 'for i in 0 { SITE }', 'for i in (4 - 4) { SITE }',
-            'for i in 1..1 { SITE }', 'for i in n..n { SITE }', 'for x in "" { SITE }',
+            'for i in -1 { SITE }', 'for i in -2..-3 { SITE }', 'for i in 1..1 { SITE }', 'for i in n..n { SITE }', 'for x in "" { SITE }',
             'match 3 { 0 => print(words(s).len), _ => print(n) };',
         ]:
             with self.subTest(body=body):
@@ -130,6 +130,30 @@ class Performance(unittest.TestCase):
                                       body.replace("SITE", "print(words(s).len);") +
                                       ' } fn main() { f("ab",true,1); }')
                 self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
+    def test_live_callees(self):
+        head = ('import std; struct Box { n: i64, } '
+                'fn work(s: const u8[:]) -> i64 { return words(s).len; } '
+                'fn pair(s: const u8[:]) -> i64, i64 { return work(s), 1; } '
+                'fn run() -> i64 { return work("hello"); } fn main() { ')
+        for body in [
+            'if false { print(run()); }', 'for i in 0 { print(run()); }',
+            'if false && run() > 0 { print(1); }', 'if true { return; } print(run());',
+            'if false { let a, b = pair("x"); print(a,b); }',
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text(head + body + ' }')
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+        for body in [
+            'if false { print(run()); } print(run(),run());',
+            'let a, b = pair("x"); print(a,b);', 'let a, b = 1, run(); print(a,b);',
+            'let b = Box { n: run() }; print(b.n);', 'defer { print(run()); }',
+            'let a: i64 = pair("x"); print(a);',
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text(head + body + ' }')
+                row, = self.rows(self.entry, 0, "--advice")
+                self.assertEqual(row["rule"], "word-count")
 
     def test_nested_fix_stays_local(self):
         self.entry.write_text('import std; fn f(s: const u8[:], t: const u8[:], n: i64) { '

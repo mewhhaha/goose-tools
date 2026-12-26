@@ -94,15 +94,21 @@ fn perf_trips(
     if n.kind == N_RANGE {
         let a = perf_constant(p, c, n.left);
         let b = perf_constant(p, c, n.right);
+        let signed = n.type_id >= 0 &&
+            p.types[n.type_id].kind == TY_INT &&
+            (p.types[n.type_id].flags & TF_UNSIGNED) == 0;
         if a.valid &&
             b.valid &&
-            a.value >= 0 &&
-            b.value >= 0 {
+            (signed ||
+                    a.value >= 0 &&
+                    b.value >= 0) {
             if a.value > b.value { return 0; }
             if (n.flags & F_INCLUSIVE) != 0 {
                 return if a.value == b.value { 1 } else { 2 };
             }
-            return min(2, b.value - a.value);
+            if a.value == b.value { return 0; }
+            // Strictly ordered, so a + 1 fits even at signed extrema.
+            return if a.value + 1 == b.value { 1 } else { 2 };
         }
         if perf_same_place(p, n.left, n.right) {
             return if (n.flags & F_INCLUSIVE) == 0 { 0 } else { 1 };
@@ -128,8 +134,8 @@ fn perf_trips(
     }
     if t.kind != TY_INT { return 2; }
     let count = perf_constant(p, c, id);
-    if count.valid && count.value >= 0 {
-        return min(2, count.value);
+    if count.valid && (count.value >= 0 || (t.flags & TF_UNSIGNED) == 0) {
+        return max(0, min(2, count.value));
     }
     return 2;
 }
@@ -224,7 +230,16 @@ fn perf_children(
             }
             a = arm.next;
         }
-    } else if k == N_VARIABLE || k == N_BINDING || k == N_ASSIGN {
+    } else if k == N_VARIABLE || k == N_MULTI_ASSIGN {
+        var a = n.right;
+        while a >= 0 {
+            perf_child(work, step, a);
+            if (p.nodes[a].flags & F_DIVERGES) != 0 { break; }
+            a = p.nodes[a].next;
+        }
+    } else if k == N_BINDING ||
+        k == N_ASSIGN ||
+        k == N_DEFER {
         perf_child(work, step, n.right);
     } else if k == N_CALL ||
         k == N_RETURN ||
@@ -255,7 +270,9 @@ fn perf_children(
         if k == N_SLICE {
             perf_child(work, step, n.third);
         }
-    } else if k == N_CAST ||
+    } else if k == N_RESULT ||
+        k == N_BREAK ||
+        k == N_CAST ||
         k == N_UNARY ||
         k == N_MEMBER ||
         k == N_EXPR_STMT {

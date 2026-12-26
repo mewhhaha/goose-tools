@@ -122,7 +122,8 @@ fn analyze(
         // Keep all entries, including root mutations that are only
         // propagated between callers in goosew's watch mode.
         for effect in checker.effects {
-            if effect.function_node >= 0 {
+            if effect.function_node >= 0 &&
+                effect.function_node < scopes.effects.len {
                 scopes.effects[effect.function_node] = true;
             }
         }

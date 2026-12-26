@@ -78,19 +78,38 @@ fn performance_checks(
     }
     var c = Checker {};
     var work: PerfStep[>..] = [];
+    // A checked callee can be reached only from a folded-out branch.
+    // Start at the same program roots as goosew and discover direct calls
+    // while walking live expression positions. A check-only module can
+    // have no main. In that case keep the checker's reachable declarations.
+    var pending: i64[>..] = [];
     for sym, sid in p.symbols {
-        let owner = sym.node;
-        if (sym.flags & S_FUNCTION) == 0 || owner < 0 { continue; }
+        if (sym.flags & S_FUNCTION) == 0 || sym.node < 0 { continue; }
+        let f = p.nodes[sym.node];
+        if f.kind == N_FUNCTION &&
+            f.symbol == sid &&
+            (p.entry < 0 ||
+                    sym.node == p.entry ||
+                    (f.flags & (F_EXPORT | F_THREAD)) != 0) {
+            pending.push(sym.node);
+        }
+    }
+    while pending.len > 0 {
+        let owner = pending.pop();
         let f = p.nodes[owner];
-        if f.symbol != sid ||
-            f.kind != N_FUNCTION ||
+        if walked[owner] ||
             f.right < 0 ||
-            library_node(p, owner) ||
-            (f.flags & (F_CHECKED | F_REACHABLE | F_CORO | F_GENERIC | F_TRUSTED | F_CHECKFREE | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) {
+            (f.kind != N_FUNCTION &&
+                    f.kind != N_FUNCTION_VALUE) ||
+            (f.flags & (F_CHECKED | F_REACHABLE)) != (F_CHECKED | F_REACHABLE) {
             continue;
         }
+        walked[owner] = true;
         let origin = node_origin(p, owner);
-        if origin >= 0 && p.nodes[origin].third >= 0 { continue; }
+        let report = f.kind == N_FUNCTION && !library_node(p, owner) &&
+            (f.flags & (F_CORO | F_GENERIC | F_TRUSTED | F_CHECKFREE | F_SYNTHETIC)) == 0 &&
+            (origin < 0 ||
+                    p.nodes[origin].third < 0);
         work.push(PerfStep {
             id: f.right,
             parent: owner,
@@ -100,6 +119,32 @@ fn performance_checks(
             let step = work.pop();
             let id = step.id;
             let n = p.nodes[id];
+            // The checker assigns scopes to each binding of a tuple, not
+            // necessarily to the container. Record fields and deferred
+            // blocks have the same distinction. Only descend from verified
+            // parent positions. Each operand still needs its own live scope.
+            if !walked[id] &&
+                ((n.kind == N_VARIABLE &&
+                        n.first >= 0 &&
+                        p.nodes[step.parent].kind == N_BLOCK &&
+                        (n.flags & (F_CHECKED | F_CONST | F_SYNTHETIC)) == F_CHECKED) ||
+                        (n.kind == N_BINDING &&
+                                p.nodes[step.parent].kind == N_RECORD) ||
+                        (n.kind == N_DEFER &&
+                                p.nodes[step.parent].kind == N_BLOCK) ||
+                        (n.kind == N_RESULT &&
+                                n.integer == 0 &&
+                                (n.flags & (F_SYNTHETIC | F_REACHABLE | F_CHECKED)) == (F_SYNTHETIC | F_REACHABLE | F_CHECKED))) {
+                walked[id] = true;
+                perf_children(
+                    p,
+                    c,
+                    step,
+                    work,
+                    2
+                );
+                continue;
+            }
             if walked[id] ||
                 n.token < 0 ||
                 n.scope < 0 ||
@@ -120,7 +165,15 @@ fn performance_checks(
             if n.kind == N_WHILE && perf_truth(p, c, n.left) == 0 {
                 visits = 0;
             }
-            if seen[n.token] == 1 {
+            if n.kind == N_CALL && n.symbol >= 0 {
+                let callee = p.symbols[n.symbol];
+                if (callee.flags & (S_FUNCTION | S_BUILTIN | S_EXTERN)) == S_FUNCTION &&
+                    callee.node >= 0 &&
+                    !walked[callee.node] {
+                    pending.push(callee.node);
+                }
+            }
+            if report && seen[n.token] == 1 {
                 if advice &&
                     lib >= 0 &&
                     dict >= 0 &&
