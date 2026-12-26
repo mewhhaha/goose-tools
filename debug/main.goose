@@ -99,6 +99,7 @@ const HELP: const u8[:] = """
     continue / rc      run forward / backward to the next breakpoint
     step / back        move forward / backward one statement
     next / finish      step over a call / return to the caller
+    rnext / rfinish    step back over a call / rewind to the caller
     watch NAME         find the next observed change in this invocation
     rwatch NAME        jump back to the statement before a value changed
     locals / print X   inspect mapped values / show a value and its type
@@ -202,6 +203,16 @@ fn interactive(eng: wrt::Engine&, d: wdebug::Session&, report: const u8[:], focu
         else if cmd == "replay" { next = d.stops.len; }
         else if cmd == "next" || cmd == "n" || cmd == "finish" {
             next = step_past(d, pos, cmd == "finish");
+        } else if cmd == "rnext" || cmd == "reverse-next" || cmd == "rfinish" || cmd == "reverse-finish" {
+            let finish = cmd == "rfinish" || cmd == "reverse-finish";
+            if pos == d.stops.len {
+                if finish { write_stdout("at end, use back or restart\n"); continue; }
+                next--;
+            } else {
+                let stop = d.stops[pos];
+                next = if finish || stop.previous < 0 { stop.caller } else { stop.previous };
+                if next < 0 && finish { write_stdout("no mapped caller\n"); continue; }
+            }
         } else if cmd == "diff" {
             if report.len == 0 { write_stdout("open with --compare PATCH.wasm to compare a fix\n"); continue; }
             write_stdout(report);
@@ -249,10 +260,14 @@ fn main() {
     }
     let trace = a[1] == "--trace";
     let size = number(a[2], if trace { wdebug::TRACE_LIMIT } else { 1048576 });
-    let input = number(a[3], 1000000);
     let other = number(a[4], 1048576);
-    var raw: u8[>..] = [];
+    // Drain both bounded file payloads before validating the run. Otherwise
+    // an early error leaves the launcher writing to a closed pipe.
+    var raw:   u8[>..] = [];
+    var patch: u8[>..] = [];
     read_exact(raw, size);
+    read_exact(patch, other);
+    let input = number(a[3], 1000000);
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     var d = wdebug::Session {};
@@ -285,8 +300,6 @@ fn main() {
     var report: u8[>..] = [];
     var focus = -1;
     if other > 0 {
-        var patch: u8[>..] = [];
-        read_exact(patch, other);
         verify_all(eng, d, false);
         check(compare_runs(eng, d, record, patch, report, focus));
         write_stdout(report);

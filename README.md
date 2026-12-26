@@ -185,6 +185,7 @@ to the estimate that produced it. `replay` verifies the same trap.
 | `breakpoints`, `clear 13`, `clear` | List marked stops, remove a location, or clear all |
 | `continue`, `rc` | Seek the next or previous breakpoint. Continuing past the last one verifies completion |
 | `step`, `back`, `next`, `finish` | Step into, reverse one statement, step over, or return to the caller |
+| `rnext`, `rfinish` | Step back over a call, or rewind directly to the caller's pre-call statement |
 | `watch total`, `rwatch total` | Find the next observed change or return to the statement preceding a change or first observation |
 | `locals`, `print total` | Show all mapped locals or one typed value. Shadowed bindings are marked `[outer]` |
 | `bt`, `frame 1`, `up`, `down` | Inspect the call stack. Frame 0 is innermost. Caller values are the last observation before the call |

@@ -160,8 +160,13 @@ class PromptTest(unittest.TestCase):
         self.assertIn("i=0", prompt("locals"))
         self.assertIn("queue.goose:25", prompt("finish"))
         self.assertIn("load=32", prompt("locals"))
-        prompt("goto 4")
+        self.assertIn("queue.goose:24", prompt("rnext"))
         self.assertIn("queue.goose:25", prompt("next"))
+        self.assertIn("queue.goose:16", prompt("back"))
+        self.assertIn("queue.goose:24", prompt("rfinish"))
+        self.assertIn("no mapped caller", prompt("reverse-finish"))
+        self.assertIn("queue.goose:23", prompt("reverse-next"))
+        self.assertIn("queue.goose:24", prompt("step"))
         self.assertIn("invalid", prompt("goto -1"))
         self.assertIn("invalid", prompt("goto 22"))
         self.assertIn("invalid", prompt("goto 9999999999999999999999999"))
@@ -244,6 +249,40 @@ class PromptTest(unittest.TestCase):
             self.assertIn("candidate * 2", prompt("back"))
             self.assertIn("First local difference", prompt("diff"))
             self.assertIn("i=1", prompt("locals"))
+            quit_session()
+
+    def test_indexed_loop_and_multiple_return_values(self):
+        with tempfile.TemporaryDirectory() as work:
+            program = Path(work) / "pairs.goose"
+            program.write_text("""extern fn send(worker: i64) = "worker_dispatch";
+fn both(value: i64) -> i64, bool {
+    return value * 2, value > 1;
+}
+fn main() {
+    var score = 0;
+    for value, idx in [1, 2, 3] {
+        let doubled, large = both(value);
+        if large {
+            score += doubled;
+        } else {
+            score += idx;
+        }
+    }
+    send(score);
+}
+""")
+            prompt, quit_session = self.open_session(program)
+            self.assertIn("visits=2", prompt("break 9 if large == true"))
+            self.assertIn("pairs.goose:9", prompt("continue"))
+            self.assertIn("value=2 idx=1 doubled=4 large=true", prompt("locals"))
+            self.assertIn("pairs.goose:8", prompt("rnext"))
+            self.assertNotIn("doubled=", prompt("locals"))
+            self.assertIn("pairs.goose:3", prompt("step"))
+            self.assertIn("value=2", prompt("locals"))
+            self.assertIn("pairs.goose:8", prompt("rfinish"))
+            self.assertIn("worker=10", prompt("replay"))
+            self.assertIn("pairs.goose:15", prompt("rnext"))
+            self.assertNotIn("idx=", prompt("locals"))
             quit_session()
 
     def test_pipe_eof_and_invalid_module(self):
@@ -437,7 +476,10 @@ class WorkerTest(unittest.TestCase):
                          ["break=unknown:7"], ["--allow-files", "/"]]:
             with self.subTest(commands=commands):
                 self.assertEqual(debug(*commands).returncode, 2)
-        self.assertEqual(debug("step", value=-1).returncode, 2)
+        for value in [-1, 1000001, "7x", 1 << 64]:
+            r = debug("--compare", BUILD / "fixed.wasm", "step", value=value)
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stderr, "goose-tools debug: number out of range\n")
         self.assertIn("recompile", debug("step", path=PLAIN).stderr)
 
     def reject(self, data, message):
