@@ -71,7 +71,8 @@ fn draw(
 
 Expand function and loop bodies. Keep empty blocks compact. A short single-value branch or early
 exit such as `if done { return; }` can stay inline. Break long boolean chains after the operators so a
-reviewer can compare clauses line by line. Keep one blank line between logical sections.
+reviewer can compare clauses line by line. Keep one blank line between logical sections. Contiguous
+`extern fn` imports stay together so adding a host symbol costs one line.
 
 After BOM removal and CRLF normalization, the renderer changes whitespace between tokens and comments
 only. It reparses, compares exact token bytes, parser roles, closing brackets, comment bytes and comment

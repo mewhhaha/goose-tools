@@ -106,6 +106,17 @@ fn run(
                 self.assertEqual(self.render(expanded), expanded)
                 self.assertEqual(self.render(expanded.replace(added+"\n","")), original)
 
+    def test_host_import_group(self):
+        names = [f'extern fn {n}() = "{n}";' for n in ("input", "event", "output")]
+        adjacent = "\n".join(names)
+        for start in ["", "import os;\n\n"]:
+            expected = start + adjacent + "\n\nfn main() {}\n"
+            self.assertEqual(self.render(start + " ".join(names) + "fn main(){}"), expected)
+            self.assertEqual(self.render(expected.replace(names[1] + "\n", "")),
+                             expected.replace(names[1] + "\n", ""))
+        separate = names[0] + "\n\n" + names[1] + "\n"
+        self.assertEqual(self.render(separate), separate)
+
     def test_grouping_and_sticky_breaks(self):
         out = self.render("fn f(){let a=match x{1,2=>3,_=>4};let b=x&&y&&z&&q;}")
         self.assertIn("1, 2 => 3,\n        _ => 4", out)

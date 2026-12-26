@@ -459,6 +459,7 @@ fn layout(
     var col = 0;
     var indent = 0;
     var last = -1;
+    var declaration = -1;
     for it, i in y.items {
         var close = -1;
         for _ in it.closes as i64 {
@@ -511,11 +512,20 @@ fn layout(
                 it.tok != T_ELSE {
                 continuation = true;
             }
+            // Contiguous host imports form one list. Do not insert a
+            // spacer for every symbol, or remove an intentional group break.
+            let adjacent_externs = declaration == T_EXTERN &&
+                it.tok == T_EXTERN &&
+                prev.tok == T_SEMI;
             if boundary &&
+                !adjacent_externs &&
                 last == i - 1 &&
                 (major_decl(it.tok) ||
                         prev.tok == T_RCURLY) {
                 lines = 2;
+            }
+            if boundary {
+                declaration = it.tok;
             }
             // Preserve documentation adjacency and blank lines around comments.
             if last < i - 1 && it.nl > 0 {
@@ -558,6 +568,9 @@ fn layout(
         out.append(token);
         col = end_col(token, col);
         if it.kind == I_TOKEN {
+            if last < 0 {
+                declaration = it.tok;
+            }
             last = i;
         }
     }
