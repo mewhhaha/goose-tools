@@ -219,3 +219,33 @@ fn perf_borrowed_place(p: const Program&, call: i64) -> i64 {
         (n.flags & F_SYNTHETIC) != 0 { return n.left; }
     return a;
 }
+
+// The specialized direct-Wasm append path reserves once for a fixed
+// literal of two to eight raw bytes (cg_raw_append_type, cg_append_small).
+fn perf_byte_builder(p: const Program&, ty: i64) -> bool {
+    return perf_grow(p, ty) &&
+        p.types[ty].element == TYPE_U8 &&
+        p.types[ty].length_storage < 0 &&
+        p.types[ty].size == 6 * p.pointer_bytes;
+}
+
+fn perf_number(
+    p: const Program&,
+    id: i64,
+    v: i64
+) -> bool {
+    return id >= 0 &&
+        p.nodes[id].kind == N_INTEGER &&
+        p.nodes[id].integer == v;
+}
+
+fn perf_binding(
+    p: const Program&,
+    id: i64,
+    sym: i64
+) -> bool {
+    return id >= 0 &&
+        sym >= 0 &&
+        p.nodes[id].kind == N_NAME &&
+        p.nodes[id].symbol == sym;
+}

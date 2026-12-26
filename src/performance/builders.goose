@@ -44,9 +44,7 @@ fn perf_batch_kind(
     let x = p.nodes[i];
     let y = p.nodes[j];
     if perf_builtin(p, a, 24) && perf_builtin(p, b, 24) &&
-        p.types[ty].element == TYPE_U8 &&
-        p.types[ty].length_storage < 0 &&
-        p.types[ty].size == 6 * p.pointer_bytes &&
+        perf_byte_builder(p, ty) &&
         x.type_id == TYPE_U8 &&
         y.type_id == TYPE_U8 &&
         perf_scalar(p, i) && perf_scalar(p, j) { return 1; }

@@ -277,6 +277,15 @@ class Performance(unittest.TestCase):
             ("copy-length", "copy"), ("append-concat", "concat"),
         ])
 
+    def test_buffers(self):
+        self.catalogue("buffers", [
+            ("packed-bytes", "push"), ("packed-bytes", "push"), ("literal-byte-loop", "push"),
+            ("packed-bytes", "push"), ("offset-append", "push"), ("indexed-append", "push"),
+            ("offset-append", "push"), ("convert-push", "push"), ("convert-push", "push"),
+            ("resize-push", "resize"), ("multiple-fills", "push"), ("resize-tail", "resize"),
+            ("resize-tail", "resize"), ("resize-zero", "resize"),
+        ])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

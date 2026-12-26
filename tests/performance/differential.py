@@ -23,6 +23,18 @@ fn main() {
 }
 """
 CASES = {
+    "packed-bytes": ("for i in 4 { dst.push((n >> (8*i)) as! u8); }",
+                     "dst.append([n as! u8,(n>>8) as! u8,(n>>16) as! u8,(n>>24) as! u8]);"),
+    "literal-byte-loop": ("for c in [137,80,78,71,13,10,26,10] { dst.push(c as u8); }",
+                          "dst.append([137,80,78,71,13,10,26,10]);"),
+    "offset-append": ("for i in n { let c = s[1+i]; dst.push(c); }", "dst.append(s[1..1+n]);"),
+    "multiple-fills": ("for i in n { values.push(q); dst.push(0); } print(values);",
+                       "values.resize(values.len + n,q); dst.resize(n,0); print(values);"),
+    "resize-tail": ("values.resize(values.len - 1); print(values);", "values.pop_n(1); print(values);"),
+    "resize-zero": ("values.resize(0); print(values);", "values.clear(); print(values);"),
+    "convert-push": ("var a: u32[>..] = []; for c in s { a.push(c); } print(a);",
+                     "var a: u32[>..] = []; a.resize(s.len,0); for c,i in s { a[i] = c; } print(a);"),
+    "resize-push": ("values.resize(values.len + 1,q); print(values);", "values.push(q); print(values);"),
     "repeat-sort": ("sort(values); sort(values); print(values);", "sort(values); print(values);"),
     "double-reverse": ("reverse(values); reverse(values); print(values);", "print(values);"),
     "repeat-case": ("to_upper(values); to_upper(values); print(values);", "to_upper(values); print(values);"),

@@ -203,6 +203,7 @@ fn performance_checks(
                 }
                 if advice && n.kind == N_CALL {
                     if single_thread && p.nodes[step.parent].kind == N_BLOCK {
+                        perf_resize(p, id, rows);
                         perf_pass(
                             p,
                             c,
