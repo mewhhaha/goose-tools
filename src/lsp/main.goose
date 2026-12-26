@@ -38,6 +38,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             options.advice = true;
             continue;
         }
+        if lint && a == "--sarif" {
+            options.sarif = true;
+            continue;
+        }
         if lint && a == "--json" {
             options.json = true;
             continue;
@@ -84,6 +88,7 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
     }
     if catalogue {
         if entry.len > 0 ||
+            options.sarif ||
             options.diff ||
             options.advice ||
             options.no_fixes ||
@@ -100,6 +105,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
                 arguments[explain][..]
             } else { "" }
         );
+    }
+    if options.sarif && (options.json || options.diff) {
+        fmt_error(name, "--sarif cannot be combined with --json or --diff");
+        return 2;
     }
     if options.diff && options.no_fixes {
         fmt_error(name, "--diff cannot be combined with --no-fixes");

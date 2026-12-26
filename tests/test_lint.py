@@ -251,6 +251,95 @@ class Lint(unittest.TestCase):
             self.assertEqual((rc, patch), (2, ''))
             self.assertIn('--diff cannot be combined with --no-fixes', err)
 
+    def compare_sarif(self, entry, *args, cwd=ROOT):
+        from urllib.parse import quote
+
+        def region(at):
+            converted = {}
+            for side, pos in at.items():
+                line, byte = pos['line'], pos['character']
+                converted[side + 'Line'] = line + 1
+                prefix = lines[line][:byte].decode()
+                converted[side + 'Column'] = 1 + len(prefix.encode('utf-16-le')) // 2
+            return converted
+
+        code, raw, err = lint('--json', *args, entry, cwd=cwd)
+        self.assertEqual(err, '')
+        rows = json.loads(raw)
+        status, out, err = lint('--sarif', *args, entry, cwd=cwd)
+        self.assertEqual((status, err), (code, ''))
+        doc = json.loads(out)
+        self.assertEqual(doc['version'], '2.1.0')
+        run, = doc['runs']
+        self.assertEqual(run['columnKind'], 'utf16CodeUnits')
+        self.assertEqual(len(run['results']), len(rows))
+        for result, row in zip(run['results'], rows):
+            path = Path(row['path'])
+            lines = path.read_bytes().split(b'\n')
+            uri = quote(path.relative_to(cwd).as_posix()) if cwd in path.parents else path.as_uri()
+            artifact = {'uri': uri}
+            self.assertEqual(result['ruleId'], row['rule'])
+            self.assertEqual(result['level'], 'note' if row['severity'] == 'advice' else row['severity'])
+            self.assertEqual(result['message'], {'text': row['message']})
+            self.assertEqual(result['locations'], [{'physicalLocation': {
+                'artifactLocation': artifact, 'region': region(row['range'])}}])
+            self.assertEqual('relatedLocations' in result, 'evidence' in row)
+            if 'evidence' in row:
+                proof = row['evidence'].copy()
+                self.assertEqual(result['relatedLocations'], [{'id': 1, 'message': {'text': proof['fact']},
+                                 'physicalLocation': {'artifactLocation': artifact,
+                                                      'region': region(proof.pop('range'))}}])
+                self.assertEqual(result['properties']['evidence'], proof)
+            self.assertEqual('fixes' in result, 'fix' in row)
+            if 'fix' in row:
+                fix, = result['fixes']
+                self.assertEqual(fix['artifactChanges'], [{'artifactLocation': artifact, 'replacements': [{
+                    'deletedRegion': region(row['fix']['range']),
+                    'insertedContent': {'text': row['fix']['newText']}}]}])
+        return code, run
+
+    def test_sarif_all_rules(self):
+        rc, run = self.compare_sarif(CLEAN)
+        self.assertEqual((rc, run['results']), (0, []))
+        driver = run['tool']['driver']
+        self.assertEqual(driver['name'], 'goose-tools')
+        catalogue = json.loads(lint('--json', '--list-rules')[1])
+        self.assertEqual([r['id'] for r in driver['rules']], [r['rule'] for r in catalogue])
+        for r, source in zip(driver['rules'], catalogue):
+            self.assertEqual(r['shortDescription']['text'], source['description'])
+            self.assertEqual(r['properties']['tags'], [source['category']])
+            self.assertEqual(r['defaultConfiguration']['level'],
+                             'note' if source['severity'] == 'advice' else source['severity'])
+            self.assertEqual(r.get('help', {}).get('text'), source.get('suggestion'))
+        seen, fixed = set(), set()
+        for path in sorted((ROOT / 'tests/performance').glob('*.goose')):
+            if path.stem.endswith('controls'):
+                continue
+            with self.subTest(path=path):
+                rc, run = self.compare_sarif(path, '--advice', '--performance-only')
+                self.assertIn(rc, (0, 1))
+                for result in run['results']:
+                    seen.add(result['ruleId'])
+                    if 'fixes' in result:
+                        fixed.add(result['ruleId'])
+        self.assertEqual(seen, {r['rule'] for r in catalogue if r['category'] == 'performance'})
+        self.assertEqual(fixed, {r['rule'] for r in catalogue if r['canFix']})
+
+    def test_sarif_paths_and_status(self):
+        source = self.root / '🪿 #% ?.goose'
+        source.write_bytes(('import std;\r\nfn main(){print("µ🪿"); var a:u8[>..] = []; '
+                            'a.resize(0); print(a.len);}\r\n').encode())
+        self.assertEqual(self.compare_sarif(source, cwd=self.root)[0], 1)
+        self.assertEqual(self.compare_sarif(source, '--no-fixes')[0], 1)
+        self.assertEqual(self.compare_sarif(WARNINGS, cwd=self.root)[0], 1)
+        self.assertEqual(lint('--sarif', source), lint('--sarif', source))
+        self.main.write_text('fn main(){print("é🪿",missing);}')
+        self.assertEqual(self.compare_sarif(self.main, '--performance-only')[0], 2)
+        for args in [('--json', CLEAN), ('--diff', CLEAN), ('--list-rules',), ('--explain', 'shift-left')]:
+            code, out, err = lint('--sarif', *args)
+            self.assertEqual((code, out), (2, ''))
+            self.assertTrue(err)
+
     def test_arguments(self):
         self.assertIn("entry.goose", lint("--help")[1])
         for args in [(), ("--stdio",), ("--bad",), (CLEAN, WARNINGS), (self.main,), (self.root,),

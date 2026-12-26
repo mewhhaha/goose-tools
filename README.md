@@ -44,7 +44,7 @@ Compatibility and limits
 
 ## Linter
 
-`bin/goose-tools lint [[--json] [--no-fixes] | --diff] [--performance-only] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+`bin/goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--performance-only] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
 program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
 goosew front end as the language server, including lifetime checks after a successful type check. It never writes
 fixes or fetches packages. The wrapper supplies the standard library unless you override it.
@@ -81,7 +81,13 @@ bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits
 For a CI gate that only needs diagnostics, run `bin/goose-tools lint --no-fixes --json entry.goose`.
 It keeps the same findings, evidence and exit status, omits replacements and skips the second compiler
 pass on proposed edits. It can be combined with `--advice` or `--performance-only`. A patch
-request (`--diff`) is incompatible with both `--json` and `--no-fixes`.
+request (`--diff`) is incompatible with `--json`, `--sarif` and `--no-fixes`.
+
+Use `bin/goose-tools lint --sarif entry.goose >lint.sarif` to generate a SARIF 2.1.0 report. Run from
+the repository root for relative file URIs. Files outside that directory use absolute file URIs.
+The report includes the rule catalogue, related locations for supporting evidence and the same
+checked fixes as JSON. SARIF counts one-based lines and UTF-16 code units, with the end excluded.
+Advice appears as a note only with `--advice`. Choose one output format. Exit codes stay the same.
 
 The rule catalogue is built into the executable. Lookups work without an entry file or a checkout.
 
