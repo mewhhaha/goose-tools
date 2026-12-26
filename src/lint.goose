@@ -176,7 +176,12 @@ fn lint_program(
         return 2;
     }
     var scopes = Scopes {};
-    if analyze(p, entry, scopes) {
+    if analyze(
+        p,
+        entry,
+        scopes,
+        true
+    ) {
         analyze_lifetimes(p, scopes);
     }
     if p.sources.len == 0 {

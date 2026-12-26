@@ -197,6 +197,53 @@ class Performance(unittest.TestCase):
             rows = self.rows(COSTS.with_name("storage.goose"), 0, "--advice", "--stdlib", self.entry.parent)
             self.assertEqual([r["rule"] for r in rows], ["resize-copy", "resize-fill"])
 
+    def test_query_edits(self):
+        path = COSTS.with_name("queries.goose")
+        before = path.read_bytes()
+        rows = self.rows(path, 1)
+        self.assertEqual([r["rule"] for r in rows], [
+            "duplicate-boundary", "duplicate-boundary", "duplicate-reduction",
+            "duplicate-reduction", "duplicate-reduction", "duplicate-hash",
+            "duplicate-comparison", "duplicate-membership",
+        ])
+        self.assertEqual([r["rule"] for r in self.rows(path, 1, "--advice")[len(rows):]],
+                         ["loop-hash", "loop-reduction", "first-byte-search"])
+        calls = ["starts_with(s, t)", "ends_with(s, t)", "sum(s)", "min(s)", "max(s)",
+                 "hash(s)", "compare(s, t)", "contains(s, q)"]
+        fixes = []
+        for r, text, binding in zip(rows, calls, "acegikmx"):
+            fix = r["fix"]
+            self.assertEqual((r["severity"], r["range"], fix["newText"]), ("warning", fix["range"], binding))
+            a, b = fix["range"]["start"], fix["range"]["end"]
+            self.assertEqual(a["line"], b["line"])
+            actual = before.splitlines()[a["line"]][a["character"]:b["character"]]
+            self.assertEqual(actual, text.encode())
+            fixes.append(fix)
+        for subset in [[f] for f in fixes] + [fixes]:
+            self.entry.write_bytes(edit(before, subset))
+            after = self.rows(self.entry, int(len(subset) < len(rows)))
+            self.assertEqual(len(after), len(rows) - len(subset))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.rows(COSTS.with_name("queries_controls.goose"), 0, "--advice"), [])
+
+    def test_query_rejections(self):
+        for body in [
+            "let a = hash(s); let b = hash(/* preserve */ s);",
+            "let a = hash(s); let b = hash(\ns);",
+            "let a = hash(s); let b = hash(s[..]);",
+            "var a = hash(s); let b = hash(s);",
+            "let a = hash(s); var b = hash(s);",
+            "let a = hash(s); let b: u64 = hash(s);",
+            "let a = min(s) { a, b => a < b }; let b = min(s) { a, b => a < b };",
+            "let a = max(s) { a, b => a < b }; let b = max(s) { a, b => a < b };",
+            "let a = min(n,n); let b = min(n,n);",
+            "let a = hash(n); let b = hash(n);",
+        ]:
+            with self.subTest(body=body):
+                self.entry.write_text('import std; fn f(s: const u8[:], n: i64) { ' + body +
+                                      ' print(a,b); } fn main() { f("ab",3); }')
+                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
             self.entry.write_text(src + "\n" + COSTS.read_text().replace("fn main() {", "fn main() { bad();"))

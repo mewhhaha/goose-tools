@@ -80,6 +80,9 @@ root struct Scopes {
     depths: i64[>..] = [],
     functions: i64[>..] = [],
     pools: i64[>..] = [],
+    // The CLI can retain a conservative veto per function node. Empty in
+    // the editor. Absence of a recorded effect does not establish purity.
+    effects: bool[>..] = [],
     due: bool = false, // The types are fine, the lifetimes unchecked.
 }
 
@@ -88,7 +91,8 @@ root struct Scopes {
 fn analyze(
     p: Program&,
     root: const u8[:],
-    scopes: Scopes&
+    scopes: Scopes&,
+    retain_effects: bool = false
 ) -> bool {
     clear_program(p);
     p.check_only = true;
@@ -101,8 +105,10 @@ fn analyze(
     scopes.depths.clear();
     scopes.functions.clear();
     scopes.pools.clear();
-    let whole = check_program_types(
+    var checker = Checker {};
+    let whole = check_program_types_into(
         p,
+        checker,
         false,
         scopes.parents,
         scopes.depths,
@@ -110,6 +116,22 @@ fn analyze(
         scopes.pools
     );
     scopes.due = whole && p.diagnostics.len == 0;
+    if retain_effects && scopes.due {
+        scopes.effects.clear();
+        scopes.effects.resize(p.nodes.len, false);
+        // Keep all entries, including root mutations that are only
+        // propagated between callers in goosew's watch mode.
+        for effect in checker.effects {
+            if effect.function_node >= 0 {
+                scopes.effects[effect.function_node] = true;
+            }
+        }
+        for head, id in checker.linear_effect_heads {
+            if head >= 0 && id < scopes.effects.len {
+                scopes.effects[id] = true;
+            }
+        }
+    }
     return true;
 }
 

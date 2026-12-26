@@ -9,7 +9,7 @@ from measure import GOOSEW, WTIME, TOOL, WAT, run
 # paths and do not establish equivalence for arbitrary user programs.
 PRE = """import std;
 import dictionary;
-fn sample(s: const u8[:], t: const u8[:], n: i64) {
+fn sample(s: const u8[:], t: const u8[:], n: i64, q: u8) {
     var values: u8[>..] = [];
     values.append(s);
     var dst: u8[>..] = [];
@@ -18,11 +18,16 @@ POST = """
     print(dst);
 }
 fn main() {
-    sample("ab cd", "ef", 2);
-    sample("xx", "xy", 1);
+    sample("ab cd", "ef", 2, 97);
+    sample("xx", "xy", 1, 120);
 }
 """
 CASES = {
+    "loop-hash": ("var h: u64 = 0; for i in n { h ^= hash(s); } print(h);",
+                  "var h: u64 = 0; if n > 0 { let x = hash(s); for i in n { h ^= x; } } print(h);"),
+    "loop-reduction": ("var h: u8 = 0; for i in n { h += sum(s); } print(h);",
+                       "var h: u8 = 0; if n > 0 { let x = sum(s); for i in n { h += x; } } print(h);"),
+    "first-byte-search": ("print(position(s,q) == 0);", "print(s.len > 0 && s[0] == q);"),
     "dictionary-reserve": (
         "var d = dictionary<i64,i64>{}; for i in 32 { d.insert(i,i); } print(d.count);",
         "var d = dictionary<i64,i64>{}; d.reserve(32); for i in 32 { d.insert(i,i); } print(d.count);"),

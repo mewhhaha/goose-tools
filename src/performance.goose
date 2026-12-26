@@ -3,125 +3,7 @@ import performance.builders;
 import performance.materials;
 import performance.dictionaries;
 
-// Exactly two direct parameters of this function. Byte slices are views,
-// never owned array copies. No effectful argument, callback, capture, global,
-// overloaded element comparison, narrowing or reference dereference.
-fn perf_scan(
-    p: const Program&,
-    lib: i64,
-    id: i64,
-    owner: i64
-) -> bool {
-    let name = perf_std(p, lib, id);
-    if name != "find" && name != "rfind" && name != "position" { return false; }
-    let n = p.nodes[id];
-    if n.type_id != TYPE_I64 { return false; }
-    var arg = n.first;
-    for i in 2 {
-        if arg < 0 { return false; }
-        let a = p.nodes[arg];
-        if a.kind != N_NAME || a.symbol < 0 || a.type_id < 0 { return false; }
-        let s = p.symbols[a.symbol];
-        if s.owner != owner || s.flags != S_PARAMETER || s.type_id != a.type_id {
-            return false;
-        }
-        let t = p.types[a.type_id];
-        if i == 1 && name == "position" {
-            if a.type_id != TYPE_U8 { return false; }
-        } else if t.kind != TY_SLICE ||
-            t.element != TYPE_U8 ||
-            t.flags != TF_CONST { return false; }
-        arg = a.next;
-    }
-    return arg < 0;
-}
-
-// Only the exact source form "let a = find(s, t);" can supply or
-// receive an edit. In particular, no dropped comments or line changes.
-fn perf_plain_let(p: const Program&, n: Node) -> bool {
-    if n.kind != N_VARIABLE ||
-        n.right < 0 ||
-        n.symbol < 0 ||
-        n.left >= 0 ||
-        n.first >= 0 ||
-        n.type_id != TYPE_I64 ||
-        p.symbols[n.symbol].flags != 0 ||
-        (n.flags & (F_VAR | F_CONST | F_SYNTHETIC)) != 0 { return false; }
-    let k = n.token;
-    let call = p.nodes[n.right];
-    if k <= 0 ||
-        k + 8 >= p.tokens.len ||
-        call.token != k + 2 ||
-        call.first < 0 ||
-        token_is(p, k, "_") { return false; }
-    let a = p.nodes[call.first];
-    if a.next < 0 || a.token != k + 4 || p.nodes[a.next].token != k + 6 {
-        return false;
-    }
-    for kind, j in [
-        T_LET,
-        T_IDENT,
-        T_ASSIGN,
-        T_IDENT,
-        T_LPAREN,
-        T_IDENT,
-        T_COMMA,
-        T_IDENT,
-        T_RPAREN,
-        T_SEMI
-    ] {
-        let t = p.tokens[k - 1 + j];
-        if t.kind != kind || t.source != p.tokens[k].source { return false; }
-        if j > 0 {
-            let prev = p.tokens[k - 2 + j];
-            if prev.end > t.start { return false; }
-            for c in p.text[prev.end..t.start] {
-                if c != ' ' && c != '\t' { return false; }
-            }
-        }
-    }
-    return true;
-}
-
-fn perf_pair(
-    p: const Program&,
-    lib: i64,
-    owner: i64,
-    first: Node,
-    rows: LintRow[>..]&
-) {
-    if first.next < 0 || !perf_scan(
-        p,
-        lib,
-        first.right,
-        owner
-    ) || !perf_plain_let(p, first) { return; }
-    let second = p.nodes[first.next];
-    if second.kind != N_VARIABLE || !perf_scan(
-        p,
-        lib,
-        second.right,
-        owner
-    ) || !perf_plain_let(p, second) { return; }
-    let a = p.nodes[first.right];
-    let b = p.nodes[second.right];
-    if first.token + 10 != second.token ||
-        a.symbol != b.symbol ||
-        p.nodes[a.first].symbol != p.nodes[b.first].symbol ||
-        p.nodes[p.nodes[a.first].next].symbol != p.nodes[p.nodes[b.first].next].symbol {
-        return;
-    }
-    perf_note(
-        p,
-        rows,
-        b.token,
-        "duplicate-scan",
-        "Adjacent immutable bindings run the same byte search on the same parameters twice. Reuse the preceding i64 result.",
-        false,
-        first.token,
-        b.token + 5
-    );
-}
+import performance.queries;
 
 fn perf_trim(
     p: const Program&,
@@ -148,99 +30,6 @@ fn perf_trim(
         "The inner byte trim already covers this boundary. The outer trim repeats the boundary test. Keep the inner call alone.",
         false
     );
-}
-
-fn perf_accumulate(
-    p: const Program&,
-    lib: i64,
-    owner: i64,
-    decl: Node,
-    rows: LintRow[>..]&
-) {
-    if decl.next < 0 ||
-        decl.symbol < 0 ||
-        decl.type_id != TYPE_I64 ||
-        decl.right < 0 ||
-        p.nodes[decl.right].kind != N_INTEGER { return; }
-    let n = p.nodes[decl.next];
-    if n.kind != N_FOR || n.left < 0 || n.right < 0 { return; }
-    let seq = p.nodes[n.left];
-    if seq.kind != N_NAME ||
-        seq.type_id != TYPE_I64 ||
-        seq.symbol < 0 ||
-        p.symbols[seq.symbol].flags != S_PARAMETER { return; }
-    let body = p.nodes[n.right];
-    if body.kind != N_BLOCK || body.first < 0 { return; }
-    let add = p.nodes[body.first];
-    if add.next >= 0 ||
-        add.kind != N_ASSIGN ||
-        add.integer != T_PLUSEQ ||
-        add.left < 0 ||
-        p.nodes[add.left].kind != N_NAME ||
-        p.nodes[add.left].symbol != decl.symbol ||
-        !perf_scan(
-            p,
-            lib,
-            add.right,
-            owner
-        ) { return; }
-    perf_note(
-        p,
-        rows,
-        p.nodes[add.right].token,
-        "loop-scan",
-        "Each iteration searches the same byte parameters. The only write adds to a fresh i64 local. Consider caching on the first iteration, preserving zero trips and the additions."
-    );
-}
-
-fn perf_expression(
-    p: const Program&,
-    lib: i64,
-    owner: i64,
-    step: PerfStep,
-    single_thread: bool,
-    advice: bool,
-    rows: LintRow[>..]&
-) {
-    let n = p.nodes[step.id];
-    if n.kind == N_CALL {
-        if single_thread {
-            perf_trim(
-                p,
-                lib,
-                step.id,
-                rows
-            );
-        }
-        if advice {
-            perf_material(
-                p,
-                lib,
-                step,
-                rows
-            );
-        }
-    } else if advice &&
-        n.kind == N_BINARY &&
-        (n.integer == T_EQ ||
-                n.integer == T_NEQ) &&
-        n.right >= 0 &&
-        p.nodes[n.right].kind == N_INTEGER &&
-        p.nodes[n.right].integer == 0 &&
-        perf_std(p, lib, n.left) == "find" && perf_scan(
-            p,
-            lib,
-            n.left,
-            owner
-        ) {
-        perf_note(
-            p,
-            rows,
-            p.nodes[n.left].token,
-            "prefix-search",
-            "find can search beyond offset zero but the comparison only tests zero. Consider starts_with (negated for !=) after checking overloads and input limits."
-        );
-    }
 }
 
 // A checked node may appear under a compile-time branch, a zero-trip
@@ -365,6 +154,7 @@ fn performance_checks(
                         seen[p.nodes[n.next].token] == 1 {
                         perf_pair(
                             p,
+                            scopes,
                             lib,
                             owner,
                             n,
@@ -374,6 +164,7 @@ fn performance_checks(
                     if advice {
                         perf_accumulate(
                             p,
+                            scopes,
                             lib,
                             owner,
                             n,
@@ -389,14 +180,30 @@ fn performance_checks(
                         id,
                         rows
                     );
-                } else if n.kind == N_CALL || n.kind == N_BINARY {
-                    perf_expression(
+                } else if n.kind == N_CALL {
+                    if single_thread {
+                        perf_trim(
+                            p,
+                            lib,
+                            id,
+                            rows
+                        );
+                    }
+                    if advice {
+                        perf_material(
+                            p,
+                            lib,
+                            step,
+                            rows
+                        );
+                    }
+                } else if advice && n.kind == N_BINARY {
+                    perf_prefix(
                         p,
+                        scopes,
                         lib,
                         owner,
-                        step,
-                        single_thread,
-                        advice,
+                        n,
                         rows
                     );
                 }

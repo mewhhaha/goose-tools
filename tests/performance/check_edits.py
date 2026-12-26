@@ -1,0 +1,85 @@
+"""Re-check and execute every published JSON edit on our own fixtures."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from measure import ENV, GOOSEW, WTIME, TOOL, WAT, run
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from test_performance import COSTS, edit
+
+
+def fixes(path):
+    out, err = run([TOOL, "lint", "--json", path], (0, 1))
+    assert not err
+    return [r["fix"] for r in json.loads(out) if "fix" in r]
+
+
+def execute(path, opt):
+    wasm, elf = path.with_suffix(".wasm"), path.with_suffix(".elf")
+    run([GOOSEW, path, "--check"])
+    run([GOOSEW, path, "--target", "wasm-direct", "--wasm-bundled-host",
+         "--wasm-names", opt, "-o", wasm])
+    run([WTIME, wasm, "--backend", "x64", "-o", elf])
+    stats = ()
+    if WAT:
+        wat = run([WAT, "--enable-all", wasm])[0]
+        stats = (len(re.findall(rb"\bloop\s+;;", wat)),
+                 len(re.findall(rb"\bcall \$(?:find|rfind|position|hash|compare|__goose_operation\w+)\b", wat)))
+    result = subprocess.run([elf], timeout=30, capture_output=True, env=ENV)
+    return (result.returncode, result.stdout, result.stderr), stats
+
+
+def check(path, label, src, count, trap):
+    for opt in ("-O0", "-O2"):
+        path.write_bytes(src)
+        options = fixes(path)
+        assert len(options) == count, options
+        baseline, stats = execute(path, opt)
+        if trap:
+            assert baseline[0] != 0 and b"assert" in baseline[2].lower(), baseline
+        else:
+            assert baseline[0] == 0 and baseline[1] and not baseline[2], baseline
+        for subset in [[f] for f in options] + ([options] if count > 1 else []):
+            path.write_bytes(edit(src, subset))
+            assert len(fixes(path)) == count - len(subset)
+            result, after = execute(path, opt)
+            assert result == baseline, (opt, label, subset, result, baseline)
+        print(opt, label, count, "individual and combined edits matched",
+              "trap" if trap else "output", "WAT loops/selected calls", stats, after, flush=True)
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir="build") as directory:
+        path = Path(directory).resolve() / "case.goose"
+        for name, count in (("costs", 3), ("queries", 8)):
+            check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
+        for fn in ("min", "max"):
+            src = f'''import std;
+fn sample(s: const u8[:]) {{
+    print("before");
+    let a = {fn}(s);
+    let b = {fn}(s);
+    print(a,b);
+}}
+fn main() {{ sample(""); }}
+'''
+            check(path, fn, src.encode(), 1, True)
+        check(path, "nested", b'''import std;
+fn sample(s: const u8[:], t: const u8[:], n: i64) {
+    for i in n {
+        if i > 0 {
+            let a = find(s,t);
+            let b = find(s,t);
+            print(a,b);
+        }
+    }
+}
+fn main() { sample("","",0); sample("abc","c",3); }
+''', 1, False)
+
+
+if __name__ == "__main__":
+    main()
