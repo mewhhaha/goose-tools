@@ -325,6 +325,16 @@ resolve to array member builtins, which have priority over same-named functions 
   Resolve the owner through direct calls, then check where the program creates it.
   Withhold the edit if creation itself can repeat in a loop. A helper can still
   reset a preexisting buffer on each iteration.
+  Check the innermost iteration containing the reset, including work after it.
+  A large refill can dominate a redundant reset. Limit writes that can reach
+  this owner to four requested elements. Count one per push or indexed store,
+  the input length of an append and the full requested length of a resize,
+  even when part of the buffer might already exist. These counts exclude
+  internal relocation. Sum both arms of an unresolved branch and multiply
+  by bounded inner loop counts. A write through an unknown number of iterations
+  prevents an upper bound. A proven separate buffer incurs no charge. When
+  `refill-cost` blocks the change, inspect `evidence.blocker` for the relevant
+  write, call or loop.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
   `resize(a.len - k)` calls on one receiver. Each count is a positive literal. The sum
   must fit at entry, proving every prefix fits, with no intervening observation of the
@@ -896,6 +906,9 @@ first-search bound deliberately withholds it too. `prefix-test/early` compares a
 successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
 away. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
+`resize-zero/refill` makes 67 pushes before each reset. `repeat-trim/whitespace`
+and `reuse-suffix/literal` exercise short operations with mixed results.
+`reuse-prefix-test/adjacent` checks the single edit covering both initializers.
 `guarded-pop/rare` checks a
 removal branch that succeeds once in 32 iterations. Compare `byte-pushes/pair` at
 both optimization levels. `dictionary-seen/hits` and `dictionary-insert-missing/hits`

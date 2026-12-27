@@ -1,7 +1,7 @@
 // Wide loads can stall behind a narrower, partially overlapping store.
 // Work backwards to the owner, inspecting every branch and loop back
 // edge and descending into helpers with the actual argument mapping.
-import performance.probes;
+import performance.traffic;
 
 struct PerfRead {
     region: PerfRegion,
@@ -9,6 +9,9 @@ struct PerfRead {
     carried: i64 = -1,
     seed: i64 = -1,
     wide: bool = false,
+    // Nonnegative only when counting refill traffic. Reuse the same
+    // effect walk, actual arguments and alias checks as a read hazard.
+    visits: i64 = -1,
 }
 
 struct PerfAudit {
@@ -22,6 +25,7 @@ struct PerfAudit {
     store_start: i64 = -1,
     store_end: i64 = -1,
     carried: bool = false,
+    requested: i64 = -1,
 }
 
 fn perf_literal_arm(p: const Program&, n: Node) -> i64 {
@@ -67,6 +71,10 @@ recursive fn perf_call_clear(
         if n.first < 0 || s.index < 24 || s.index > 29 { return false; }
         let dst = perf_region(p, x, path, n.first, audit.fuel);
         if perf_separate(p, read.region, dst) { return true; }
+        if read.visits >= 0 {
+            let count = perf_transfer_size(p, x, id, s.index, audit.fuel);
+            return perf_requested(read.visits, count, n.token, audit.requested, audit.blocker);
+        }
         // A byte search only needs the known contents of its first
         // four bytes. A wide load also needs to avoid short scalar
         // stores. Only skip the exact initializer proved for a search.
@@ -113,6 +121,13 @@ fn perf_target_clear(
             (p.nodes[s.node].flags & F_REFERENCE) == 0 { return true; }
     }
     let dst = perf_region(p, x, path, id, audit.fuel);
+    if read.visits >= 0 {
+        if perf_separate(p, read.region, dst) { return true; }
+        if target.kind != N_INDEX ||
+            target.type_id < TYPE_BOOL ||
+            target.type_id > TYPE_F64 { return false; }
+        return perf_requested(read.visits, 1, target.token, audit.requested, audit.blocker);
+    }
     let byte = target.type_id == TYPE_U8 ||
         target.type_id >= 0 &&
         p.types[target.type_id].kind == TY_REF &&
@@ -201,6 +216,16 @@ recursive fn perf_store_clear(
     }
     if k == N_BINDING || k == N_DEFER {
         return perf_store_clear(p, x, path, read, n.right, depth - 1, audit);
+    }
+    if read.visits >= 0 && (k == N_WHILE || k == N_LOOP || k == N_FOR) {
+        // An unknown inner loop is harmless if none of its writes
+        // can reach this buffer. Only multiply an actual request.
+        let count = perf_loop_count(p, x, id, audit.fuel);
+        var inner = read;
+        inner.visits = perf_product(read.visits, count.high);
+        let control = if k == N_FOR { read } else { inner };
+        return perf_store_clear(p, x, path, control, n.left, depth - 1, audit) &&
+            perf_store_clear(p, x, path, inner, n.right, depth - 1, audit);
     }
     if k == N_ASSIGN {
         if !perf_target_clear(p, x, path, read, n.left, audit) {

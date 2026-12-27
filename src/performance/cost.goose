@@ -591,6 +591,55 @@ fn perf_push_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bo
     return false;
 }
 
+// Once the receiver has been traced to its real owner, inspect the
+// innermost iteration containing the reset. A write after the reset
+// can be part of the next cycle. Charge the whole iteration, following
+// calls and shared actuals. Exclude the once-only input of a for-loop.
+fn perf_refill_path(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    site: i64,
+    receiver: PerfRegion,
+    audit: PerfAudit&
+) -> bool {
+    var current = path;
+    var at = site;
+    while at >= 0 && audit.fuel > 0 {
+        audit.fuel--;
+        let up = x.links[at].parent;
+        if up < 0 { return false; }
+        let n = p.nodes[up];
+        if n.kind == N_FUNCTION {
+            if current.count == 0 { return true; }
+            current.count--;
+            at = current.calls[current.count];
+            continue;
+        }
+        if n.kind == N_WHILE || n.kind == N_LOOP || n.kind == N_FOR && n.left != at {
+            let read = PerfRead { region: receiver, width: 0, visits: 1 };
+            var scan = PerfAudit { fuel: audit.fuel, requested: 0 };
+            let ok = (n.kind != N_WHILE ||
+                perf_store_clear(p, x, current, read, n.left, 40, scan)) &&
+                perf_store_clear(p, x, current, read, n.right, 40, scan);
+            audit.fuel = scan.fuel;
+            if !ok {
+                audit.reason = "refill-cost";
+                audit.requested = -1;
+                audit.blocker = if scan.blocker >= 0 { scan.blocker } else { n.token };
+                return false;
+            }
+            if scan.requested > audit.requested {
+                audit.requested = scan.requested;
+                audit.blocker = scan.blocker;
+            }
+            return audit.fuel > 0;
+        }
+        at = up;
+    }
+    return false;
+}
+
 // A fresh allocation inside the measured loop can dominate both
 // reset variants. Resolve the real owner through each caller, then
 // trace the *declaration* outwards. A reused buffer reset in a loop
@@ -600,6 +649,7 @@ recursive fn perf_reset_paths(
     x: const PerfContext&,
     path: PerfPath,
     receiver: i64,
+    site: i64,
     audit: PerfAudit&
 ) -> bool {
     if audit.fuel <= 0 { return false; }
@@ -608,9 +658,16 @@ recursive fn perf_reset_paths(
     let symbol = p.symbols[r.root];
     if !perf_base_parameter(p, r) {
         let depth = path.calls.len - path.count;
-        if perf_outside_loops(p, x, PerfPath {}, symbol.node, depth, audit) { return true; }
-        if audit.blocker >= 0 { audit.reason = "repeated-setup"; }
-        return false;
+        var check = PerfAudit { fuel: audit.fuel };
+        let ok = perf_outside_loops(p, x, PerfPath {}, symbol.node, depth, check);
+        audit.fuel = check.fuel;
+        if !ok {
+            audit.blocker = check.blocker;
+            if audit.blocker >= 0 { audit.reason = "repeated-setup"; }
+            return false;
+        }
+        audit.paths += check.paths;
+        return perf_refill_path(p, x, path, site, r, audit);
     }
     if path.count >= path.calls.len { return false; }
     var edge = perf_incoming(p, x, symbol.owner);
@@ -620,7 +677,7 @@ recursive fn perf_reset_paths(
         let call = x.callers[edge].id;
         if !perf_dead_arm(p, x, call) {
             let outer = perf_prepend(path, call);
-            if !perf_reset_paths(p, x, outer, receiver, audit) { return false; }
+            if !perf_reset_paths(p, x, outer, receiver, site, audit) { return false; }
             followed = true;
         }
         edge = x.callers[edge].next;
@@ -630,17 +687,31 @@ recursive fn perf_reset_paths(
 
 fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
     let receiver = row.evidence.receiver;
-    var audit = PerfAudit { fuel: 4096, reason: "unknown-storage" };
+    var audit = PerfAudit { reason: "unknown-storage" };
     let size = perf_width(p, x, receiver, row.site, 24, audit.fuel);
     if size.high != 0 || size.low != 0 || row.evidence.operations != 2 {
         row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { "buffer-history" };
         row.detail = "No edit. Replacing a resize with a clear has mixed timings even at length zero. Require a removable reset immediately after an empty declaration or a clear.";
         return false;
     }
-    if perf_reset_paths(p, x, PerfPath {}, receiver, audit) && audit.paths > 0 {
+    let traced = perf_reset_paths(p, x, PerfPath {}, receiver, row.site, audit) &&
+        audit.paths > 0 &&
+        audit.fuel > 0;
+    if traced {
         row.evidence.paths = audit.paths;
         row.evidence.ownership = "owner declared outside repeated code on all traced paths";
-        return true;
+        if audit.requested < 0 { return true; }
+    }
+    if traced || audit.reason == "refill-cost" {
+        row.evidence.metric = "elements requested by buffer writes per iteration";
+        row.evidence.minimum = 0;
+        row.evidence.maximum = audit.requested;
+        row.evidence.ceiling = PERF_REFILL_LIMIT;
+        if traced && audit.requested <= PERF_REFILL_LIMIT { return true; }
+        row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { "refill-cost" };
+        row.evidence.blocker = audit.blocker;
+        row.detail = "No edit. A large refill in the same loop can dominate both versions of this reset. Removing it had mixed timings. A small enough write volume was not established for every call.";
+        return false;
     }
     row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
     row.evidence.blocker = audit.blocker;

@@ -593,6 +593,18 @@ fn main() {
     print(total);
 }
 """, "clear(); data.resize(0);", "clear();"),
+    "resize-zero/refill": ("""
+fn main(){
+    var data:u32[>..]=[];var total=0;
+    for it in 65536{
+        for j in 67{data.push(it as! u32);}
+        total+=data[66];
+        data.clear(); data.resize(0);
+        total+=data.len+it;
+    }
+    print(total);
+}
+""", "clear(); data.resize(0);", "clear();"),
     "resize-zero/fresh": ("""
 fn main() {
     var total = 0;
@@ -1145,7 +1157,7 @@ fn main() {
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
-    "resize-zero/fresh",
+    "resize-zero/fresh", "resize-zero/refill",
     "duplicate-membership/selected-remainder",
     "wide-byte-load/page-offset",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
@@ -1174,6 +1186,32 @@ def run(args, ok=(0,)):
     return r.stdout, r.stderr
 
 
+def apply_edits(source, changes):
+    """Apply ordered CLI fixes at the original UTF-8 byte coordinates."""
+    starts = [0] + [m.end() for m in re.finditer(b"\n", source)]
+
+    def offset(pos):
+        line, column = pos["line"], pos["character"]
+        assert 0 <= line < len(starts)
+        end = starts[line + 1] - 1 if line + 1 < len(starts) else len(source)
+        assert 0 <= column <= end - starts[line]
+        return starts[line] + column
+
+    out = bytearray()
+    last = 0
+    for change in changes:
+        location = change["range"]
+        start, end = offset(location["start"]), offset(location["end"])
+        assert last <= start < end <= len(source), "overlapping or invalid CLI ranges"
+        text = change["newText"].encode()
+        assert text.count(b"\n") == source[start:end].count(b"\n")
+        out.extend(source[last:start])
+        out.extend(text)
+        last = end
+    out.extend(source[last:])
+    return bytes(out)
+
+
 def compile_one(path, source, opt, rule, expected=None, *, report=None):
     src = path.with_suffix(".goose")
     wasm = path.with_suffix(".wasm")
@@ -1194,13 +1232,8 @@ def compile_one(path, source, opt, rule, expected=None, *, report=None):
             report["skipped"] = [r["evidence"]["skipped"] for r in skipped]
     if rows and rows[0]["severity"] == "warning":
         assert "fix" in rows[0], (rule, "benchmark requires an actual CLI edit")
-        change = rows[0]["fix"]
-        lo, hi = change["range"]["start"], change["range"]["end"]
-        lines = source.splitlines(keepends=True)
-        assert lo["line"] == hi["line"]
-        line = lines[lo["line"]]
-        lines[lo["line"]] = line[:lo["character"]] + change["newText"].encode() + line[hi["character"]:]
-        assert b"".join(lines) == expected, (rule, "measured rewrite differs from the CLI")
+        edited = apply_edits(source, [rows[0]["fix"]])
+        assert edited == expected, (rule, "measured rewrite differs from the CLI")
     run([GOOSEW, src, "--target", "wasm-direct", "--wasm-bundled-host",
          "--wasm-names", opt, "-o", wasm])
     run([WTIME, wasm, "--backend", "x64", "-o", elf])

@@ -190,7 +190,7 @@ class Performance(unittest.TestCase):
     def test_timing_inputs_match_the_cli(self):
         # Exercise the actual commands and byte ranges even on machines without
         # a compiler on PATH. The optional script times binaries separately.
-        from performance.measure import CONTROLS, PAIRS
+        from performance.measure import CONTROLS, PAIRS, apply_edits
 
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
@@ -212,6 +212,7 @@ class Performance(unittest.TestCase):
                 expected = source.replace(old, new).encode()
                 if rule in warnings:
                     self.assertEqual(edit(source.encode(), [row["fix"]]), expected)
+                    self.assertEqual(apply_edits(source.encode(), [row["fix"]]), expected)
                     timed.add(rule)
                 else:
                     self.assertNotIn("fix", row)

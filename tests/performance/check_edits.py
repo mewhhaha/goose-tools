@@ -147,7 +147,14 @@ def check_composed(path):
 }"""
     for mode, body in [("fill", b"for i in 16{data.push(97);}"),
                        ("copy", b"for c in source{data.push(c);}")]:
-        check(path, "composed-"+mode, source.replace(b"ACTION",body), 3, False)
+        busy = source.replace(b"ACTION",body)
+        # With the reset inside the loop, repeated writes exclude just
+        # that edit. With the reset outside, all three can be tried.
+        check(path, "composed-refill-"+mode, busy, 2, False)
+        reset = b"        data.clear();\n        data.resize(0);\n"
+        assert busy.count(reset) == 1
+        moved = busy.replace(reset, b"").replace(b"    for it in 4", reset + b"    for it in 4")
+        check(path, "composed-"+mode, moved, 3, False)
 
 
 def check_runtime_controls(path):

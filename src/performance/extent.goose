@@ -518,6 +518,11 @@ fn perf_push_count(p: const Program&, x: const PerfContext&, row: LintRow, fuel:
         if v < 0 { return PerfBounds {}; }
         return perf_amount(p, x, p.nodes[v].next, id, 24, fuel);
     }
+    return perf_loop_count(p, x, id, fuel);
+}
+
+fn perf_loop_count(p: const Program&, x: const PerfContext&, id: i64, fuel: i64&) -> PerfBounds {
+    let n = p.nodes[id];
     if n.kind != N_FOR || n.left < 0 { return PerfBounds {}; }
     let seq = p.nodes[n.left];
     if seq.kind == N_RANGE {

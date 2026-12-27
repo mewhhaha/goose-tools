@@ -434,6 +434,66 @@ fn cut(s:const u8[:]){let t=trim_end(trim(s));USE}
 fn main(){cut("word");}""".replace("USE",use)
                 self.verify(src,"repeat-trim",take,"unused-result")
 
+    def test_reset_payload(self):
+        for label, work, amount in [
+            ("length", "total+=a.len;", 0),
+            ("push", "a.push(3);", 1),
+            ("resize", "a.resize(4,3);", 4),
+            ("at-limit", "for j in 4{a.push(2);}", 4),
+            ("over", "for j in 5{a.push(2);}", 5),
+            ("both", "a.resize(4,3);a.push(4);", 5),
+            ("larger", "a.resize(256,2);", 256),
+            ("append", "a.append(seed);", 9),
+            ("unused-other", "b.resize(100,2);", 0),
+            ("dead", "if false{a.resize(100,2);}", 0),
+            ("helper", "prepare(a);", 9),
+            ("helper-other", "prepare(b);", 0),
+            ("alias", "let dst=&a;prepare(dst);", 9),
+            ("alias-other", "let dst=&b;prepare(dst);", 0),
+            ("nested", "for j in 3{for k in 2{a.push(4);}}", 6),
+            ("interval", "for j in 11..15{a.push(3);}", 4),
+            ("repeated-call", "for j in 3{prepare(a);}", 27),
+            ("unbounded", "while a.len<8{a.push(4);}", None),
+            ("other-loop", "while b.len<8{b.push(4);}", 0),
+            ("index", "a.push(4);a[0]=3;", 2),
+        ]:
+            for site in ("before","after"):
+                with self.subTest(case=label, site=site):
+                    call = "release(a);"
+                    body = work + call if site == "before" else call + work
+                    source = """fn release(buf:u8[>..]&){buf.clear();buf.resize(0);}
+fn prepare(buf:u8[>..]&){buf.resize(9,65);}
+fn main(){
+ var a:u8[>..]=[];var b:u8[>..]=[];let seed:u8[9]=[3;9];
+ var total=0;
+ for i in 12{BODY total+=a.len;}
+ print(total);
+}""".replace("BODY",body)
+                    allowed = amount is not None and amount <= 4
+                    row = self.verify(source, "resize-zero", allowed, "refill-cost")
+                    e = row["evidence"]
+                    self.assertEqual(e["minimum"],0)
+                    self.assertEqual(e.get("maximum"),amount)
+                    self.assertEqual(e["ceiling"],4)
+                    self.assertEqual(e["metric"],"elements requested by buffer writes per iteration")
+                    if not allowed:
+                        self.assertIn("blocker",e)
+
+    def test_reset_loop_in_callee(self):
+        for args, take in [
+            ("run(a,b);",True), ("run(a,a);",False),
+            ("run(a,b);run(b,a);",True), ("run(a,b);run(b,b);",False),
+            ("run(a,b);if false{run(a,a);}",True),
+        ]:
+            with self.subTest(args=args):
+                source = """fn run(x:u8[>..]&,y:u8[>..]&){
+ for i in 6{y.resize(10,4);x.clear();x.resize(0);print(x.len);}
+}
+fn main(){var a:u8[>..]=[];var b:u8[>..]=[];ARGS}""".replace("ARGS",args)
+                row = self.verify(source,"resize-zero",take,"refill-cost")
+                e = row["evidence"]
+                self.assertEqual(e["maximum"],0 if take else 10)
+
     def test_reset_owner_lifetime(self):
         for label, body, take in [
             ("outside", "var b:u8[>..]=[];for i in 12{use(b);}", True),
