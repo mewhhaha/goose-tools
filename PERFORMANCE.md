@@ -941,3 +941,35 @@ shrinks and bulk operations must reduce branches, and draining must reduce loop 
 Bulk append also has to replace iteration with additional bulk-copy bytes. For manual alternatives it requires a decrease in at least one tracked
 operation. Read the increases too. For example, growth checks may fall while initialization
 stores rise. Use the uninstrumented timing script for wall time.
+
+## Check a workload before taking a patch
+
+For a stronger test, use a **trusted** standalone Goose benchmark with fixed inputs and
+a printed checksum. The following command **compiles and runs the benchmark** on
+Linux x86-64. Normal lint never runs it. Use the same toolchain as above. The file is
+copied into a temporary directory, so use only the standard library, no sibling files,
+input, arguments or side effects. Include the same consumers, aliasing and proportions
+of early exits as the workload you care about. Make each run long enough that startup
+is a small fraction of it.
+
+```sh
+python3 -B tests/performance/verify_gain.py /path/to/bench.goose --rounds 48 --diff >build/bench.patch
+```
+
+This command obtains actual CLI edits and measures each one in isolation, then their
+union, against the same original. For each comparison, in **each** profile (`-O0`, `-O2`),
+order (original first, edited first) and metric (elapsed, child CPU), it requires
+at least 75% of pairs to improve by at least 2% **and** at least 2% less total time.
+A single failure withholds the entire patch. The thresholds are a conservative
+decision rule for these data. They cannot establish a universal speedup or predict
+a different mix of inputs. All executions must exit successfully with the same
+nonempty stdout and empty stderr, including warm-ups. Matching a checksum cannot
+prove equivalence on untested inputs.
+
+Use `--json` instead of `--diff` to see individual samples, group totals, edit indexes
+(zero based), source hashes and a digest of stdout. The harness never applies edits to
+the input. On exit 0, `--diff` has verified the patch against the measured bytes in
+scratch. Its paths are relative to the benchmark’s directory. Exit 1 means a gain
+was not established. Exit 2 means verification failed, for example because there was
+no edit, the output changed or a run took more than three minutes. The default is
+32 measured pairs per comparison. Use an even number of at least 32.

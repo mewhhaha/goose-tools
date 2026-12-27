@@ -187,6 +187,64 @@ class Performance(unittest.TestCase):
         for category in ("withheld", "manual"):
             self.assertIsNone(gain_issues({"category":category}))
 
+    def test_gain_gate_by_order(self):
+        from performance.verify_gain import consistent_gain
+
+        # Exact boundary, net saving, order sensitivity and missing data.
+        good = [(100, 98)] * 32
+        cpu = [(100, 90)] * 24 + [(100, 102)] * 8
+        report = dict(rounds=32, samples_ms=good, cpu=dict(samples_ms=cpu))
+        self.assertTrue(all(g["passed"] for g in consistent_gain(report)))
+        good[0] = (100, 175)
+        cpu[1] = (100, 99)
+        groups = consistent_gain(report)
+        self.assertEqual([(g["metric"], g["order"], g["wins"]) for g in groups if not g["passed"]],
+                         [("elapsed", "original-first", 15), ("cpu", "edited-first", 11)])
+        for rows in (good[:-1], [(1, 0)] * 32, [(float("inf"), 1)] * 32):
+            with self.assertRaises(ValueError):
+                consistent_gain(dict(report, samples_ms=rows))
+
+    def test_gate_compares_all_output_including_warmups(self):
+        from unittest.mock import patch
+        from performance import measure
+
+        for result in ((b"", b""), (b"x", b"error"), (b"different", b"")):
+            with patch.object(measure, "child_ms", side_effect=[1, 2]):
+                with self.assertRaises(ValueError):
+                    measure.collect(["a", "b"], 32, wanted=(b"x", b""), program=lambda _: result)
+
+    def test_gain_gate_checks_each_edit_and_patch(self):
+        # Use the real linter and patch. Only the binaries and samples are synthetic.
+        from unittest.mock import patch
+        from performance import verify_gain as gate
+
+        original = COSTS.with_name("resets.goose").read_bytes()
+        self.entry.write_bytes(original)
+        calls = []
+        output = (b"checksum", b"")
+
+        def sample(pair, rounds, *, wanted, program):
+            self.assertEqual(wanted, output if calls else None)
+            calls.append(pair)
+            rows = [(100, 90)] * rounds
+            cpu = [(100, 101)] * rounds if len(calls) == failing else rows
+            return dict(rounds=rounds, samples_ms=rows, cpu=dict(samples_ms=cpu)), output
+
+        for failing in (0, 2, 4, 6):
+            calls.clear()
+            with patch.object(gate, "executable", side_effect=lambda src, data, opt, name: (opt, data)), \
+                    patch.object(gate.measure, "collect", side_effect=sample):
+                report, diff = gate.check(self.entry, 32, True)
+            self.assertEqual([x["edits"] for x in report["checks"]], [[0], [1], [0, 1]] * 2)
+            self.assertEqual([before[0] for before, after in calls], ["-O0"] * 3 + ["-O2"] * 3)
+            self.assertEqual(len({after[1] for before, after in calls}), 3)
+            self.assertTrue(all(before[1] == original for before, after in calls))
+            self.assertEqual((report["passed"], bool(diff)), (not failing, not failing))
+            self.assertEqual(self.entry.read_bytes(), original)
+        self.entry.write_text("fn main(){ print(1); }")
+        with self.assertRaisesRegex(ValueError, "at least one performance edit"):
+            gate.check(self.entry, 32, True)
+
     def test_timing_inputs_match_the_cli(self):
         # Exercise the actual commands and byte ranges even on machines without
         # a compiler on PATH. The optional script times binaries separately.

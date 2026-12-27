@@ -142,6 +142,11 @@ Add `--require-gain` to flag CLI edits that lack a majority of faster pairs in
 either execution order for elapsed time or CPU time in either profile.
 See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
 
+For a trusted, standalone benchmark, [verify the actual patch](PERFORMANCE.md#check-a-workload-before-taking-a-patch)
+with `python3 -B tests/performance/verify_gain.py /path/to/bench.goose --diff`.
+This separate command **executes** the benchmark. It emits a patch only if each edit
+and the combined patch show a consistent gain with matching output in both profiles.
+
 Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
 Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.
 When available, `evidence.blocker` points to the store, use or call that stopped the edit.

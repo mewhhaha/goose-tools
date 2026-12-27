@@ -1284,26 +1284,31 @@ def gain_issues(report):
     return issues
 
 
-def compare(pair, report, rounds, machine, *, require_gain=False):
+def collect(pair, rounds, *, program=run, wanted=None):
+    """Match complete output on every execution, including the three warmups."""
     samples, cpu = [], []
-    wanted = None
     for i in range(-3, rounds):
         row, work = [None, None], [None, None]
         for j in (i % 2, 1 - i % 2):
             before = child_ms()
             start = time.perf_counter_ns()
-            result = run([pair[j]])
+            result = program([pair[j]])
             row[j] = (time.perf_counter_ns() - start) / 1e6
             work[j] = child_ms() - before
             assert work[j] > 0, "increase workload for this clock's resolution"
             if wanted is None:
                 wanted = result
-            assert wanted[0] and not wanted[1] and result == wanted, (wanted, result)
+            if not wanted[0] or wanted[1] or result != wanted:
+                raise ValueError("need identical, nonempty stdout and empty stderr on every run")
         if i >= 0:
             samples.append(row)
             cpu.append(work)
-    report.update(rounds=rounds, stdout=wanted[0].decode().strip(),
-                  cpu=paired_stats(cpu), **paired_stats(samples))
+    return dict(rounds=rounds, cpu=paired_stats(cpu), **paired_stats(samples)), wanted
+
+
+def compare(pair, report, rounds, machine, *, require_gain=False):
+    stats, wanted = collect(pair, rounds)
+    report.update(stdout=wanted[0].decode().strip(), **stats)
     if require_gain:
         issues = gain_issues(report)
         if issues is not None:
