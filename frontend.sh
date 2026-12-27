@@ -5,8 +5,8 @@
 # verifies the content. GOOSE_TO_WASM may name a local clone to fetch from.
 set -euo pipefail
 cd "$(dirname "$0")"
-commit=b0e6b357c0112e6e356904abab2295bc59dfce98    # v2026.6-29
-modules=(model lexer parser expansion_bind sources parallel watch thread_plan cache checker
+commit=c7dd5bee1cf51aa34746e27299d62a7cfabd6191    # v2026.6-33
+modules=(model lexer parser expansion_bind sources parallel watch thread_plan cache checker checker_threads
          checker_validation checker_operations checker_lifetimes checker_rendering)
 stamp="$commit $(sha256sum frontend.sh | cut -d' ' -f1)"
 if [[ -f src/frontend/STAMP && "$(cat src/frontend/STAMP)" == "$stamp" ]]; then exit 0; fi
@@ -43,10 +43,6 @@ edit "$work/out/checker_rendering.goose" "p.nodes[destination].type_id = render_
     "let output_type = render_output_type(p) as i32; p.nodes[destination].type_id = output_type;"
 edit "$work/out/checker_rendering.goose" "p.nodes[descriptor].right = operation_type(p, render_reference(p, type_id), token) as i32;" \
     "let described = operation_type(p, render_reference(p, type_id), token) as i32; p.nodes[descriptor].right = described;"
-# A reference to something with an error has no type. As a reference to no type
-# it ends the checker where a loop or an assignment looks through it.
-edit "$work/out/checker.goose" "result = check_type(p, TY_REF, base_ty, 0, -1, rflags);" \
-    "result = if base_ty < 0 { -1 } else { check_type(p, TY_REF, base_ty, 0, -1, rflags) };"
 cp "$work/LICENSE" "$work/out/LICENSE"
 echo "$stamp" >"$work/out/STAMP"
 rm -rf src/frontend

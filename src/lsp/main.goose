@@ -47,6 +47,7 @@ fn lsp_main(arguments: u8[:][:]) -> i64 {
     var type_holds_a:          i64[>..]               = [];
     var enum_fixed_cache_a:    i8[>..]                = [];
     var inline_sites_a:        InlineSite[>..]        = [];
+    var function_order_a:      i64[>..]               = [];
     var instantiation_stack_a: InstantiationSite[>..] = [];
     var region_profile_a:      i64[>..]               = [];
     var cache_probes_a:        CacheProbe[>..]        = [];
@@ -77,6 +78,7 @@ fn lsp_main(arguments: u8[:][:]) -> i64 {
         type_holds:          type_holds_a,
         enum_fixed_cache:    enum_fixed_cache_a,
         inline_sites:        inline_sites_a,
+        function_order:      function_order_a,
         instantiation_stack: instantiation_stack_a,
         region_profile:      region_profile_a,
         idents:              idents_a,
@@ -105,6 +107,7 @@ fn lsp_main(arguments: u8[:][:]) -> i64 {
     var type_holds_b:          i64[>..]               = [];
     var enum_fixed_cache_b:    i8[>..]                = [];
     var inline_sites_b:        InlineSite[>..]        = [];
+    var function_order_b:      i64[>..]               = [];
     var instantiation_stack_b: InstantiationSite[>..] = [];
     var region_profile_b:      i64[>..]               = [];
     var cache_probes_b:        CacheProbe[>..]        = [];
@@ -135,6 +138,7 @@ fn lsp_main(arguments: u8[:][:]) -> i64 {
         type_holds:          type_holds_b,
         enum_fixed_cache:    enum_fixed_cache_b,
         inline_sites:        inline_sites_b,
+        function_order:      function_order_b,
         instantiation_stack: instantiation_stack_b,
         region_profile:      region_profile_b,
         idents:              idents_b,
