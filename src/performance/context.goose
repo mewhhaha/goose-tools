@@ -266,3 +266,29 @@ fn perf_root_proof(p: const Program&, symbol: i64) -> i64 {
     if entry.kind != N_BINDING || entry.next != -2 || entry.symbol < 0 { return -1; }
     return entry.symbol;
 }
+
+fn perf_value_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64 {
+    if !perf_call(p, call) { return -1; }
+    let n = p.nodes[call];
+    let s = p.symbols[n.symbol];
+    if (s.flags & (S_EXTERN | S_FUNCTION)) != S_FUNCTION || s.node < 0 { return -1; }
+    let f = p.nodes[s.node];
+    if f.kind != N_FUNCTION ||
+        f.right < 0 ||
+        (f.flags & (F_CHECKED | F_RECURSIVE | F_CORO | F_CAPTURE | F_GENERIC | F_TRUSTED | F_CHECKFREE)) != F_CHECKED {
+        return -1;
+    }
+    var param = f.first;
+    var at = n.first;
+    while param >= 0 && at >= 0 && fuel > 0 {
+        fuel--;
+        let formal = p.nodes[param];
+        if at == arg {
+            if formal.symbol < 0 || perf_actual(p, call, formal.symbol) != arg { return -1; }
+            return formal.symbol;
+        }
+        at = p.nodes[at].next;
+        param = formal.next;
+    }
+    return -1;
+}

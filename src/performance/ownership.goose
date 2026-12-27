@@ -344,7 +344,7 @@ fn perf_unloaned(
         let s = p.symbols[symbol];
         if perf_active(scopes, s.scope, n.scope, fuel) &&
             perf_loan(p, x, symbol, dst, fuel) {
-            if perf_ended(p, x, symbol, site, fuel) {
+            if perf_ended(p, scopes, x, symbol, site, 12, fuel) {
                 ended = true;
             } else if perf_disjoint_bindings(p, x, symbol, dst, fuel, blocker) {
                 separate_bindings = true;

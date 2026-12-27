@@ -156,15 +156,15 @@ BODY print(a.len);}"""
         ("closure", "let v=a[..];fn p(){print(v);}fill(a,24);p();", False, False),
         ("held", "let v=a[..];let h=Hold{v};fill(a,24);print(h.view.len);", False, False),
         ("subref", "let v=a[..];let q=&v[0];fill(a,24);print(q);", False, False),
-        ("element", "let q=&a[0];print(q);fill(a,24);", True, False),
+        ("element", "let q=&a[0];print(q);fill(a,24);", True, True),
         ("same-statement", "let v=a[..];print(v,step(a));", False, False),
         ("different", "let v=b[..];print(v);fill(a,24);print(v);", True, True),
         ("future", "let v=a[..];fill(a,24);if a.len>1{print(v);}", False, False),
         ("length-chain", "let v=a[..];let x=v.len;fill(a,24);print(x);", True, True),
-        ("passed", "let v=a[..];consume(v);fill(a,24);", True, False),
+        ("passed", "let v=a[..];consume(v);fill(a,24);", True, True),
         ("prior-in-other", "let v=a[..];if a.len>1{print(v);}fill(a,24);", True, True),
-        ("within-branch", "let v=a[..];if a.len>1{print(v);fill(a,24);}", True, False),
-        ("through-local", "let v=a[..];let w=v;print(w);fill(a,24);", True, False),
+        ("within-branch", "let v=a[..];if a.len>1{print(v);fill(a,24);}", True, True),
+        ("through-local", "let v=a[..];let w=v;print(w);fill(a,24);", True, True),
     ]:
         yield "use-"+label, base.replace("BODY", body), compiler_accepts, offer
 
@@ -1224,6 +1224,65 @@ fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
         column = len(source.encode()[:start].decode().encode("utf-16-le")) // 2 + 1
         self.assertEqual(region["startColumn"], column)
         self.assertEqual([row], self.run_lint(source, 0, *options[1:], "--no-fixes"))
+
+    def test_completed_loan_paths(self):
+        for label, body, allow in [
+            ("call", "see(v);STEP", True),
+            ("forward", "pass(v);STEP", True),
+            ("scalar", "let x=first(v);STEP print(x);", True),
+            ("length", "let x=size(v);STEP print(x);", True),
+            ("late", "pass(v);STEP print(v);", False),
+            ("through", "let w=v;print(w);STEP", True),
+            ("chain", "let w=v[..3];let z=w[1..];print(z[0]);STEP", True),
+            ("branch", "if a[1]==3{print(v);STEP}", True),
+            ("earlier", "if a[1]==3{if a[2]==3{print(v);}STEP}", True),
+            ("other", "if a[1]==3{STEP}else{see(v);}", True),
+            ("both", "if a[1]==3{print(v);STEP}else{see(v);}", True),
+            ("condition", "if v.len>0{STEP}", True),
+            ("call-condition", "if size(v)>0{STEP}", True),
+            ("after", "if a[1]==3{STEP print(v);}", False),
+            ("outer", "if a[1]==3{print(v);STEP}print(v);", False),
+            ("finished-loop", "if a[1]==3{for j in 3{print(v);}STEP}", True),
+            ("repeat", "for j in 3{if a[1]==3{see(v);STEP}}", False),
+            ("repeated-choice", "for j in 3{if a[1]==3{STEP}else{print(v);}}", False),
+            ("loop-condition", "for j in 3{if v.len>0{STEP}}", False),
+            ("callee-returns", "let w=view(v);STEP print(w);", False),
+            ("callback", "fn read(){print(v);}read();STEP", False),
+            ("deferred", "if a[1]==3{defer{see(v);}STEP}", False),
+            ("caller-alias", "let w=v;print(v);STEP print(w);", False),
+            ("callee-alias", "let w=v[1..];see(w);STEP see(w);", False),
+            ("borrow", "let q=&v[0];print(q);STEP", True),
+            ("escape-ref", "let q=&v[0];STEP print(q);", False),
+            ("escape-ref-defer", "let q=&v[0];defer{print(q);}STEP", False),
+            ("escape-ref-repeat", "let q=&v[0];for j in 3{print(q);STEP}", False),
+            ("both-inputs", "pair(v,v);STEP", True),
+            ("write-call", "update(v);STEP", False),
+            ("deferred-call", "delayed(v);STEP", False),
+            ("nested", "let w=v[..2];pass(w);STEP", True),
+        ]:
+            for bounded in (True,False):
+                with self.subTest(case=label, bounded=bounded):
+                    ty = "u8[..192]" if bounded else "u8[>..]"
+                    action = "dst.clear();for i in 32" if bounded else "for i in n"
+                    src = """fn fill(dst:TYPE&,n:i64){ACTION{dst.push(42);}}
+fn see(s:const u8[:]){print(s.len);}
+fn pair(s:const u8[:],t:const u8[:]){print(s.len,t.len);}
+fn pass(s:const u8[:]){see(s);}
+fn first(s:const u8[:])->u8{return s[0];}
+fn size(s:const u8[:])->i64{return s.len;}
+fn view(s:const u8[:])->const u8[:]{return s;}
+fn update(s:u8[:]){s[0]=4;}
+fn delayed(s:const u8[:]){defer{print(s.len);}}
+fn main(){
+ var a:TYPE=[];a.resize(64,3);
+ let v=a[..4];
+ BODY print(a.len);
+}""".replace("TYPE",ty).replace("ACTION",action)
+                    src = src.replace("BODY",body.replace("STEP","fill(a,32);"))
+                    row = self.verify(src, "bounded-fill" if bounded else "fill-loop",
+                                      allow, manual=not bounded)
+                    if allow:
+                        self.assertIn("prior views",row["evidence"]["ownership"])
 
     def test_mutable_slice_loans(self):
         for label, start, before, after, allow in [

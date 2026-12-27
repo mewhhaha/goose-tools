@@ -180,13 +180,189 @@ fn perf_fixed_holder(ty: const Type&) -> bool {
         (ty.kind == TY_STRUCT || ty.kind == TY_ARRAY && ty.array_kind == A_FIXED);
 }
 
-fn perf_ended(
+// A shared block or branch must run at most once per binding. Even
+// if a read precedes growth in one iteration, the next iteration can
+// read through the same view. A fresh binding inside the loop is fine.
+fn perf_once_per_binding(
     p: const Program&,
+    x: const PerfContext&,
+    join: i64,
+    scope: i64,
+    fuel: i64&
+) -> bool {
+    var at = join;
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        if at == scope { return true; }
+        let n = p.nodes[at];
+        if n.kind != N_BLOCK &&
+            n.kind != N_IF &&
+            !(n.kind == N_RETURN && (n.flags & F_IMPLICIT_RETURN) != 0) { return false; }
+        at = x.links[at].parent;
+    }
+    return false;
+}
+
+// Find the lowest shared block or if. A completed earlier statement,
+// the condition, or an opposite arm cannot read the view after growth.
+// Unknown evaluation order within a statement is a barrier.
+fn perf_completed_use(
+    p: const Program&,
+    x: const PerfContext&,
+    read: i64,
+    site: i64,
+    scope: i64,
+    fuel: i64&
+) -> bool {
+    var at = site;
+    while at >= 0 && at != scope && fuel > 0 {
+        fuel--;
+        let up = x.links[at].parent;
+        if up < 0 { return false; }
+        let n = p.nodes[up];
+        if n.kind == N_IF || n.kind == N_BLOCK {
+            let used = perf_statement(p, x, read, up, fuel);
+            if used >= 0 {
+                if used == at || !perf_once_per_binding(p, x, up, scope, fuel) { return false; }
+                if n.kind == N_IF {
+                    return (at == n.right || at == n.third) &&
+                        (used == n.left || used == n.right || used == n.third);
+                }
+                var prev = x.links[at].previous;
+                while prev >= 0 && fuel > 0 {
+                    fuel--;
+                    if prev == used { return true; }
+                    prev = x.links[prev].previous;
+                }
+                return false;
+            }
+        }
+        if n.kind == N_DEFER || n.kind == N_FUNCTION || n.kind == N_FUNCTION_VALUE {
+            return false;
+        }
+        at = up;
+    }
+    return false;
+}
+
+// Follow a by-value const slice through closed helpers. An empty
+// effect summary is only a veto check. Inspect every read of the
+// formal, require a scalar or void result and reject captured views.
+recursive fn perf_consuming_call(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    arg: i64,
+    depth: i64,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || fuel <= 0 { return false; }
+    let id = x.links[arg].parent;
+    if id < 0 || p.nodes[id].kind != N_CALL { return false; }
+    let call = p.nodes[id];
+    let ret = call.type_id;
+    if ret != TYPE_VOID && (ret < TYPE_BOOL || ret > TYPE_F64) { return false; }
+    let formal = perf_value_formal(p, id, arg, fuel);
+    if formal < 0 || x.changed[formal] { return false; }
+    let s = p.symbols[formal];
+    if s.flags != S_PARAMETER ||
+        s.owner < 0 ||
+        s.type_id < 0 ||
+        s.owner >= scopes.effects.len ||
+        scopes.effects[s.owner] { return false; }
+    let fn_node = p.nodes[s.owner];
+    let ty = p.types[s.type_id];
+    if ty.kind != TY_SLICE ||
+        ty.flags != TF_CONST ||
+        ty.element < TYPE_BOOL ||
+        ty.element > TYPE_F64 ||
+        ty.storage != 0 ||
+        ty.length_storage >= 0 ||
+        (fn_node.flags & (F_NONLOCAL | F_THREAD | F_SYNTHETIC | F_DIVERGES)) != 0 {
+        return false;
+    }
+    var edge = x.first_read[formal];
+    while edge >= 0 && fuel > 0 {
+        fuel--;
+        let use = x.reads[edge].id;
+        edge = x.reads[edge].next;
+        if perf_statement(p, x, use, fn_node.right, fuel) < 0 { return false; }
+        if perf_observed_projection(p, x, use, fuel) { continue; }
+        let up = x.links[use].parent;
+        if up < 0 { return false; }
+        let n = p.nodes[up];
+        if n.kind == N_INDEX &&
+            n.left == use &&
+            n.type_id == ty.element &&
+            (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE)) == F_CHECKED {
+            let parent = x.links[up].parent;
+            if parent >= 0 &&
+                p.nodes[parent].kind == N_RETURN &&
+                p.nodes[parent].first == up &&
+                n.next < 0 &&
+                ret == ty.element { continue; }
+        }
+        if !perf_consuming_call(p, scopes, x, use, depth - 1, fuel) { return false; }
+    }
+    return fuel > 0;
+}
+
+// A copied view can outlive its original name. Follow only a plain
+// local binding, subview or element address, then check its uses too.
+fn perf_local_transfer(p: const Program&, x: const PerfContext&, id: i64) -> i64 {
+    var at = id;
+    var up = x.links[at].parent;
+    if up < 0 { return -1; }
+    let n = p.nodes[up];
+    var expected = TY_SLICE;
+    if n.kind == N_INDEX &&
+        n.left == at &&
+        n.type_id >= TYPE_BOOL &&
+        n.type_id <= TYPE_F64 &&
+        (n.flags & (F_CHECKED | F_DISPATCH | F_LINEAR_MOVE)) == F_CHECKED {
+        let address = x.links[up].parent;
+        if address < 0 { return -1; }
+        let borrow = p.nodes[address];
+        if borrow.kind != N_UNARY ||
+            borrow.integer != T_BITAND ||
+            borrow.left != up ||
+            (borrow.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != F_CHECKED {
+            return -1;
+        }
+        at = address;
+        up = x.links[at].parent;
+        expected = TY_REF;
+    } else if n.kind == N_SLICE &&
+        n.left == at &&
+        (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE)) == F_CHECKED {
+        at = up;
+        up = x.links[at].parent;
+    }
+    if up < 0 { return -1; }
+    let decl = p.nodes[up];
+    if decl.kind != N_VARIABLE ||
+        decl.first >= 0 ||
+        decl.right != at ||
+        p.nodes[at].next >= 0 ||
+        decl.symbol < 0 ||
+        decl.type_id < 0 ||
+        p.types[decl.type_id].kind != expected ||
+        p.symbols[decl.symbol].flags != 0 ||
+        (decl.flags & (F_CHECKED | F_MULTI | F_SYNTHETIC | F_REUSABLE |
+            F_LINEAR_MOVE | F_REFERENCE)) != F_CHECKED { return -1; }
+    return decl.symbol;
+}
+
+recursive fn perf_ended(
+    p: const Program&,
+    scopes: const Scopes&,
     x: const PerfContext&,
     symbol: i64,
     site: i64,
+    depth: i64,
     fuel: i64&
 ) -> bool {
+    if depth <= 0 || fuel <= 0 { return false; }
     let s = p.symbols[symbol];
     if x.changed[symbol] || s.node < 0 || s.type_id < 0 { return false; }
     let ty = p.types[s.type_id];
@@ -228,15 +404,24 @@ fn perf_ended(
     while edge >= 0 && fuel > 0 {
         fuel--;
         let id = x.reads[edge].id;
-        if !perf_observed_projection(p, x, id, fuel) { return false; }
-        let used = perf_statement(p, x, id, container_id, fuel);
-        if used < 0 { return false; }
-        var prev = x.links[current].previous;
-        while prev >= 0 && prev != used && fuel > 0 {
-            fuel--;
-            prev = x.links[prev].previous;
+        if !perf_completed_use(p, x, id, site, container_id, fuel) { return false; }
+        if !perf_observed_projection(p, x, id, fuel) {
+            if !simple { return false; }
+            let up = x.links[id].parent;
+            if up < 0 { return false; }
+            if ty.kind == TY_REF &&
+                perf_unwrap(p, up) == id &&
+                (perf_builtin(p, x.links[up].parent, 0) || perf_builtin(p, x.links[up].parent, 3)) {
+                edge = x.reads[edge].next;
+                continue;
+            }
+            if ty.kind != TY_SLICE { return false; }
+            if !perf_consuming_call(p, scopes, x, id, depth - 1, fuel) {
+                let other = perf_local_transfer(p, x, id);
+                if other < 0 ||
+                    !perf_ended(p, scopes, x, other, site, depth - 1, fuel) { return false; }
+            }
         }
-        if prev != used { return false; }
         edge = x.reads[edge].next;
     }
     return fuel > 0;

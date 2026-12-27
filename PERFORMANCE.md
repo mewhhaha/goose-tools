@@ -445,6 +445,15 @@ provenance. Check aggregate holders, earlier arguments, partially built expressi
 assignment targets and active iteration views. For example, `consume(a[..], grow(a))`
 may hold the slice during `grow`. A completed scalar read or print can end a local
 view's use, but a deferred read or a later iteration can keep it alive.
+For a stable binding, compare the last read and growth in their nearest common
+block or `if`. An earlier statement, a finished condition or an opposite arm
+can establish the order, provided the block cannot repeat for that binding.
+Follow an immutable local copy, subview or element address to its own last use.
+For a by-value `const` slice argument to a direct helper, check the formal,
+the mutation summary and every read along the call path. Require a scalar or
+void result and only supported observations, such as a length, element read or
+print. Returning a view, capturing it, or passing it through an opaque call
+blocks this proof.
 
 A local `var` slice that was never rebound or exposed can also have a last use.
 For a live mutable slice of plain scalar elements, check its initial storage and
