@@ -215,7 +215,10 @@ fn performance_checks(
                 n.right >= 0 &&
                 (p.nodes[n.right].kind == N_BINARY ||
                     n.next >= 0 &&
-                    (p.nodes[n.next].kind == N_VARIABLE || perf_plain_store(p, n.next))) {
+                    (p.nodes[n.next].kind == N_VARIABLE ||
+                        p.nodes[n.next].kind == N_CALL &&
+                        p.nodes[n.next].next >= 0 ||
+                        perf_plain_store(p, n.next))) {
                 let q = perf_plain_let(p, n);
                 if q.call >= 0 {
                     let name = perf_std(p, lib, q.call);

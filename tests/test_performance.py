@@ -19,7 +19,7 @@ EDITS = {
     "aliases": 4, "bounded": 5, "buffers": 1, "builders": 1, "costs": 4, "counted": 3,
     "disjoint": 3, "fields": 9, "intervals": 3, "owners": 4, "reserved": 8, "resets": 2,
     "cursor": 1, "heads": 7, "hoist": 8, "probes": 1, "queries": 8, "relations": 4,
-    "right": 4, "searches": 12, "shifts": 7, "shrink": 5, "storage": 1, "tails": 1,
+    "right": 4, "searches": 12, "shifts": 7, "shrink": 5, "storage": 1, "store_calls": 3, "tails": 1,
     "words": 6,
 }
 
@@ -106,7 +106,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 112))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 115))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]

@@ -56,7 +56,8 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
 - `checkedPaths` counts successful paths through direct calls or storage checks. An edit
   requiring multiple checks can inspect the same call more than once.
 - `ownership` describes the relation established at that site. `disjointStores` counts
-  intervening byte assignments outside the queried ranges. On a conflict, `readBytes`
+  intervening byte assignments outside the queried ranges. `storeCalls` counts the
+  checked helper calls responsible for some or all of these stores. On a conflict, `readBytes`
   and `storeBounds` can show the half-open read interval and the interval containing
   possible writes, in bytes relative to the same storage. A range of possible writes
   does not imply that every offset will be written. `backEdge: true` points to a store
@@ -186,6 +187,17 @@ for performance results without unrelated compiler warnings.
    about today's callers can make two parameter roots disjoint for this substitution.
    A store index can use one stable induction variable plus a constant. Only a
    literal count or literal half-open range establishes independence for this rewrite.
+   A direct helper can contain one to four such assignments to checked mutable
+   byte slices. Inspect the complete body and every argument, including unused
+   arguments. Accept at most four positional parameters with plain bytes,
+   indices or mutable byte slices. Follow each store through the exact argument
+   of this call. Stop at the enclosing function’s parameters. For example, in
+   [store_calls.goose](tests/performance/store_calls.goose), `stamp(tail, data[37..], v)`
+   writes bytes 1 and 38, just outside the read interval `[6, 38)`. Replacing
+   the second argument with `other` defeats the proof even if one caller passes
+   separate storage. A conflicting store points to the call site. A callback,
+   generic instance, default argument, nested call, branch or defer in a helper
+   stops the match. The call stays in place even if an index might trap.
    Distinct descriptor fields alone do not prove separate backing arrays.
    No operation moves across a branch or out of a loop.
 4. **Related queries.** `position` returns -1 exactly on a miss. `find` returns zero on an empty
@@ -904,7 +916,8 @@ and `reuse-prefix/distant` for asymmetric search costs. The `reuse-search-hit/lo
 control can save substantial time when both directions scan to the end. The
 first-search bound deliberately withholds it too. `prefix-test/early` compares a
 successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
-away. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
+away. Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the same two
+stores in a helper. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
 `resize-zero/refill` makes 67 pushes before each reset. `repeat-trim/whitespace`
 and `reuse-suffix/literal` exercise short operations with mixed results.

@@ -1267,6 +1267,99 @@ fn main(){var bytes:u8[64]=[5;64];run(bytes,5);}""".replace("TRIPS",sequence).re
                         for key in ("readBytes","storeBounds"):
                             self.assertEqual(item["properties"]["evidence"][key],facts[key])
 
+    def test_intervening_store_calls(self):
+        template = """import std;
+fn put(s:u8[:],v:u8){ s[0]=v; }
+fn pair(s:u8[:],t:u8[:]){ s[0]=1; t[1]=2; }
+fn at(s:u8[:],i:i64){ s[i]=3; }
+fn alter(s:u8[:])->u8{ s[2]=9; return 3; }
+fn visit(z:u8[:],s:u8[:],q:u8,n:i64){
+ let x:const u8[:]=z[2..27];
+ let tail=z[1..]; var other:u8[8]=[0;8];
+ let a=hash(x); STORE let b=hash(x); print(a,b,z,s,other);
+}
+fn main(){var data:u8[48]=[0;48];var spare:u8[48]=[1;48];
+ visit(data,spare,9,0);visit(data,data[2..],7,1);}"""
+        for store, count, reason, byte in [
+            ("put(z,q);", 1, None, None),
+            ("put(tail,1);", 1, None, None),
+            ("put(z[27..40],q);", 1, None, None),
+            ("put(other[..],q);", 1, None, None),
+            ("at(tail,26);", 1, None, None),
+            ("pair(tail,z[26..]);", 2, None, None),
+            ("put(tail,q);z[27]=q;pair(z,tail[25..]);", 4, None, None),
+            ("put(z[2..],1);", 0, "overlapping-store", 2),
+            ("at(tail,25);", 0, "overlapping-store", 26),
+            ("pair(tail,z[25..]);", 0, "overlapping-store", 26),
+            ("pair(z[5..],z[26..]);", 0, "overlapping-store", 5),
+            ("put(z,q);put(z[4..],q);put(tail,q);", 0, "overlapping-store", 4),
+            ("put(s,q);", 0, "possible-overlap", None),
+            ("pair(z,s);", 0, "possible-overlap", None),
+        ]:
+            with self.subTest(store=store):
+                src = template.replace("STORE",store)
+                row = self.verify(src, "duplicate-hash", count > 0, reason)
+                facts = row["evidence"]
+                if count:
+                    self.assertEqual(facts["disjointStores"], count)
+                    self.assertEqual(facts["storeCalls"], store.count("("))
+                    self.assertEqual(self.run_lint(src, 1, "--advice"), [row])
+                    self.assertIn(store, edit(src.encode(), [row["fix"]]).decode())
+                elif byte is not None:
+                    self.assertEqual(facts["readBytes"], {"start":2, "end":27})
+                    self.assertEqual(facts["storeBounds"], {"start":byte, "end":byte+1})
+                    self.assertIn(src[slice(*span(src.encode(),facts["blocker"]["range"]))],
+                                  ["put", "pair", "at"])
+        for store, replacement in [
+            ("put(z,alter(z));", ""),
+            ("put(z[alter(z)..],q);", ""),
+            ("put(z[..alter(z)],q);", ""),
+            ("put(z,q);", "s[0]=v; defer {s[2]=v;}"),
+            ("put(z,q);", "s[0]=v; if v>1 {s[3]=v;}"),
+            ("put(z,q);", "s[0]=v; at(s,4);"),
+            ("put(z,q);", "s[0]=v; s[2]+=v;"),
+            ("put(z,q);", "s[0]=v; s[1]=alter(s);"),
+            ("put(z,q);", "for i in 3 {s[i]=v;}"),
+            ("at(z,n);", ""),
+            ("at(tail,alter(z));", ""),
+            ("indirect(put,tail,q);", ""),
+        ]:
+            with self.subTest(store=store, body=replacement):
+                src = template.replace("STORE",store)
+                if store.startswith("indirect"):
+                    src += "\nfn indirect(f:fn(u8[:],u8),s:u8[:],v:u8){f(s,v);}"
+                if replacement:
+                    src = src.replace("s[0]=v;",replacement)
+                self.assertEqual(self.run_lint(src, 0, "--advice"), [])
+
+        # Do not assume a generic instance or an optional actual has
+        # the same body or evaluation as an ordinary direct store.
+        for signature, call in [
+            ("fn store<T>(s:u8[:], c:T){s[0]=1;}", "store(z,q);"),
+            ("fn store(s:u8[:], c:u8=1){s[0]=c;}", "store(z);"),
+            ("fn store(s:u8[:], c:u8){s[0]=c; s[1]=c; s[0]=c; s[1]=c; s[0]=c;}", "store(z,q);"),
+            ("fn store(s:u8[:],t:u8[:],u:u8[:],v:u8[:],q:u8){s[0]=q;}", "store(z,z,z,z,q);"),
+            ("fn store(s:u8[:],t:u8[:]){s[0]=1;}", "store(z,z[alter(z)..]);"),
+        ]:
+            with self.subTest(call=call):
+                src = template.replace("STORE", call) + "\n" + signature
+                self.assertEqual(self.run_lint(src, 0), [])
+                self.assertEqual(self.run_lint(src, 0, "--advice"), [])
+
+    def test_store_call_index(self):
+        for trips, accepted in (("4", True), ("5", False), ("1..5", False), ("n", False)):
+            src = """import std;
+fn put(s:u8[:],j:i64){s[j+1]=9;}
+fn f(z:u8[:],n:i64){
+ let x:const u8[:]=z[8..40];
+ for i in TRIPS{let a=hash(x);put(z[3..],i);let b=hash(x);print(a,b);}
+}
+fn main(){var a:u8[48]=[0;48];f(a,4);}""".replace("TRIPS",trips)
+            with self.subTest(trips=trips):
+                row = self.verify(src, "duplicate-hash", accepted, "possible-overlap")
+                if trips == "5":
+                    self.assertEqual(row["evidence"]["storeBounds"], {"start":4, "end":9})
+
     def test_intervening_stores(self):
         for label, store, allowed in [
             ("below", "z[1]=7;", 1), ("above", "z[27]=7;", 1),
@@ -1441,7 +1534,7 @@ fn main(){var buf:u8[>..]=[];buf.resize(10,1);probe(buf,buf,3,buf);}
                     self.assertEqual(row["evidence"]["ownership"], "identical checked byte ranges")
                     self.assertEqual(row["fix"]["newText"], "h")
                 else:
-                    if label == "alias-write":
+                    if label in ("alias-write", "unknown-write"):
                         self.verify(src, "duplicate-hash", False, "possible-overlap")
                     else:
                         self.assertEqual(self.run_lint(src, 0, "--explain-skipped"), [])

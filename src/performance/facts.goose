@@ -44,6 +44,7 @@ struct PerfEvidence {
     // establish that the loop's result is observed by the program.
     update_value: i64 = -1,
     disjoint: i64 = 0,
+    store_calls: i64 = 0,
     // Half-open byte offsets relative to the same checked owner.
     read_start: i64 = -1,
     read_end: i64 = -1,

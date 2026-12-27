@@ -72,14 +72,14 @@ fn perf_static_axis(p: const Program&, x: const PerfContext&, symbol: i64) -> bo
 fn perf_gap_clear(
     p: const Program&,
     x: const PerfContext&,
+    path: PerfPath,
     site: i64,
     call: i64,
     e: PerfEvidence&,
     fuel: i64&
 ) -> bool {
-    if !perf_plain_store(p, site) { return false; }
     let target = p.nodes[site].left;
-    let dst = perf_region(p, x, PerfPath {}, target, fuel);
+    let dst = perf_region(p, x, path, target, fuel);
     if dst.root < 0 ||
         x.changed[dst.root] ||
         !perf_inline_field(p, dst.field) ||
@@ -121,6 +121,32 @@ fn perf_gap_clear(
     return fuel > 0;
 }
 
+// Use only the immediate, fully inspected call in this statement
+// list. Stop at this caller's parameters, even when today's callers
+// of the enclosing function would resolve them to distinct objects.
+fn perf_gap_stores(
+    p: const Program&,
+    x: const PerfContext&,
+    owner: i64,
+    site: i64,
+    e: PerfEvidence&,
+    fuel: i64&
+) -> i64 {
+    if perf_plain_store(p, site) {
+        return if perf_gap_clear(p, x, PerfPath {}, site, e.query, e, fuel) { 1 } else { -1 };
+    }
+    var at = perf_store_helper(p, site, owner);
+    if at < 0 { return -1; }
+    let path = perf_prepend(PerfPath {}, site);
+    var count = 0;
+    while at >= 0 {
+        if !perf_gap_clear(p, x, path, at, e.query, e, fuel) { return -1; }
+        count++;
+        at = p.nodes[at].next;
+    }
+    return count;
+}
+
 fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
     let a = perf_binding_for(p, x, row.evidence.query);
     let b = perf_binding_for(p, x, row.evidence.also);
@@ -130,17 +156,21 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
     var at = p.nodes[a].next;
     var fuel = 512;
     var count = 0;
+    var calls = 0;
     for _i in 8 {
         if at == b {
             if count > 0 {
                 row.evidence.disjoint = count;
+                row.evidence.store_calls = calls;
                 row.evidence.ownership = "intervening byte stores outside all input ranges";
             }
             return true;
         }
         if at < 0 { return false; }
         if p.nodes[at].kind != N_VARIABLE {
-            if !perf_gap_clear(p, x, at, row.evidence.query, row.evidence, fuel) {
+            let owner = p.symbols[p.nodes[a].symbol].owner;
+            let stores = perf_gap_stores(p, x, owner, at, row.evidence, fuel);
+            if stores < 0 {
                 row.evidence.blocker = p.nodes[at].token;
                 row.evidence.ownership = "";
                 if row.evidence.skipped.len == 0 {
@@ -155,7 +185,8 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 };
                 return false;
             }
-            count++;
+            count += stores;
+            if p.nodes[at].kind == N_CALL { calls++; }
         }
         at = p.nodes[at].next;
     }

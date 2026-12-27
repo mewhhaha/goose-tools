@@ -88,6 +88,9 @@ fn lint_json_facts(
     }
     if e.disjoint > 0 {
         format(out, ",\"disjointStores\":", e.disjoint);
+        if e.store_calls > 0 {
+            format(out, ",\"storeCalls\":", e.store_calls);
+        }
     }
     if e.read_start >= 0 {
         format(out, ",\"readBytes\":{\"start\":", e.read_start, ",\"end\":", e.read_end, "}");
@@ -201,6 +204,9 @@ fn lint_evidence(
         }
         if e.disjoint > 0 {
             format(out, ", disjoint stores ", e.disjoint);
+            if e.store_calls > 0 {
+                format(out, ", checked store calls ", e.store_calls);
+            }
         }
         if e.read_start >= 0 {
             format(out, ", reads bytes [", e.read_start, ", ", e.read_end, ")");

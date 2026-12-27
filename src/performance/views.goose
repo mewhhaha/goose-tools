@@ -162,7 +162,7 @@ fn perf_same_input(p: const Program&, left: i64, right: i64) -> bool {
 
 // Only an inert index can enter the gap. Resolution below must still
 // prove its complete interval without relying on current caller values.
-fn perf_plain_index(p: const Program&, id: i64) -> bool {
+fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
     if id < 0 { return false; }
     if perf_endpoint(p, id) >= 0 { return true; }
     let n = p.nodes[id];
@@ -178,14 +178,14 @@ fn perf_plain_index(p: const Program&, id: i64) -> bool {
     return v.kind == N_NAME &&
         v.type_id == TYPE_I64 &&
         v.symbol >= 0 &&
-        p.symbols[v.symbol].flags == 0 &&
+        (p.symbols[v.symbol].flags == 0 || helper && p.symbols[v.symbol].flags == S_PARAMETER) &&
         (v.flags & mask) == F_CHECKED;
 }
 
 // Keep a single statement slot in the binding window for a plain byte
 // assignment. Its allocation and byte range must still be checked in
 // perf_gap_clear before any diagnosis or replacement is permitted.
-fn perf_plain_store(p: const Program&, id: i64) -> bool {
+fn perf_plain_store(p: const Program&, id: i64, helper: bool = false) -> bool {
     if id < 0 { return false; }
     let n = p.nodes[id];
     let mask = F_CHECKED | F_REACHABLE | F_FROM_END | F_TO_END | F_REFERENCE |
@@ -205,7 +205,7 @@ fn perf_plain_store(p: const Program&, id: i64) -> bool {
         dst.left < 0 ||
         dst.right < 0 ||
         (dst.flags & mask) != ok ||
-        !perf_plain_index(p, dst.right) { return false; }
+        !perf_plain_index(p, dst.right, helper) { return false; }
     let place = perf_unwrap(p, dst.left);
     if place < 0 { return false; }
     let base = p.nodes[place];
@@ -221,4 +221,68 @@ fn perf_plain_store(p: const Program&, id: i64) -> bool {
         ty.element == TYPE_U8 &&
         ty.flags == 0 &&
         ty.storage == 0;
+}
+
+// A direct call is a barrier unless its complete checked body consists
+// only of ordinary byte stores. Check *all* arguments, including unused
+// ones, for effects. We keep the original argument and bounds checks.
+fn perf_store_helper(p: const Program&, id: i64, owner: i64) -> i64 {
+    if !perf_call(p, id) { return -1; }
+    let call = p.nodes[id];
+    let callee = p.symbols[call.symbol];
+    if call.type_id != TYPE_VOID ||
+        call.left < 0 ||
+        p.nodes[call.left].kind != N_NAME ||
+        p.nodes[call.left].symbol != call.symbol ||
+        callee.flags != S_FUNCTION ||
+        callee.node < 0 { return -1; }
+    let f = p.nodes[callee.node];
+    let reject = F_EXPORT | F_EXTERN | F_CAPTURE | F_GENERIC | F_SYNTHETIC | F_DEFAULT |
+        F_THREAD | F_TRUSTED | F_CHECKFREE | F_CORO | F_NONLOCAL | F_RECURSIVE;
+    if f.kind != N_FUNCTION ||
+        f.symbol != call.symbol ||
+        node_origin(p, callee.node) >= 0 ||
+        f.right < 0 ||
+        (f.flags & (F_CHECKED | F_REACHABLE | reject)) != (F_CHECKED | F_REACHABLE) { return -1; }
+    var a = call.first;
+    var param = f.first;
+    for slot in 4 {
+        if a < 0 || param < 0 { break; }
+        let formal = p.nodes[param];
+        let n = p.nodes[a];
+        if formal.kind != N_PARAM ||
+            formal.right >= 0 ||
+            formal.symbol < 0 ||
+            n.type_id < 0 ||
+            (n.flags & (F_DEFAULT | F_REFERENCE | F_LINEAR_MOVE | F_DISPATCH | F_SYNTHETIC)) != 0 { return -1; }
+        let s = p.symbols[formal.symbol];
+        if s.flags != S_PARAMETER ||
+            s.slot != slot ||
+            s.owner != callee.node ||
+            s.type_id != n.type_id { return -1; }
+        if n.type_id == TYPE_U8 {
+            if !perf_scalar(p, a) { return -1; }
+        } else if n.type_id == TYPE_I64 {
+            if !perf_plain_index(p, a) { return -1; }
+        } else if p.types[n.type_id].kind != TY_SLICE ||
+            !perf_snapshot(p, a, owner) { return -1; }
+        a = n.next;
+        param = formal.next;
+    }
+    if a >= 0 || param >= 0 { return -1; }
+    let body = p.nodes[f.right];
+    if body.kind != N_BLOCK || body.right >= 0 || body.first < 0 { return -1; }
+    var at = body.first;
+    for _i in 4 {
+        if !perf_plain_store(p, at, true) { return -1; }
+        let index = p.nodes[p.nodes[at].left];
+        let base = p.nodes[index.left];
+        if base.kind != N_NAME ||
+            base.symbol < 0 ||
+            p.symbols[base.symbol].flags != S_PARAMETER ||
+            p.symbols[base.symbol].owner != callee.node { return -1; }
+        at = p.nodes[at].next;
+        if at < 0 { return body.first; }
+    }
+    return -1;
 }

@@ -345,7 +345,10 @@ fn perf_bindings(
         if perf_stops(p, c, at) { return; }
         let current = at;
         at = n.next;
-        if past.len > 0 && n.token >= 0 && seen[n.token] == 1 && perf_plain_store(p, current) {
+        if past.len > 0 &&
+            n.token >= 0 &&
+            seen[n.token] == 1 &&
+            (perf_plain_store(p, current) || perf_store_helper(p, current, owner) >= 0) {
             if past.len < 8 {
                 past.push(PerfQuery {});
             } else {

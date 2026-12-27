@@ -490,6 +490,20 @@ fn top(a:i64[>..]&) {
 }
 fn main(){var a:i64[>..] = []; print("before"); top(a);}
 """, 1, b"index out of bounds")
+        # The safe substitution must still execute the checked call.
+        # The store traps on the unchanged zero-length suffix.
+        check(path, "trapping-store-call", b"""
+import std;
+fn put(s:u8[:]) { s[0]=42; }
+fn run(s:u8[:]){
+    let x:const u8[:]=s[..32];
+    let a=hash(x);
+    put(s[32..]);
+    let b=hash(x);
+    print(a,b);
+}
+fn main(){var data:u8[32]=[1;32];print("before");run(data);}
+""", 1, b"index out of bounds")
         check(path, "trapping-alias-bound", b"""
 import std;
 fn trial(a:const u8[:]){

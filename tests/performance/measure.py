@@ -395,6 +395,34 @@ fn main() {
 """.replace("ACTION", original), original, alternative)
 
 
+def hash_around_stores(calls):
+    helper = "fn stamp(a:u8[:],b:u8[:],q:u8){ a[0]=q; b[1]=q; }" if calls else ""
+    stores = "stamp(data[1..],data[8193..],q);" if calls else "data[1]=q;\n    data[8194]=q;"
+    return ("""
+import std;
+HELPER
+fn pair(data:u8[:], q:u8) -> i64 {
+    let v:const u8[:]=data[2..8194];
+    let a=hash(v);
+    STORES
+    let b=hash(v);
+    return ((a%257) as! i64) + ((b%239) as! i64);
+}
+fn main(){
+    var data:u8[>..]=[];data.resize(8195,97);
+    var total=0;
+    for i in 4096 {
+        data[2]=i as! u8;
+        total+=pair(data,i as! u8);
+        total+=data[1];
+        total+=data[8194];
+    }
+    print(total);
+}
+""".replace("HELPER\n", helper+"\n" if helper else "").replace("STORES", stores),
+            "let b=hash(v);", "let b=a;")
+
+
 PAIRS = {
     "dictionary-seen/hits": frequent_hits(
         "if d.contains(k) {continue;} d.insert(k,3);", "if !d.insert(k,3) {continue;}"),
@@ -451,28 +479,8 @@ fn main() {
     "reuse-suffix/too-long": early_exit(False),
     "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
     "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
-    "duplicate-hash/disjoint": ("""
-import std;
-fn pair(data:u8[:], q:u8) -> i64 {
-    let v:const u8[:]=data[2..8194];
-    let a=hash(v);
-    data[1]=q;
-    data[8194]=q;
-    let b=hash(v);
-    return ((a%257) as! i64) + ((b%239) as! i64);
-}
-fn main(){
-    var data:u8[>..]=[];data.resize(8195,97);
-    var total=0;
-    for i in 4096 {
-        data[2]=i as! u8;
-        total+=pair(data,i as! u8);
-        total+=data[1];
-        total+=data[8194];
-    }
-    print(total);
-}
-""", "let b=hash(v);", "let b=a;"),
+    "duplicate-hash/disjoint": hash_around_stores(False),
+    "duplicate-hash/calls": hash_around_stores(True),
     "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
     "duplicate-comparison": query("compare(s,t)", "compare(s,t)", "a + b*3", "a"),
     "duplicate-membership": query("contains(s,q)", "contains(s,q)", BOTH, "a"),
