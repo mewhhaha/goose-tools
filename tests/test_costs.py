@@ -294,6 +294,75 @@ class Costs(unittest.TestCase):
             self.assertEqual(self.run_lint(edit(source.encode(), [fix]).decode(), 0), [])
         return row
 
+    def test_runtime_controls(self):
+        src = (Path(__file__).parent / "performance" / "runtime_controls.goose").read_text()
+        self.assertEqual(self.run_lint(src, 0, "--advice"), [])
+        rows = self.run_lint(src, 0, "--advice", "--explain-skipped")
+        self.assertEqual(rows, self.run_lint(src, 0, "--explain-skipped", "--no-fixes"))
+        self.assertEqual([(r["rule"],r["evidence"]["skipped"]) for r in rows], [
+            ("prefix-test","early-hit"),
+            ("duplicate-hash","division-chain"),
+            ("duplicate-hash","overlapping-store"),
+            ("first-byte-test","unused-result"),
+            ("wide-byte-load","page-offset"),
+            ("resize-zero","repeated-setup"),
+        ])
+        self.assertTrue(all(r["severity"]=="advice" and "fix" not in r for r in rows))
+        status, patch, details = lint("--diff", "--performance-only", "--explain-skipped", self.path)
+        self.assertEqual((status,patch), (0,""))
+        self.assertIn("page-offset", details)
+        self.assertEqual(self.path.read_text(), src)
+
+    def test_reset_owner_lifetime(self):
+        for label, body, take in [
+            ("outside", "var b:u8[>..]=[];for i in 12{use(b);}", True),
+            ("per-trip", "for i in 12{var b:u8[>..]=[];use(b);}", False),
+            ("outer-loop", "for i in 2{var b:u8[>..]=[];for j in 3{use(b);}}", False),
+            ("two-loops", "var b:u8[>..]=[];for i in 2{for j in 3{use(b);}}", True),
+            ("mixed", "var a:u8[>..]=[];use(a);for i in 12{var b:u8[>..]=[];use(b);}", False),
+            ("dead", "var a:u8[>..]=[];use(a);if false{for i in 12{var b:u8[>..]=[];use(b);}}", True),
+        ]:
+            with self.subTest(case=label):
+                source = ("fn reset(b:u8[>..]&){b.clear();b.resize(0);b.push(2);}"
+                          "fn use(v:u8[>..]&){reset(v);}fn main(){" + body + "}")
+                row = self.verify(source, "resize-zero", take, "repeated-setup")
+                if take:
+                    self.assertIn("outside repeated code", row["evidence"]["ownership"])
+                else:
+                    self.assertIn("blocker", row["evidence"])
+        for initializer in ("", "b.clear();"):
+            for context, take in [("go();", True), ("for i in 12{go();}", False),
+                                  ("var j=1;while j>0{go();j-=1;}", False),
+                                  ("loop{go();break;}", False)]:
+                with self.subTest(pre=initializer, calls=context):
+                    src = ("fn allocate(){var b:u8[>..]=[];" + initializer +
+                           "b.resize(0);print(b.len);}fn go(){allocate();}fn main(){" + context + "}")
+                    self.verify(src, "resize-zero", take, "repeated-setup")
+
+    def test_fresh_reset(self):
+        for ty in ("u8", "u32", "i64"):
+            for gap in ["", " ", "\n    ", "\r\n\t", "\r\n\n  "]:
+                with self.subTest(ty=ty, gap=gap):
+                    pre = f'fn main(){{print("🪿");var b:{ty}[>..]=[];'
+                    end = "b.push(3);print(b,b.len,src_line());}"
+                    source = pre + gap + "b.resize(0);" + end
+                    row = self.verify(source, "resize-zero", True)
+                    fixed = edit(source.encode(), [row["fix"]]).decode()
+                    self.assertEqual(pre + gap.rstrip(" \t") + end, fixed)
+                    self.assertIn("empty declaration", row["evidence"]["fact"])
+        template = "fn main(){var b:u8[>..]=[];BEFOREb.resize(0);print(b);}"
+        for before in ("/*keep*/ ", "//keep\n  ", "print(42);", "let v=b[..];", "b.push(3);"):
+            with self.subTest(before=before):
+                self.verify(template.replace("BEFORE", before), "resize-zero", False, "buffer-history")
+        for initial in ("[3,4]", "[..4]"):
+            with self.subTest(initial=initial):
+                source = template.replace("BEFORE", "").replace("=[];", "=" + initial + ";")
+                self.assertEqual(self.run_lint(source, 0), [])
+        for call in ("(b).resize(0);", "b./*keep*/resize(0);", "b.resize(0,7);", "b.resize(0)"):
+            with self.subTest(call=call):
+                suffix = "}" if call[-1] != ";" else "print(b);}"
+                self.assertEqual(self.run_lint("fn main(){var b:u8[>..]=[];" + call + suffix, 0), [])
+
     def test_consecutive_resets(self):
         pre = "fn main(){var a:u8[>..]=[];a.resize(15,1);a."
         end = "print(a,src_line());}"
@@ -680,6 +749,28 @@ fn main(){var a:u8[>..]=[];BODY print(a);}""".replace("BODY",calls)
             ("caller-slot-prior", "var v=Point{0,1};print(v.x);record(word(b),v);", False, "unused-result"),
             ("caller-slot-other", "var v=Point{0,1};var o=Point{1,1};record(word(b),v);record(4,o);print(v.x,o.x%251);", True, ""),
             ("caller-slot-unread", "var v=Point{0,1};var o=Point{1,1};record(word(b),v);record(4,o);print(o.x);", False, "unused-result"),
+            ("through-condition", "let k=if word(b)>0 {43}else{27};print(k%11);", False, "division-chain"),
+            ("conditional-denominator", "let k=if word(b)>0 {43}else{27};print(51/k);", False, "division-chain"),
+            ("through-condition-light", "let k=if word(b)>0 {43}else{27};print(k%8);", True, ""),
+            ("condition-unused", "let k=if word(b)>0 {43}else{27};print(0);", False, "unused-result"),
+            ("condition-body", "if word(b)>0 {print(1);}", True, ""),
+            ("condition-nothing", "if word(b)>0 {}print(1);", False, "unused-result"),
+            ("through-slice", "print(b[((word(b)&3) as! i64)..][0]%11);", False, "division-chain"),
+            ("through-length", "print(b[((word(b)&3) as! i64)..].len%11);", False, "division-chain"),
+            ("through-slice-light", "print(b[((word(b)&3) as! i64)..][0]%8);", True, ""),
+            ("through-slice-unused", "let s=b[((word(b)&3) as! i64)..];print(0);", False, "unused-result"),
+            ("through-slice-holder", "let s=b[((word(b)&3) as! i64)..];print(s.len%11);", False, "division-chain"),
+            ("through-slice-holder-cheap", "let s=b[((word(b)&3) as! i64)..];print(s.len%8);", True, ""),
+            ("through-slice-copy", "let s=b[((word(b)&3) as! i64)..];let t=s;print(t[0]%11);", False, "division-chain"),
+            ("through-slice-copy-mask", "let s=b[((word(b)&3) as! i64)..];let t=s;print(t[0]%8);", True, ""),
+            ("through-slice-relay", "let s=b[((word(b)&3) as! i64)..];print(first(s)%11);", False, "division-chain"),
+            ("through-slice-mask", "let s=b[((word(b)&3) as! i64)..];print(first(s)%8);", True, ""),
+            ("through-slice-rebind", "var s=b[((word(b)&3) as! i64)..];s=b;print(first(s)%8);", False, "unknown-consumer"),
+            ("through-slice-wrong-call", "let s=b[((word(b)&3) as! i64)..];let x=first(s);print(first(b));", False, "unused-result"),
+            ("choice-helper", "let n=if word(b)>0 {43}else{27};print(consume(n as u64));", False, "division-chain"),
+            ("float-quotient", "print((word(b) as f64)/3.0);", False, "division-chain"),
+            ("float-denominator", "print(9.0/(word(b) as f64));", False, "division-chain"),
+            ("float-add", "print((word(b) as f64)+3.0);", True, ""),
             ("different-branch", "if false{print(word(b)%11);}print(word(b));", True, ""),
         ]:
             with self.subTest(case=label):
@@ -690,6 +781,7 @@ fn main(){var a:u8[>..]=[];BODY print(a);}""".replace("BODY",calls)
 }
 fn relay(s:const u8[:])->u64{return word(s);}
 fn consume(v:u64)->u64{return v%251;}
+fn first(s:const u8[:])->u8{return s[0];}
 fn light(v:u64)->u64{return v%256;}
 struct Point{x:u64,y:u64}
 fn pass(v:u64)->u64{return v;}
@@ -713,6 +805,55 @@ fn main(){{print((word("1234") as u64)%251);}}"""
                 row = self.verify(program, "wide-byte-load", accepted)
                 if accepted:
                     self.assertGreaterEqual(row["evidence"]["checkedPaths"], 1)
+
+    def test_false_page_dependencies(self):
+        for width in (2, 4, 8):
+            ty = f"u{8*width}"
+            expr = "b[0]" + "".join(f"+((b[{i}] as {ty})<<{8*i})" for i in range(1, width))
+            pre = f"""fn word(b:const u8[:])->{ty}{{if b.len<{width}{{return 0;}}return {expr};}}
+fn put(b:u8[:],idx:i64){{b[idx]=3;}}
+fn main(){{var a:u8[>..]=[];a.resize(16384,17);"""
+            for at in (0, 4095, 8191):
+                for gap in (-4096, -4095, 31, 4095, 4096, 4096 + width - 1, 4096 + width, 8192):
+                    if at + gap < 0:
+                        continue
+                    with self.subTest(width=width, at=at, delta=gap):
+                        body = f"let v=a[{at+gap}..];put(v,0);print(word(a[{at}..]));"
+                        keep = (gap % 4096) >= width
+                        row = self.verify(pre + body + "}", "wide-byte-load", keep, "page-offset")
+                        if keep:
+                            continue
+                        e = row["evidence"]
+                        self.assertIn("4096", e["ownership"])
+                        self.assertEqual(e["readBytes"], {"start":at, "end":at+width})
+                        self.assertEqual(e["storeBounds"], {"start":at+gap, "end":at+gap+1})
+                        self.assertIn("blocker", e)
+                        self.assertNotIn("backEdge", e)
+            for tag, body, allow, back in [
+                ("no-history", "print(word(a));put(a,4096);", True, False),
+                ("carried", "for i in 12{print(word(a));put(a,4096);}", False, True),
+                ("near", "for i in 12{put(a,4095);print(word(a));}", True, False),
+                ("affine", "for i in 12{put(a,i+4096);print(word(a[i..]));}", False, False),
+                ("lag", "for i in 12{print(word(a[i..]));put(a,i+4097);}", False, True),
+                ("stream", "for i in 8192{print(word(a[i..]));put(a,i);}", True, False),
+                ("bounded", "for i in 4094..4100{put(a,i);}print(word(a));", False, False),
+                ("other", "var b:u8[>..]=[];b.resize(16384,1);put(b,4096);print(word(a));", True, False),
+            ]:
+                with self.subTest(width=width, case=tag):
+                    row = self.verify(pre + body + "}", "wide-byte-load", allow, "page-offset")
+                    self.assertEqual(row["evidence"].get("backEdge", False), back)
+            for count, keep in [(4096,False),(4160,True)]:
+                with self.subTest(width=width, fields=count):
+                    program = (f"struct Pair{{left:u8[{count}],right:u8[8]}}" +
+                               pre + f"var b=Pair{{left:[3;{count}],right:[1;8]}};"
+                               "put(b.right,0);print(word(b.left));}")
+                    self.verify(program, "wide-byte-load", keep, "page-offset")
+
+    def test_page_policy_is_specific_to_load_widening(self):
+        src = """import std;
+fn trial(a:const u8[:],q:u8)->bool{return position(a,q)==0;}
+fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
+        self.verify(src, "first-byte-test", True)
 
     def test_overlapping_byte_ranges(self):
         programs = {label: src for label, _, src in word_cases()}
@@ -1040,14 +1181,150 @@ fn main(){var buf:u8[>..]=[];buf.resize(10,1);probe(buf,buf,3,buf);}
                     else:
                         self.assertEqual(self.run_lint(src, 0, "--explain-skipped"), [])
 
+    def test_prefix_candidates(self):
+        for label, a, b, offer in [
+            ("same", "abc", "abc", False),
+            ("different", "aaaa", "bbbb", False),
+            ("large-early", "a" * 2048, "a" * 16, False),
+            ("offset-three", "aaabbbzzz", "bbb", False),
+            ("offset-four", "aaaabbb", "bbb", True),
+            ("all-miss", "aaaaaa", "bb", True),
+            ("later-mismatch", "aaaaab", "ab", True),
+            ("three-misses", "aaaab", "ab", False),
+            ("short-fit", "abcde", "a", False),
+            ("non-ascii", "🐣xy", "x", True),
+        ]:
+            for tag in ("==", "!="):
+                with self.subTest(case=label, operator=tag):
+                    program = ("import std;fn trial(s:const u8[:],t:const u8[:])->bool{"
+                               f"return find(s,t){tag}0;}}"
+                               f'fn main(){{print(trial("{a}","{b}"));}}')
+                    row = self.verify(program, "prefix-test", offer, "early-hit")
+                    self.assertEqual(row["evidence"]["threshold"], 4)
+                    if offer:
+                        self.assertEqual(row["evidence"]["minimum"], 4)
+                        self.assertIn("five positions", row["message"])
+                    self.verify(program.replace("(s,t)", "(s,/*no edit*/t)"),
+                                "prefix-search", offer, "early-hit", True)
+
+    def test_prefix_contents_and_stores(self):
+        pre = """import std;
+fn trial(a:const u8[:],b:const u8[:])->bool {return find(a,b)==0;}
+fn pass(x:const u8[:],y:const u8[:])->bool {return trial(x,y);}
+fn set(x:u8[:],i:i64){x[i]=98;}
+fn main(){var s:u8[>..]=[];s.resize(12,97);var t:u8[>..]=[];t.resize(3,98);"""
+        for label, body, offer, reason in [
+            ("plain", "print(pass(s,t));", True, None),
+            ("mixed", 'print(pass(s,t),pass("bbbbaaaaaaa",t));', False, "early-hit"),
+            ("sibling", "let z=s[..];set(z,3);print(pass(s,t));", False, "possible-overlap"),
+            ("outside", "let z=s[..];set(z,4);print(pass(s,t));", True, None),
+            ("needle", "t[0]=97;print(pass(s,t));", False, "possible-overlap"),
+            ("needle-later", "t[1]=97;print(pass(s,t));", True, None),
+            ("loop", "for i in 12{print(pass(s,t));set(s,1);}", False, "possible-overlap"),
+            ("next", "for i in 12{print(pass(s,t));set(s,4);}", True, None),
+            ("view", "let v=s[2..];set(s,1);print(pass(v,t));", True, None),
+            ("offset", "let v=s[2..];set(s,2);print(pass(v,t));", False, "possible-overlap"),
+            ("after", "print(pass(s,t));t[0]=97;", True, None),
+            ("fixed", "let a:u8[8]=[97;8];print(pass(a,t));", True, None),
+            ("nul", r'print(pass("abcd\0ab","\0"));', True, None),
+            ("nul-early", r'print(pass("ab\0cab","\0"));', False, "early-hit"),
+        ]:
+            with self.subTest(case=label):
+                row = self.verify(pre + body + "}", "prefix-test", offer, reason)
+                if reason == "possible-overlap":
+                    self.assertIn("blocker", row["evidence"])
+
+    def test_query_division_consumers(self):
+        for rule, first, second, numeric in [
+            ("duplicate-membership", "contains(s,q)", "contains(s,q)", ""),
+            ("duplicate-boundary", "starts_with(s,t)", "starts_with(s,t)", ""),
+            ("reuse-prefix-test", "starts_with(s,t)", "find(s,t)==0", ""),
+            ("reuse-search-hit", "rfind(s,t)>=0", "find(s,t)>=0", ""),
+            ("reuse-byte-test", "contains(s,q)", "position(s,q)<0", ""),
+            ("reuse-membership", "position(s,q)", "contains(s,q)", "a"),
+            ("reuse-prefix", "find(s,t)", "starts_with(s,t)", "a"),
+            ("reuse-suffix", "rfind(s,t)", "ends_with(s,t)", "a"),
+            ("duplicate-comparison", "compare(s,t)", "compare(s,t)", "ab"),
+            ("reverse-comparison", "compare(s,t)", "compare(t,s)", "ab"),
+            ("duplicate-scan", "find(s,t)", "find(s,t)", "ab"),
+            ("duplicate-reduction", "min(s)", "min(s)", "ab"),
+        ]:
+            for tag, use, take in [
+                ("both", "print(A%257,B%241);", False),
+                ("first", "print(through(A),B);", False),
+                ("second", "print(A,through(B));", False),
+                ("mask", "print(A%256,B%256);", True),
+                ("unrelated", "print(A,B,through(19));", True),
+            ]:
+                with self.subTest(rule=rule, use=tag):
+                    for key in ("a","b"):
+                        value = (f"({key} as i64)" if rule=="duplicate-reduction" else key)
+                        if key not in numeric:
+                            value = f"(if {key}{{127}}else{{105}})"
+                        use = use.replace(key.upper(), value)
+                    source = ("import std;fn through(v:i64)->i64{return v%257;}"
+                              "fn run(s:const u8[:],t:const u8[:],q:u8){"
+                              f"let a={first};let b={second};{use}"
+                              '}fn main(){run("zzzzabcd","ab",97);}')
+                    row = self.verify(source, rule, take, "division-chain")
+                    if not take:
+                        self.assertIn("blocker", row["evidence"])
+
+    def test_cost_after_alias_proof(self):
+        pre = """import std;
+fn trial(a:u8[:],q:u8){
+    let x:const u8[:]=a[..8];
+    let b=contains(x,q);a[SLOT]=123;let c=contains(x,q);
+    print((if b{13}else{17})%DIV,c);
+}
+fn main(){var v:u8[12]=[97;12];trial(v,97);}"""
+        for slot, mod, why in [(8, 257, "division-chain"), (8, 256, None), (7, 257, "overlapping-store")]:
+            with self.subTest(slot=slot, mod=mod):
+                self.verify(pre.replace("SLOT", str(slot)).replace("DIV", str(mod)),
+                            "duplicate-membership", why is None, why)
+
+    def test_hash_division_cost(self):
+        for label, body, allowed in [
+            ("output", "print(a,b);", True),
+            ("mask", "print(a%256,b/16);", True),
+            ("one", "print(a%257,b);", False),
+            ("two", "print(a%257,b%257);", False),
+            ("second", "print(a,b%257);", False),
+            ("alias", "let z=b;print(a,z/3);", False),
+            ("relay", "print(a,consume(b));", False),
+            ("also-dropped", "drop(a);print(a,b);", True),
+            ("also-dropped-before", "drop(a);print(consume(a),b);", False),
+            ("also-dropped-after", "print(a,consume(b));drop(b);", False),
+            ("return", "print(a,pass(b)%257);", False),
+            ("condition", "if a==b{print(1);}", True),
+        ]:
+            for width in (1, 3, 24, 25):
+                with self.subTest(case=label, width=width):
+                    source = """import std;
+fn consume(v:u64)->u64{return v%257;}
+fn drop(v:u64){}
+fn pass(v:u64)->u64{return v;}
+fn run(s:const u8[:]){let a=hash(s);let b=hash(s);BODY}
+fn main(){run("TEXT");}""".replace("BODY", body).replace("TEXT", "a" * width)
+                    keep = allowed or width >= 25
+                    row = self.verify(source, "duplicate-hash", keep, "division-chain")
+                    if not keep:
+                        self.assertEqual(row["evidence"]["threshold"], 25)
+                        self.assertEqual(row["evidence"]["minimum"], width)
+                        self.assertIn("blocker", row["evidence"])
+        mixed = """import std;
+fn run(s:const u8[:]){let a=hash(s);let b=hash(s);print(a%257,b%257);}
+fn main(){run("a");run("abcdefghijklmnopqrstuvwxyz");}"""
+        self.verify(mixed, "duplicate-hash", False, "division-chain")
+
     def test_plausible_scans(self):
         for label, calls, ok in [
-            ("fit", 'relay("ab","ab");relay("12345678","12345678");', True),
-            ("bad-path", 'relay("ab","ab");relay("1","1234");', False),
+            ("fit", 'relay("xxxxab","ab");relay("000012345678","12345678");', True),
+            ("bad-path", 'relay("xxxxab","ab");relay("1","1234");', False),
             ("empty", 'relay("data","");', False),
             ("longer", 'relay("data","items");', False),
             ("oversize", 'relay("12345678901234567","12345678901234567");', False),
-            ("one", 'relay("long","a");', True),
+            ("one", 'relay("longa","a");', True),
         ]:
             program = """import std;
 fn query(s:const u8[:],t:const u8[:])->bool{return find(s,t)==0;}
@@ -1059,7 +1336,7 @@ fn main(){""" + calls + "}"
                     self.assertEqual(row["evidence"]["checkedPaths"], 2)
                     self.assertEqual(row["evidence"]["needleBytesMin"], 2)
                     self.assertEqual(row["evidence"]["needleBytesMax"], 8)
-                    self.assertEqual(row["evidence"]["minimum"], 0)
+                    self.assertEqual(row["evidence"]["minimum"], 4)
 
     def test_only_live_read_chains_count(self):
         for label, body, offer in [
@@ -1103,12 +1380,24 @@ fn main(){print(trial("abcd",122));}""".replace("BODY", body)
                 ("forward", "return TEST;", "print(pass(CALL));", True),
                 ("other-call", "return TEST;", "let v=pass(CALL);print(pass(false));", False),
                 ("unused-arg", "return TEST;", "print(ignore(CALL));", False),
+                ("mixed-hot", "return TEST;", "print(CALL);for j in 128{let v=CALL;}", False),
+                ("mixed-first", "return TEST;", "let v=CALL;print(CALL);", False),
+                ("mixed-relay", "return TEST;", "print(pass(CALL));let v=pass(CALL);", False),
+                ("both-live", "return TEST;", "print(CALL);print(pass(CALL));", True),
+                ("two-level", "return TEST;", "print(pass(CALL));let v=if pass(CALL){1}else{0};", False),
+                ("branch-empty", "if TEST{}return true;", "print(CALL);", False),
+                ("branch-effect", "if TEST{print(1);}return true;", "print(CALL);", True),
+                ("arm-dead", "let h=TEST;let k=if h{1}else{2};return true;", "print(CALL);", False),
+                ("arm-live", "let h=TEST;let k=if h{1}else{2};return k==2;", "print(CALL);", True),
+                ("arm-return", "let h=TEST;return if h{true}else{false};", "let v=CALL;", False),
+                ("dead-call", "return TEST;", "print(CALL);if false{let v=CALL;}", True),
+                ("empty-if-call", "return TEST;", "if CALL{}", False),
                 ("condition", "if TEST{return true;}return false;", "print(CALL);", True),
             ]:
                 with self.subTest(rule=rule, case=label):
                     source = ("import std;fn pass(b:bool)->bool{return b;}fn ignore(b:bool)->bool{return true;}"
                               f"fn probe(s:const u8[:],t:{typed})->bool{{{probe}}}"
-                              f"fn main(){{{main}}}").replace("TEST", search).replace("CALL", f'probe("abcd",{arg})')
+                              f"fn main(){{{main}}}").replace("TEST", search).replace("CALL", f'probe("wwwwabcd",{arg})')
                     self.verify(source, rule, offer, "unused-result")
                     if "if TEST" not in probe:
                         # Keep a comment in the expression to force the advisory path.
@@ -1134,6 +1423,27 @@ fn main(){print(trial("abcd",122));}""".replace("BODY", body)
                                   f"for i in {count}{{{action}}}{use}}}"
                                   'fn main(){work("abcd",122);}')
                         self.verify(source, rule if count == 8 else label, take, "unused-result", count == 3)
+
+    def test_discarded_caller_location(self):
+        module = self.path.with_name("probe.goose")
+        module.write_text('import std;fn head(s:const u8[:],t:const u8[:])->bool{return find(s,t)==0;}')
+        prefix = "    /* π 🪿 */ let discarded="
+        source = ('import probe;\r\nfn main(){\r\n    print(head("abc","a"));\r\n'
+                  + prefix + 'head("abc","a");\r\n}\r\n')
+        row = self.verify(source, "prefix-test", False, "unused-result")
+        self.assertEqual(row["path"], str(module))
+        col = len(prefix.encode())
+        self.assertEqual(row["evidence"]["blocker"], {
+            "path": str(self.path),
+            "range": {"start":{"line":3,"character":col}, "end":{"line":3,"character":col+4}},
+        })
+        status, text, err = lint("--performance-only", "--sarif", "--explain-skipped", self.path)
+        self.assertEqual((status, err), (0, ""))
+        blocker = json.loads(text)["runs"][0]["results"][0]["relatedLocations"][1]
+        self.assertEqual(blocker["message"]["text"], "unused-result")
+        where = blocker["physicalLocation"]
+        self.assertEqual(where["artifactLocation"]["uri"], self.path.as_uri())
+        self.assertEqual(where["region"]["startColumn"], 1 + len(prefix.encode("utf-16-le"))//2)
 
     def test_return_and_argument_demand(self):
         # The same helper is called multiple times. A use of the
@@ -1286,7 +1596,7 @@ fn main(){run("S","T");}""".replace('"S"', json.dumps(s)).replace('"T"', json.du
                 source = """import std;
 fn reset(b:u8[>..]&) ->i64 { b.clear();return 5; }
 fn run(n:i64,s:const u8[:],t:const u8[:])->bool{ return find(s,t)==0; }
-fn main(){var s:u8[>..]=[];s.resize(64,97);var t:u8[>..]=[];t.resize(4,97);
+fn main(){var s:u8[>..]=[];s.resize(64,97);var t:u8[>..]=[];t.resize(4,98);
  print(run(ARG,s,t));}""".replace("ARG", arg)
                 self.verify(source, "prefix-test", allow, "needle-size")
 

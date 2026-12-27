@@ -14,7 +14,7 @@ fn perf_divides(p: const Program&, n: Node) -> bool {
         n.aux >= 0 &&
         n.aux < p.types.len &&
         p.types[n.aux].kind == TY_INT { ty = n.aux; }
-    if ty < 0 || ty >= p.types.len || p.types[ty].kind != TY_INT { return false; }
+    if ty < 0 || ty >= p.types.len || p.types[ty].kind != TY_INT { return true; }
     // A custom storage representation or an index type cannot take
     // cg_const_divisor's fast path. Only admit primitive integers.
     if ty < TYPE_I8 || ty > TYPE_U64 { return true; }
@@ -30,7 +30,7 @@ fn perf_divides(p: const Program&, n: Node) -> bool {
         (v > 1 && signed && (op == T_DIV || op == T_DIVEQ));
 }
 
-fn perf_scalar_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64 {
+fn perf_value_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64 {
     if !perf_call(p, call) { return -1; }
     let n = p.nodes[call];
     let s = p.symbols[n.symbol];
@@ -56,6 +56,45 @@ fn perf_scalar_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64
     return -1;
 }
 
+// A choice of two values is a dependency, not an observation. Follow
+// the result through its users. Only a statement with a nonempty arm
+// can itself supply a control use. This is not a test of arm purity.
+fn perf_branch_body(p: const Program&, n: Node) -> bool {
+    if n.right < 0 { return false; }
+    let yes = p.nodes[n.right];
+    if yes.kind != N_BLOCK || yes.first >= 0 || yes.right >= 0 { return true; }
+    if n.third < 0 { return false; }
+    let no = p.nodes[n.third];
+    return no.kind != N_BLOCK || no.first >= 0 || no.right >= 0;
+}
+
+// A slice carries both a length and a base address. A load that chose
+// either can still affect an expensive consumer through a copy of the
+// descriptor. Follow by-value immutable bindings only. This does not
+// assert that the backing data is immutable or disjoint.
+fn perf_view_consumer(p: const Program&, symbol: i64) -> bool {
+    let s = p.symbols[symbol];
+    if s.type_id < 0 || s.node < 0 || (s.flags & ~S_PARAMETER) != 0 { return false; }
+    let ty = p.types[s.type_id];
+    if ty.kind != TY_SLICE ||
+        ty.element < TYPE_I8 ||
+        ty.element > TYPE_U64 ||
+        ty.storage != 0 ||
+        ty.length_storage >= 0 ||
+        (ty.flags & ~TF_CONST) != 0 { return false; }
+    let d = p.nodes[s.node];
+    if d.symbol != symbol ||
+        (d.flags & (F_VAR | F_MULTI | F_SYNTHETIC | F_REUSABLE | F_REFERENCE | F_LINEAR_MOVE)) != 0 {
+        return false;
+    }
+    if s.flags == S_PARAMETER {
+        return d.kind == N_PARAM && ty.flags == TF_CONST;
+    }
+    if d.kind != N_VARIABLE || d.first >= 0 || d.right < 0 { return false; }
+    let init = p.nodes[d.right];
+    return init.next < 0 && (init.kind == N_SLICE || init.kind == N_NAME);
+}
+
 // Each pending node is a value whose next use matters. Stop at an
 // observation. Follow simple stores until their uses too, including
 // loop-carried dependencies. Unknown memory edges veto the suggestion.
@@ -64,7 +103,8 @@ fn perf_consumer_cost(
     scopes: const Scopes&,
     x: const PerfContext&,
     value: i64,
-    blocker: i64&
+    blocker: i64&,
+    witnessed: bool = false
 ) -> const u8[:] {
     var pending: PerfUse[>..] = [PerfUse { id: value }];
     var seen: PerfUse[>..] = [];
@@ -124,10 +164,17 @@ fn perf_consumer_cost(
             pending.push(perf_use(v, up));
             continue;
         }
+        // A selected scalar and a slice created at a computed offset
+        // can both feed a later divide. A materialized view with unknown
+        // uses gets the same veto as other unsupported local types.
         if k == N_CAST ||
             k == N_UNARY ||
+            k == N_SLICE ||
+            k == N_RANGE ||
+            perf_builtin(p, up, 21) ||
+            perf_builtin(p, up, 22) ||
             (k == N_BLOCK && (n.right == at || (p.nodes[at].flags & F_TAIL) != 0)) ||
-            (k == N_IF && n.left != at) {
+            (k == N_IF && (n.left != at || n.type_id != TYPE_VOID)) {
             pending.push(perf_use(v, up));
             continue;
         }
@@ -152,11 +199,10 @@ fn perf_consumer_cost(
             }
             continue;
         }
+        if k == N_IF && !perf_branch_body(p, n) { return "unused-result"; }
         if k == N_IF ||
             k == N_WHILE ||
             k == N_FOR ||
-            k == N_SLICE ||
-            k == N_RANGE ||
             perf_builtin(p, up, 0) ||
             perf_builtin(p, up, 3) {
             if v.witness { observed = true; }
@@ -165,7 +211,7 @@ fn perf_consumer_cost(
         var symbol = -1;
         if k == N_CALL {
             if v.path.count >= v.path.calls.len { return unknown; }
-            symbol = perf_scalar_formal(p, up, at, fuel);
+            symbol = perf_value_formal(p, up, at, fuel);
             v.path.calls[v.path.count] = up;
             v.path.count++;
         } else if k == N_VARIABLE && n.first < 0 {
@@ -173,10 +219,10 @@ fn perf_consumer_cost(
         }
         if symbol < 0 { return unknown; }
         let s = p.symbols[symbol];
-        if s.type_id < TYPE_BOOL ||
-            s.type_id > TYPE_U64 ||
-            (s.flags & ~(S_MUTABLE | S_PARAMETER)) != 0 ||
-            x.changed[symbol] { return unknown; }
+        let direct = s.type_id >= TYPE_BOOL &&
+            s.type_id <= TYPE_U64 &&
+            (s.flags & ~(S_MUTABLE | S_PARAMETER)) == 0;
+        if x.changed[symbol] || !direct && !perf_view_consumer(p, symbol) { return unknown; }
         var edge = x.first_read[symbol];
         var read = false;
         while edge >= 0 && fuel > 0 {
@@ -188,7 +234,10 @@ fn perf_consumer_cost(
             }
             edge = x.reads[edge].next;
         }
-        if !read { return "unused-result"; }
+        // A live scalar can also reach ignored arguments or dead lets.
+        // A separate demand proof for the value lets us continue past
+        // those edges. Still walk all other uses for expensive consumers.
+        if !read && !witnessed { return "unused-result"; }
     }
     if fuel <= 0 { return "analysis-limit"; }
     return if observed { "" } else { "unused-result" };
@@ -205,7 +254,7 @@ fn perf_load_cost(
     if skip.len == 0 { return true; }
     row.evidence.skipped = skip;
     row.detail = if skip == "division-chain" {
-        "No edit. The loaded word can feed an integer divide or remainder. Fewer loads did not reliably save time along this path."
+        "No edit. The loaded word can feed a divide or remainder. Fewer loads do not establish lower cost along this path."
     } else {
         "No edit. The analysis could not establish how the assembled word reaches a live scalar use."
     };

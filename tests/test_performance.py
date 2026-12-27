@@ -872,7 +872,7 @@ class Performance(unittest.TestCase):
         rows = self.rows(path, 1)
         self.assertEqual([r["rule"] for r in rows], ["guarded-pop"] * 4 + ["resize-zero"])
         self.assertEqual([r["fix"]["newText"] for r in rows],
-                         [f"pop_n({k});\n\n\n" for k in (10, 10, 4, 6)] + ["clear()"])
+                         [f"pop_n({k});\n\n\n" for k in (10, 10, 4, 6)] + ["var a: u8[>..] = [];\n"])
         self.entry.write_bytes(edit(path.read_bytes(), [r["fix"] for r in rows]))
         self.assertEqual(self.rows(self.entry, 0), [])
         # Include both truth directions, a final fresh test after a call
@@ -1051,7 +1051,7 @@ class Performance(unittest.TestCase):
             ("packed-bytes", "push"), ("offset-append", "push"), ("indexed-append", "push"),
             ("offset-append", "push"), ("convert-push", "push"), ("convert-push", "push"),
             ("resize-push", "resize"), ("multiple-fills", "push"), ("resize-tail", "resize"),
-            ("resize-tail", "resize"), ("resize-zero", "resize(0)", "clear()"),
+            ("resize-tail", "resize"), ("resize-zero", "var out: u8[>..] = [];\n    out.resize(0);", "var out: u8[>..] = [];\n"),
         ])
 
     def test_related_byte_queries(self):
@@ -1159,7 +1159,7 @@ class Performance(unittest.TestCase):
                     negate = a and ((a in hit) != (b in hit))
                     expected.append((i + 1, ("!" if negate else "") + f"a{i}"))
         self.entry.write_text("import std; fn f(s: const u8[:], t: const u8[:]) {\n" +
-                              "\n".join(body) + '\n} fn main(){f("aba","a");}')
+                              "\n".join(body) + '\n} fn main(){f("bbbba","a");}')
         rows = self.rows(self.entry, 1)
         self.assertEqual([(r["range"]["start"]["line"], r["fix"]["newText"]) for r in rows], expected)
         self.assertEqual(set(r["rule"] for r in rows), {"reuse-search-hit", "prefix-test"})

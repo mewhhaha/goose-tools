@@ -272,7 +272,9 @@ fn perf_stored_local(p: const Program&, x: const PerfContext&, write: i64, fuel:
 // A chain of scalar lets is not itself a reason to keep a result live.
 // Follow a by-value argument to the exact formal. If it is returned,
 // resume at that same invocation, not at another caller that might
-// happen to use its result. A condition is itself a local observation.
+// happen to use its result. With no pending call, every live invocation
+// of the enclosing function needs a witness. One cold use must not
+// justify editing the same helper on a hot, discarded path.
 // This necessary use test is deliberately weaker than whole-program DCE.
 recursive fn perf_observed(
     p: const Program&,
@@ -281,7 +283,8 @@ recursive fn perf_observed(
     path: PerfPath,
     id: i64,
     depth: i64,
-    fuel: i64&
+    fuel: i64&,
+    lost: i64&
 ) -> bool {
     if depth <= 0 || fuel <= 0 || id < 0 { return false; }
     var at = id;
@@ -300,20 +303,29 @@ recursive fn perf_observed(
                 outer.count--;
                 let site = outer.calls[outer.count];
                 if p.symbols[p.nodes[site].symbol].node != owner { return false; }
-                return perf_observed(p, scopes, x, outer, site, depth - 1, fuel);
+                return perf_observed(p, scopes, x, outer, site, depth - 1, fuel, lost);
             }
             var caller = perf_incoming(p, x, owner);
+            var observed = false;
             while caller >= 0 && fuel > 0 {
                 fuel--;
                 let site = x.callers[caller].id;
-                if x.links[site].live &&
-                    perf_observed(p, scopes, x, path, site, depth - 1, fuel) { return true; }
                 caller = x.callers[caller].next;
+                if perf_dead_arm(p, x, site) { continue; }
+                var reason = -1;
+                if !x.links[site].live ||
+                    !perf_observed(p, scopes, x, path, site, depth - 1, fuel, reason) {
+                    lost = if reason >= 0 { reason } else { p.nodes[site].token };
+                    return false;
+                }
+                observed = true;
             }
-            return false;
+            return observed && fuel > 0;
         }
-        if (k == N_IF && n.left == at) ||
-            k == N_WHILE ||
+        if k == N_IF && n.left == at && n.type_id == TYPE_VOID {
+            return perf_branch_body(p, n);
+        }
+        if k == N_WHILE ||
             k == N_FOR ||
             perf_builtin(p, up, 0) ||
             perf_builtin(p, up, 3) { return true; }
@@ -321,7 +333,7 @@ recursive fn perf_observed(
             var inner = path;
             var symbol: i64 = n.symbol;
             if k == N_CALL {
-                symbol = perf_scalar_formal(p, up, at, fuel);
+                symbol = perf_value_formal(p, up, at, fuel);
                 if symbol < 0 || inner.count >= inner.calls.len { return false; }
                 inner.calls[inner.count] = up;
                 inner.count++;
@@ -340,7 +352,7 @@ recursive fn perf_observed(
                 let use = x.reads[edge].id;
                 if x.links[use].live &&
                     (k != N_ASSIGN || perf_later_read(p, x, up, use, fuel)) &&
-                    perf_observed(p, scopes, x, inner, use, depth - 1, fuel) { return true; }
+                    perf_observed(p, scopes, x, inner, use, depth - 1, fuel, lost) { return true; }
                 edge = x.reads[edge].next;
             }
             return false;
@@ -371,10 +383,16 @@ fn perf_result_read(
     p: const Program&,
     scopes: const Scopes&,
     x: const PerfContext&,
-    call: i64
+    call: i64,
+    blocker: i64&
 ) -> bool {
     var fuel = 2048;
-    return perf_observed(p, scopes, x, PerfPath {}, call, 20, fuel) && fuel > 0;
+    var lost = -1;
+    if perf_observed(p, scopes, x, PerfPath {}, call, 20, fuel, lost) && fuel > 0 {
+        return true;
+    }
+    if lost >= 0 { blocker = lost; }
+    return false;
 }
 
 // Keeping the first result live across a store can cost registers.
@@ -426,6 +444,46 @@ fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> boo
     if minimum >= floor { return true; }
     row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "short-input" };
     row.detail = "No edit. Keeping the earlier result across a write can cost more than repeating a short query. Sufficient input bytes were not established.";
+    return false;
+}
+
+// Reusing a value can serialize its downstream consumers even when
+// the two queries are independent. Follow both sides of every pair,
+// including a boolean turned into a number by a conditional. Treat a
+// long byte hash separately. Above 24 bytes std.hash takes hash_lanes.
+fn perf_pair_cost(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    row: LintRow&
+) -> bool {
+    let e = row.evidence;
+    let hashing = row.rule == "duplicate-hash";
+    var size = PerfBounds {};
+    if hashing {
+        var fuel = 4096;
+        size = perf_argument_width(p, x, e.input, e.query, fuel);
+        if fuel <= 0 { size = PerfBounds {}; }
+        if size.high >= size.low && size.low >= 25 { return true; }
+    }
+    var skip = perf_consumer_cost(p, scopes, x, e.query, row.evidence.blocker, true);
+    if skip.len == 0 {
+        skip = perf_consumer_cost(p, scopes, x, e.also, row.evidence.blocker, true);
+    }
+    if skip.len == 0 { return true; }
+    row.evidence.skipped = skip;
+    if hashing {
+        row.evidence.metric = "input bytes for hash_lanes";
+        row.evidence.threshold = 25;
+        if size.high >= size.low { row.evidence.minimum = size.low; }
+    }
+    row.detail = if skip != "division-chain" {
+        "No edit. The analysis could not follow all dependent uses of the query results."
+    } else if hashing {
+        "No edit. A hash result can feed a divide or remainder. Sharing one short hash can lengthen the dependency chain. Inputs above 24 bytes were not established."
+    } else {
+        "No edit. A result can feed a divide or remainder. Sharing one query can lengthen the dependency chain even when it removes instructions."
+    };
     return false;
 }
 
@@ -484,6 +542,87 @@ fn perf_push_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bo
     return false;
 }
 
+// A fresh allocation inside the measured loop can dominate both
+// reset variants. Resolve the real owner through each caller, then
+// trace the *declaration* outwards. A reused buffer reset in a loop
+// is different from a buffer created anew on each iteration.
+recursive fn perf_reset_paths(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    receiver: i64,
+    setup: i64,
+    audit: PerfAudit&
+) -> bool {
+    if audit.fuel <= 0 { return false; }
+    var at = setup;
+    var owner = -1;
+    if at < 0 {
+        let r = perf_region(p, x, path, receiver, audit.fuel);
+        if r.root < 0 { return false; }
+        let symbol = p.symbols[r.root];
+        if perf_base_parameter(p, r) { owner = symbol.owner; }
+        else { at = symbol.node; }
+    }
+    let resolve = owner >= 0;
+    while at >= 0 && audit.fuel > 0 {
+        audit.fuel--;
+        let up = x.links[at].parent;
+        if up < 0 { return false; }
+        let n = p.nodes[up];
+        if n.kind == N_FUNCTION {
+            owner = up;
+            break;
+        }
+        if n.kind == N_LOOP || n.kind == N_WHILE || n.kind == N_FOR && n.left != at {
+            audit.reason = "repeated-setup";
+            audit.blocker = n.token;
+            return false;
+        }
+        at = up;
+    }
+    if owner < 0 || audit.fuel <= 0 { return false; }
+    if !resolve && owner == p.entry {
+        audit.paths++;
+        return true;
+    }
+    if path.count >= path.calls.len { return false; }
+    var edge = perf_incoming(p, x, owner);
+    var followed = false;
+    while edge >= 0 && audit.fuel > 0 {
+        audit.fuel--;
+        let call = x.callers[edge].id;
+        if !perf_dead_arm(p, x, call) {
+            let outer = perf_prepend(path, call);
+            let next = if resolve { -1 } else { call };
+            if !perf_reset_paths(p, x, outer, receiver, next, audit) { return false; }
+            followed = true;
+        }
+        edge = x.callers[edge].next;
+    }
+    return followed && audit.fuel > 0;
+}
+
+fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+    let receiver = row.evidence.receiver;
+    var audit = PerfAudit { fuel: 4096, reason: "unknown-storage" };
+    let size = perf_width(p, x, receiver, row.site, 24, audit.fuel);
+    if size.high != 0 || size.low != 0 || row.evidence.operations != 2 {
+        row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { "buffer-history" };
+        row.detail = "No edit. Replacing a resize with a clear has mixed timings even at length zero. Require a removable reset immediately after an empty declaration or a clear.";
+        return false;
+    }
+    if perf_reset_paths(p, x, PerfPath {}, receiver, -1, audit) && audit.paths > 0 {
+        row.evidence.paths = audit.paths;
+        row.evidence.ownership = "owner declared outside repeated code on all traced paths";
+        return true;
+    }
+    row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
+    row.evidence.blocker = audit.blocker;
+    row.detail = "No edit. Removing a redundant reset has mixed timings when the program also creates the buffer on each iteration. A declaration outside repeated code was not established.";
+    return false;
+}
+
 fn perf_cost(
     p: const Program&,
     scopes: const Scopes&,
@@ -495,22 +634,24 @@ fn perf_cost(
     let rule = row.rule;
     let e = row.evidence;
     if e.query >= 0 &&
-        !perf_result_read(p, scopes, x, e.query) ||
+        !perf_result_read(p, scopes, x, e.query, row.evidence.blocker) ||
         e.also >= 0 &&
-        !perf_result_read(p, scopes, x, e.also) ||
+        !perf_result_read(p, scopes, x, e.also, row.evidence.blocker) ||
         e.update_value >= 0 &&
-        !perf_result_read(p, scopes, x, e.update_value) {
+        !perf_result_read(p, scopes, x, e.update_value, row.evidence.blocker) {
         row.evidence.skipped = "unused-result";
         row.detail = if e.update_value >= 0 {
             "No recommendation. The analysis could not trace the loop's accumulator to a use after the update. Caching the query may leave unnecessary work."
         } else if e.also >= 0 {
-            "No edit. Both query results must reach an observed use. Introducing a dependency on an unused result can slow a short search."
+            "No edit. Both query results need an observed use. A caller that discards the result can pay for an extra dependency."
         } else {
-            "No recommendation. The search test could be discarded. Its result did not reach a known use, so a replacement may add work."
+            "No recommendation. The search result could be discarded. The analysis could not trace it to a use on every caller path."
         };
         return false;
     }
-    if row.evidence.disjoint > 0 { return perf_gap_cost(p, x, row); }
+    if e.disjoint > 0 && !perf_gap_cost(p, x, row) { return false; }
+    if e.also >= 0 && !perf_pair_cost(p, scopes, x, row) { return false; }
+    if e.disjoint > 0 { return true; }
     if perf_sub_probe(rule) || perf_byte_probe(rule) {
         return perf_search_cost(p, x, row);
     }
@@ -538,16 +679,7 @@ fn perf_cost(
         return false;
     }
     if rule == "resize-zero" {
-        let size = perf_width(p, x, row.evidence.receiver, row.site, 24, fuel);
-        if size.high == 0 && size.low == 0 && fuel > 0 {
-            if row.evidence.operations != 2 {
-                row.evidence.fact = "zero length before and after the call";
-            }
-            return true;
-        }
-        row.evidence.skipped = "buffer-history";
-        row.detail = "No edit. Although zero cannot grow the buffer, resetting nonempty storage has mixed measured costs.";
-        return false;
+        return perf_reset_cost(p, x, row);
     }
     if rule == "remove-once" || rule == "remove-loop" {
         let hits = perf_probe_hits(p, x, dict, row, fuel);

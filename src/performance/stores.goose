@@ -8,6 +8,7 @@ struct PerfRead {
     width: i64,
     carried: i64 = -1,
     seed: i64 = -1,
+    wide: bool = false,
 }
 
 struct PerfAudit {
@@ -62,15 +63,7 @@ recursive fn perf_call_clear(
     let s = p.symbols[n.symbol];
     if (s.flags & S_BUILTIN) != 0 {
         if s.index == 21 || s.index == 22 || s.index == 3 { return true; }
-        if s.index == 0 {
-            var a = n.first;
-            while a >= 0 {
-                let t = p.nodes[a].type_id;
-                if t < TYPE_BOOL || t > TYPE_STRING { return false; }
-                a = p.nodes[a].next;
-            }
-            return true;
-        }
+        if s.index == 0 { return perf_print_values(p, n); }
         if n.first < 0 || s.index < 24 || s.index > 29 { return false; }
         let dst = perf_region(p, x, path, n.first, audit.fuel);
         if perf_separate(p, read.region, dst) { return true; }
@@ -120,29 +113,41 @@ fn perf_target_clear(
             (p.nodes[s.node].flags & F_REFERENCE) == 0 { return true; }
     }
     let dst = perf_region(p, x, path, id, audit.fuel);
-    if perf_separate(p, read.region, dst) { return true; }
     let byte = target.type_id == TYPE_U8 ||
         target.type_id >= 0 &&
         p.types[target.type_id].kind == TY_REF &&
         p.types[target.type_id].element == TYPE_U8;
-    if byte &&
-        !perf_byte_hazard(p, read.region, read.width, dst, read.carried) { return true; }
+    let possible = if byte {
+        perf_byte_hazard(p, read.region, read.width, dst, read.carried)
+    } else {
+        !perf_separate(p, read.region, dst)
+    };
+    var src_base = 0;
+    var dst_base = 0;
+    if !possible &&
+        (!byte ||
+            !read.wide ||
+            !perf_page_hazard(p, read.region, read.width, dst, read.carried, src_base, dst_base)) {
+        return true;
+    }
     // These are enclosing intervals, never a claim that every address
     // in the interval is touched, or that a stall is inevitable.
     let src = read.region;
     if byte &&
         src.root >= 0 &&
         dst.root == src.root &&
-        src.field == dst.field &&
+        (src.field == dst.field || !possible) &&
         src.axis != -2 &&
         dst.axis != -2 {
-        audit.read_start = src.low;
-        audit.read_end = src.high + read.width;
-        audit.store_start = dst.low;
-        audit.store_end = dst.high + 1;
+        audit.read_start = src_base + src.low;
+        audit.read_end = src_base + src.high + read.width;
+        audit.store_start = dst_base + dst.low;
+        audit.store_end = dst_base + dst.high + 1;
         audit.carried = read.carried >= 0;
     }
-    audit.reason = if dst.root < 0 { "unknown-storage" } else { "possible-overlap" };
+    audit.reason = if !possible { "page-offset" } else if dst.root < 0 { "unknown-storage" } else {
+        "possible-overlap"
+    };
     return false;
 }
 
@@ -319,6 +324,29 @@ fn perf_prefix_clear(
     return false;
 }
 
+// Check the read in every enclosing frame. A literal cannot be the
+// target of a store, even when both arguments use the same literal.
+fn perf_read_unchanged(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    read: PerfRead,
+    at: i64,
+    audit: PerfAudit&
+) -> bool {
+    if read.region.literal >= 0 { return true; }
+    if read.region.root < 0 || perf_base_parameter(p, read.region) { return false; }
+    var current = path;
+    var site = at;
+    loop {
+        if !perf_prefix_clear(p, x, current, read, site, audit) { return false; }
+        if current.count == 0 { break; }
+        current.count--;
+        site = current.calls[current.count];
+    }
+    return audit.fuel > 0;
+}
+
 recursive fn perf_read_paths(
     p: const Program&,
     x: const PerfContext&,
@@ -362,17 +390,9 @@ recursive fn perf_read_paths(
         }
         return false;
     }
-    if region.root >= 0 {
-        let read = PerfRead { region: region, width: width, seed: seed };
-        var current = path;
-        var site = if probe { row.evidence.query } else { row.site };
-        loop {
-            if !perf_prefix_clear(p, x, current, read, site, audit) { return false; }
-            if current.count == 0 { break; }
-            current.count--;
-            site = current.calls[current.count];
-        }
-    }
+    let read = PerfRead { region: region, width: width, seed: seed, wide: !probe };
+    let site = if probe { row.evidence.query } else { row.site };
+    if !perf_read_unchanged(p, x, path, read, site, audit) { return false; }
     audit.paths++;
     return audit.fuel > 0;
 }
@@ -385,7 +405,9 @@ fn perf_store_evidence(audit: PerfAudit, e: PerfEvidence&) {
     e.store_start = audit.store_start;
     e.store_end = audit.store_end;
     e.back_edge = audit.carried;
-    e.ownership = if audit.carried {
+    e.ownership = if audit.reason == "page-offset" {
+        "disjoint accesses within one owner can share an offset modulo 4096"
+    } else if audit.carried {
         "possible overlap in the same storage across loop iterations"
     } else {
         "possible overlap in the same storage"
@@ -400,6 +422,10 @@ fn perf_read_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bo
     }
     perf_store_evidence(audit, row.evidence);
     row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
-    row.detail = "No edit. A wide load can stall behind a smaller overlapping store. Storage, write order and disjointness could not all be established on every path.";
+    row.detail = if audit.reason == "page-offset" {
+        "No edit. The write and read are disjoint, but bytes can have matching offsets within 4 KiB pages. Wide loads lost time in this pattern on x86-64."
+    } else {
+        "No edit. A wide load can stall behind a smaller overlapping store. Storage, write order and disjointness could not all be established on every path."
+    };
     return false;
 }

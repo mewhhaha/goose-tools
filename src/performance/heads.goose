@@ -66,7 +66,7 @@ fn perf_head_note(
             rows,
             b.token,
             "prefix-test",
-            "find may scan later candidate positions, but the result only tests offset zero. Keep the empty check and first-byte rejection before comparing one prefix.",
+            "find must try at least five positions on the checked calls. Only offset zero matters. Keep the empty check and first-byte rejection before comparing one prefix.",
             false,
             first,
             end,
@@ -165,7 +165,7 @@ fn perf_prefix(
             rows,
             p.nodes[n.left].token,
             "prefix-search",
-            "find can search beyond offset zero but the comparison only tests zero. If this is hot, measure a length and first-byte guard before comparing just the prefix. Preserve the empty-needle case."
+            "find must try at least five positions on the checked calls. Only offset zero matters. Measure a length and first-byte guard before comparing one prefix. Preserve the empty-needle case."
         );
     } else {
         perf_note(

@@ -4,23 +4,6 @@
 // writes to those very bytes with the same store walk as a wide load.
 import performance.origin;
 
-fn perf_empty_declaration(p: const Program&, at: i64) -> bool {
-    let n = p.nodes[at];
-    if n.kind != N_VARIABLE ||
-        n.right < 0 ||
-        n.first >= 0 ||
-        !perf_grow(p, n.type_id) ||
-        (n.flags & (F_VAR | F_REFERENCE | F_LINEAR_MOVE | F_MULTI | F_SYNTHETIC | F_REUSABLE)) != F_VAR {
-        return false;
-    }
-    let init = p.nodes[n.right];
-    return init.kind == N_ARRAY &&
-        init.first < 0 &&
-        init.right < 0 &&
-        init.third < 0 &&
-        init.next < 0;
-}
-
 // Only a fresh allocation filled in bulk, never an in-place extension.
 fn perf_bulk_seed_size(
     p: const Program&,
@@ -131,15 +114,20 @@ fn perf_initial_bytes(
     return count == (if n.right >= 0 { 1 } else { t.count }) && fuel > 0;
 }
 
-// The decoder and byte-search checks share the initializer contract.
-// A completed fixed array literal has exactly the checked bytes below.
-// Later mutations still have to pass the entire write-history walk.
-fn perf_fixed_nonmatch(
+// Four candidate starts and a needle of up to 16 bytes require at
+// most 19 bytes. The seed describes the initial contents only. Callers
+// still have to exclude writes to every byte used by the proof.
+struct PerfSeed {
+    bytes: u8[19] = [0; 19],
+    init: i64 = -1,
+}
+
+fn perf_fixed_seed(
     p: const Program&,
     d: Node,
     first: i64,
     width: i64,
-    q: i64,
+    seed: PerfSeed&,
     fuel: i64&
 ) -> bool {
     if !perf_initial_bytes(p, d, -1, fuel) { return false; }
@@ -152,31 +140,34 @@ fn perf_fixed_nonmatch(
         fuel--;
         let v = p.nodes[child];
         if v.type_id != TYPE_U8 || v.integer < 0 || v.integer > 255 { return false; }
-        if init.kind == N_FILL { return v.integer != q; }
-        if index >= first && v.integer == q { return false; }
+        if init.kind == N_FILL {
+            for i in width {
+                seed.bytes[i] = v.integer as! u8;
+            }
+            return true;
+        }
+        if index >= first {
+            seed.bytes[index - first] = v.integer as! u8;
+        }
         index++;
         child = v.next;
     }
     return index == first + width;
 }
 
-fn perf_excludes_byte(
+fn perf_seed(
     p: const Program&,
     x: const PerfContext&,
-    path: PerfPath,
     r: PerfRegion,
-    input: i64,
     width: i64,
-    fuel: i64&,
-    seed: i64&
+    seed: PerfSeed&,
+    fuel: i64&
 ) -> bool {
-    if input < 0 ||
-        width < 1 ||
+    if width < 1 ||
+        width > seed.bytes.len ||
         r.axis != -1 ||
         r.offset < 0 ||
         r.field >= 0 { return false; }
-    let q = perf_byte_value(p, x, path, p.nodes[input].next, fuel);
-    if q < 0 { return false; }
     if r.literal >= 0 {
         let index = p.nodes[r.literal].token;
         if index < 0 { return false; }
@@ -188,7 +179,7 @@ fn perf_excludes_byte(
             t.text_len < r.offset + width ||
             t.text_start + t.text_len > p.text.len { return false; }
         for i in width {
-            if p.text[t.text_start + r.offset + i] == q { return false; }
+            seed.bytes[i] = p.text[t.text_start + r.offset + i];
         }
         return true;
     }
@@ -197,7 +188,7 @@ fn perf_excludes_byte(
     if s.node < 0 || s.type_id < 0 || p.types[s.type_id].element != TYPE_U8 { return false; }
     let d = p.nodes[s.node];
     if p.types[s.type_id].kind == TY_ARRAY && p.types[s.type_id].array_kind == A_FIXED {
-        return perf_fixed_nonmatch(p, d, r.offset, width, q, fuel);
+        return perf_fixed_seed(p, d, r.offset, width, seed, fuel);
     }
     if !perf_empty_declaration(p, s.node) { return false; }
     var at = d.next;
@@ -211,7 +202,29 @@ fn perf_excludes_byte(
     let size = perf_second(p, at);
     if size < 0 || p.nodes[size].next < 0 { return false; }
     let value = perf_byte_value(p, x, PerfPath {}, p.nodes[size].next, fuel);
-    if value < 0 || value == q { return false; }
-    seed = at;
+    if value < 0 { return false; }
+    for i in width { seed.bytes[i] = value as! u8; }
+    seed.init = at;
+    return true;
+}
+
+fn perf_excludes_byte(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    r: PerfRegion,
+    input: i64,
+    width: i64,
+    fuel: i64&,
+    init: i64&
+) -> bool {
+    if input < 0 { return false; }
+    let q = perf_byte_value(p, x, path, p.nodes[input].next, fuel);
+    var seed = PerfSeed {};
+    if q < 0 || !perf_seed(p, x, r, width, seed, fuel) { return false; }
+    for i in width {
+        if seed.bytes[i] == q { return false; }
+    }
+    init = seed.init;
     return true;
 }

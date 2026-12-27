@@ -7,6 +7,18 @@ import performance.right;
 
 let PERF_MAX: i64 = 9223372036854775807;
 
+// Only the builtin with plain values. Every argument is visited for
+// effects separately. User-defined formatting is not a length proof.
+fn perf_print_values(p: const Program&, n: Node) -> bool {
+    var a = n.first;
+    while a >= 0 {
+        let t = p.nodes[a].type_id;
+        if t < TYPE_BOOL || t > TYPE_STRING { return false; }
+        a = p.nodes[a].next;
+    }
+    return true;
+}
+
 fn perf_exact(value: i64) -> PerfBounds {
     if value < 0 { return PerfBounds {}; }
     return PerfBounds { low: value, high: value };
@@ -54,7 +66,9 @@ recursive fn perf_keeps_length(
             if !perf_call(p, id) { return false; }
             let s = p.symbols[n.symbol];
             if (s.flags & S_BUILTIN) != 0 {
-                if s.index == 40 {
+                if s.index == 0 {
+                    if !perf_print_values(p, n) { return false; }
+                } else if s.index == 40 {
                     // .move_from updates fixed-size elements, never the
                     // length. Exclude elements that can be descriptors.
                     let dst = perf_receiver(p, n.first);

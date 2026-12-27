@@ -58,15 +58,12 @@ fn perf_replacement(
         out.append(p.text[p.tokens[row.reuse].start..p.tokens[row.reuse + 3].end]);
         return;
     }
-    if row.rule == "resize-zero" && row.evidence.operations != 2 {
-        out.append("clear()");
-        return;
-    }
     if row.rule == "guarded-pop" || row.rule == "resize-zero" {
         if row.rule == "guarded-pop" {
             format(out, "pop_n(", row.expression, ");");
         } else {
-            out.append(p.text[p.tokens[row.expression].start..p.tokens[row.expression + 3].end]);
+            let start = row.d.start + p.sources[row.d.source].text_start;
+            out.append(p.text[start..p.tokens[row.expression].end]);
         }
         // Preserve CRLF, LF and all observable line numbers even when
         // several statements collapse to one. Gaps are whitespace only.

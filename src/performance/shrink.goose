@@ -485,11 +485,62 @@ fn perf_repeat_reset(
         false,
         last,
         last,
-        first
+        first + 3
     );
     rows[rows.len - 1].evidence = PerfEvidence {
         token: n.token,
         fact: "zero resize immediately after clear",
+        receiver: n.first,
+        operations: 2
+    };
+    return true;
+}
+
+// The declaration alone initializes the length and region cursor.
+// Require the exact adjacent local and an unqualified receiver, not a
+// length inferred through callers. Keep the declaration byte for byte.
+fn perf_fresh_reset(
+    p: const Program&,
+    step: PerfStep,
+    rows: LintRow[>..]&
+) -> bool {
+    if step.previous < 0 || !perf_empty_declaration(p, step.previous) { return false; }
+    let prev = p.nodes[step.previous];
+    let n = p.nodes[step.id];
+    let base = p.nodes[n.first];
+    let first = prev.token - 1;
+    let end = n.token - 3;
+    let last = n.token + 4;
+    if prev.next != step.id ||
+        base.kind != N_NAME ||
+        base.symbol < 0 ||
+        base.symbol != prev.symbol ||
+        p.symbols[base.symbol].node != step.previous ||
+        base.token != n.token - 2 ||
+        first < 0 ||
+        end < first ||
+        last >= p.tokens.len ||
+        p.tokens[first].kind != T_VAR ||
+        p.tokens[end].kind != T_SEMI ||
+        p.tokens[base.token].kind != T_IDENT ||
+        p.tokens[last].kind != T_SEMI ||
+        !perf_flat_tokens(p, first, end) ||
+        !perf_layout_gap(p, end) ||
+        !perf_flat_tokens(p, base.token, last) { return false; }
+    perf_note(
+        p,
+        rows,
+        first,
+        "resize-zero",
+        "This declaration initializes an empty buffer. The adjacent resize checks for growth and writes the same length and region cursor. Keep the declaration alone.",
+        false,
+        last,
+        last,
+        end
+    );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: n.token,
+        fact: "zero resize immediately after an empty declaration",
         receiver: n.first,
         operations: 2
     };
@@ -526,16 +577,10 @@ fn perf_shrink(
         perf_same_place(p, p.nodes[step.previous].first, n.first) {
         return perf_repeat_reset(p, step, seen, rows);
     }
-    perf_note(
-        p,
-        rows,
-        at,
-        "resize-zero",
-        "The buffer is already empty. General resize still checks the requested size and branches on growth. Clear keeps the same empty length and cursor.",
-        false,
-        at,
-        at + 3
-    );
+    if perf_fresh_reset(p, step, rows) { return true; }
+    // A standalone spelling change is an explanation only. The cost
+    // screen withholds it even when the previous length is zero.
+    perf_note(p, rows, at, "resize-zero", "", true, -1, at + 3);
     rows[rows.len - 1].evidence = PerfEvidence {
         token: x.token,
         fact: "literal zero length",

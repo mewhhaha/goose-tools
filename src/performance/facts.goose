@@ -90,15 +90,20 @@ fn perf_note(
 
 // Calls name their specialization. Reject indirect calls, dispatch, default
 // arguments with synthetic sites, and same-spelled user functions.
-fn perf_call(p: const Program&, id: i64) -> bool {
+fn perf_direct_call(p: const Program&, id: i64) -> bool {
     if id < 0 { return false; }
     let n = p.nodes[id];
     return n.kind == N_CALL &&
         n.symbol >= 0 &&
         n.token >= 0 &&
-        n.first >= 0 &&
         n.third < 0 &&
         (n.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) == (F_CHECKED | F_REACHABLE);
+}
+
+// Rule matchers and formal-to-actual mapping require an argument.
+// The caller index also has to record helpers taking no arguments.
+fn perf_call(p: const Program&, id: i64) -> bool {
+    return perf_direct_call(p, id) && p.nodes[id].first >= 0;
 }
 
 fn perf_builtin(
@@ -136,6 +141,23 @@ fn perf_grow(p: const Program&, ty: i64) -> bool {
         !t.holds_linear &&
         t.element >= TYPE_BOOL &&
         t.element <= TYPE_F64;
+}
+
+fn perf_empty_declaration(p: const Program&, at: i64) -> bool {
+    let n = p.nodes[at];
+    if n.kind != N_VARIABLE ||
+        n.right < 0 ||
+        n.first >= 0 ||
+        !perf_grow(p, n.type_id) ||
+        (n.flags & (F_VAR | F_REFERENCE | F_LINEAR_MOVE | F_MULTI | F_SYNTHETIC | F_REUSABLE)) != F_VAR {
+        return false;
+    }
+    let init = p.nodes[n.right];
+    return init.kind == N_ARRAY &&
+        init.first < 0 &&
+        init.right < 0 &&
+        init.third < 0 &&
+        init.next < 0;
 }
 
 // The checker expresses implicit dereferences on field receivers with a

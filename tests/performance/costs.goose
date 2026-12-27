@@ -60,7 +60,12 @@ fn work(
     );
 }
 
+fn later(s: const u8[:], t: const u8[:]) {
+    print(find(s, t) == 0);
+}
+
 fn main() {
+    later("abcdefgh", "ef");
     work(
         "eight more bytes",
         "more",

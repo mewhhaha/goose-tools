@@ -56,7 +56,7 @@ def checked_prefix(path, src, witness, count):
 
 
 def manual_controls(src, replacements):
-    """Standalone negative controls for mixed hit rates. No CLI edit."""
+    """Standalone negative controls for withheld alternatives. No CLI edit."""
     options = []
     for old, new in replacements:
         assert src.count(old) == 1
@@ -100,6 +100,29 @@ def check(path, label, src, count, trap, *, witness=None, controls=()):
               "trap" if trap else "output", "WAT loops/selected calls", stats, after, flush=True)
 
 
+def check_runtime_controls(path):
+    # These five substitutions are semantically sound on this input.
+    # Lint still withholds them. The sixth changes a value on this input.
+    src = COSTS.with_name("runtime_controls.goose").read_bytes()
+    check(path, "runtime-cost-vetoes", src, 5, False, controls=[
+        (b"find(s, t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
+        (b"let b = hash(s);", "let b = a;"),
+        (b"position(s, q) == 0", "s.len > 0 && s[0] == q"),
+        (b"b[0] + ((b[1] as u16) << 8)", "b[0] | ((b[1] as u16) << 8)"),
+        (b"fresh.resize(0);", ""),
+    ])
+    old = b"let b = hash(key);"
+    assert src.count(old) == 1
+    for opt in ("-O0", "-O2"):
+        path.write_bytes(src)
+        before, _ = execute(path, opt)
+        path.write_bytes(src.replace(old, b"let b = a;"))
+        stale, _ = execute(path, opt)
+        assert before[0] == stale[0] == 0 and not before[2] and not stale[2]
+        assert before[1] != stale[1], (opt, before, stale)
+        print(opt, "overlapping-store control changed output as expected", flush=True)
+
+
 def check_enclosing_values(path):
     # All originals must compile. Compare with the real compiler on
     # a manual candidate even when the CLI declines to recommend it.
@@ -122,8 +145,21 @@ def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         path = Path(directory).resolve() / "case.goose"
         check_enclosing_values(path)
+        check_runtime_controls(path)
         for name, count in EDITS.items():
             check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
+        # Retain exact matches, early misses and a NUL in the original
+        # fixture even though those calls no longer pass the cost gate.
+        heads = COSTS.with_name("heads.goose").read_bytes()
+        prior = heads.split(b"fn main()")[0] + rb"""fn main() {
+    answer("ababa", "aba", 'x');
+    answer("baaaa", "a", 'x');
+    answer("abcde", "abcd", 'e');
+    answer("abcd\0b", "\0", 0);
+    answer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "aaaaaaaaaab", 'b');
+}
+"""
+        check(path, "heads-early", prior, EDITS["heads"], False, witness=heads)
         # Every pair of zero/one byte sequences through length four,
         # with both values and a third absent needle. Reuse the same
         # program and printed observations for all 31 * 31 * 3 cases.

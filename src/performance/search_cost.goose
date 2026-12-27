@@ -88,13 +88,67 @@ fn perf_size_on(
     return PerfSize {};
 }
 
+// The standard find tries every start in order. Even a long input
+// can return at zero. Witness one mismatching byte for each of the
+// first four starts, then protect the bytes actually used on both
+// sides against writes. A later unknown byte need not spoil the proof.
+fn perf_late_head(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    site: i64,
+    left: PerfRegion,
+    right: PerfRegion,
+    width: i64,
+    audit: PerfAudit&
+) -> bool {
+    var s = PerfSeed {};
+    var t = PerfSeed {};
+    audit.reason = "early-hit";
+    if width < 1 ||
+        width > 16 ||
+        !perf_seed(p, x, left, width + 3, s, audit.fuel) ||
+        !perf_seed(p, x, right, width, t, audit.fuel) { return false; }
+    var a = PerfRead { region: left, width: 0, seed: s.init };
+    var b = PerfRead { region: right, width: 0, seed: t.init };
+    for start in 4 {
+        var i = 0;
+        while i < width && s.bytes[start + i] == t.bytes[i] { i++; }
+        if i == width { return false; }
+        a.width = max(a.width, start + i + 1);
+        b.width = max(b.width, i + 1);
+    }
+    audit.reason = "unknown-effect";
+    return perf_read_unchanged(p, x, path, a, site, audit) &&
+        perf_read_unchanged(p, x, path, b, site, audit);
+}
+
+fn perf_search_owner(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    input: i64,
+    prefix: bool,
+    region: PerfRegion&,
+    size: PerfSize,
+    fuel: i64&
+) -> i64 {
+    // Even when a fixed-size slice gives its length locally, its bytes
+    // can still belong to a parameter of the caller.
+    if !prefix || size.owner >= 0 { return size.owner; }
+    region = perf_region(p, x, path, input, fuel);
+    if perf_base_parameter(p, region) {
+        return p.symbols[region.root].owner;
+    }
+    return -1;
+}
+
 struct PerfSearch {
     minimum: i64 = 9223372036854775807,
     maximum: i64 = 0,
     gap: i64 = 9223372036854775807,
     paths: i64 = 0,
-    blocker: i64 = -1,
-    fuel: i64 = 16384,
+    audit: PerfAudit = PerfAudit { reason: "needle-size" },
 }
 
 recursive fn perf_fits_on(
@@ -105,23 +159,27 @@ recursive fn perf_fits_on(
     prefix: bool,
     result: PerfSearch&
 ) -> bool {
-    if result.fuel <= 0 { return false; }
+    if result.audit.fuel <= 0 { return false; }
     let input = p.nodes[site].first;
     if input < 0 { return false; }
-    let s = perf_size_on(p, x, path, input, site, result.fuel);
-    let t = perf_size_on(p, x, path, p.nodes[input].next, site, result.fuel);
-    if s.owner >= 0 || t.owner >= 0 {
-        if path.count >= path.calls.len ||
-            s.owner >= 0 && t.owner >= 0 && s.owner != t.owner { return false; }
-        var edge = perf_incoming(p, x, max(s.owner, t.owner));
+    let s = perf_size_on(p, x, path, input, site, result.audit.fuel);
+    let t = perf_size_on(p, x, path, p.nodes[input].next, site, result.audit.fuel);
+    var left = PerfRegion {};
+    var right = PerfRegion {};
+    let a = perf_search_owner(p, x, path, input, prefix, left, s, result.audit.fuel);
+    let b = perf_search_owner(p, x, path, p.nodes[input].next, prefix, right, t, result.audit.fuel);
+    result.audit.reason = "needle-size";
+    if a >= 0 || b >= 0 {
+        if path.count >= path.calls.len || a >= 0 && b >= 0 && a != b { return false; }
+        var edge = perf_incoming(p, x, max(a, b));
         var followed = false;
-        while edge >= 0 && result.fuel > 0 {
-            result.fuel--;
+        while edge >= 0 && result.audit.fuel > 0 {
+            result.audit.fuel--;
             let call = x.callers[edge].id;
             if !perf_dead_arm(p, x, call) {
                 // A sibling argument may empty either buffer before its
                 // slice is taken, even when both actuals look like names.
-                if !perf_stable_arguments(p, x, call, result.fuel) ||
+                if !perf_stable_arguments(p, x, call, result.audit.fuel) ||
                     !perf_fits_on(p, x, perf_prepend(path, call), site, prefix, result) {
                     return false;
                 }
@@ -129,7 +187,10 @@ recursive fn perf_fits_on(
             }
             edge = x.callers[edge].next;
         }
-        return followed && result.fuel > 0;
+        return followed && result.audit.fuel > 0;
+    }
+    if path.count > 0 {
+        result.audit.blocker = p.nodes[path.calls[0]].token;
     }
     if s.span.high < s.span.low ||
         t.span.high < t.span.low ||
@@ -137,16 +198,22 @@ recursive fn perf_fits_on(
         t.span.high > s.span.low ||
         prefix &&
         t.span.high > 16 {
-        if path.count > 0 {
-            result.blocker = p.nodes[path.calls[0]].token;
-        }
         return false;
     }
+    if prefix {
+        result.audit.reason = "early-hit";
+        if s.span.low - t.span.high < 4 ||
+            !perf_late_head(p, x, path, site, left, right, t.span.low, result.audit) {
+            return false;
+        }
+    }
+    result.audit.blocker = -1;
+    result.audit.reason = "needle-size";
     result.minimum = min(result.minimum, t.span.low);
     result.maximum = max(result.maximum, t.span.high);
     result.gap = min(result.gap, s.span.low - t.span.high);
     result.paths++;
-    return result.fuel > 0;
+    return result.audit.fuel > 0;
 }
 
 fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
@@ -176,19 +243,29 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
         return false;
     }
     let prefix = row.rule == "prefix-test" || row.rule == "prefix-search";
+    if prefix {
+        row.evidence.metric = "excluded initial candidate positions";
+        row.evidence.threshold = 4;
+    }
     var result = PerfSearch {};
     if perf_fits_on(p, x, PerfPath {}, site, prefix, result) && result.paths > 0 {
-        row.evidence.metric = "input bytes beyond the needle";
-        row.evidence.minimum = result.gap;
+        if prefix {
+            row.evidence.minimum = 4;
+        } else {
+            row.evidence.metric = "input bytes beyond the needle";
+            row.evidence.minimum = result.gap;
+        }
         row.evidence.needle_min = result.minimum;
         row.evidence.needle_max = result.maximum;
         row.evidence.paths = result.paths;
         return true;
     }
-    row.evidence.blocker = result.blocker;
-    row.evidence.skipped = if result.fuel <= 0 { "analysis-limit" } else { "needle-size" };
+    perf_store_evidence(result.audit, row.evidence);
+    row.evidence.skipped = if result.audit.fuel <= 0 { "analysis-limit" } else {
+        result.audit.reason
+    };
     row.detail = if prefix {
-        "No recommendation. A prefix comparison can lose on an early exit or a long matching prefix. Require a fitting, nonempty needle of at most 16 bytes."
+        "No recommendation. A prefix comparison can lose on an early hit. Require a needle of 1–16 bytes and evidence that find must visit at least five positions on every call."
     } else {
         "No recommendation. An empty or oversized needle can exit without a byte scan. A nonempty fit was not established for every call."
     };

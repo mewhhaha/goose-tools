@@ -101,7 +101,12 @@ fn perf_context(p: const Program&, scopes: const Scopes&, walked: const bool[:],
                 (n.flags & (F_CHECKED | F_REACHABLE | F_SYNTHETIC)) == (F_CHECKED | F_REACHABLE);
             let sid = n.symbol;
             if (n.flags & F_CHECKED) != 0 && !perf_unused_owner(p, scopes, id) {
-                if n.scope < 0 || !perf_call(p, id) {
+                let f = p.symbols[sid].node;
+                let empty = n.first < 0 &&
+                    f >= 0 &&
+                    p.nodes[f].kind == N_FUNCTION &&
+                    p.nodes[f].first < 0;
+                if n.scope < 0 || !perf_direct_call(p, id) || n.first < 0 && !empty {
                     x.open[sid] = true;
                 } else {
                     let head = x.heads[sid];

@@ -39,7 +39,7 @@ VETOES = {
     "short-copy": ("offset-append", "indexed-append", "push-loop"),
     "short-fill": ("multiple-fills", "fill-loop", "bulk-push"),
     "short-conversion": ("indexed-conversion", "convert-push"),
-    "early-hit": ("first-byte-search",),
+    "early-hit": ("first-byte-search", "prefix-search"),
     "possible-overlap": ("resize-tail-copy",),
 }
 

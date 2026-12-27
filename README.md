@@ -134,7 +134,8 @@ After type and lifetime checking, 30 rules can warn about repeated work and supp
 with a source `range` and `newText`. Each rule has a [safety argument](PERFORMANCE.md) and
 the linter can withhold an otherwise legal change on cost grounds. For example, a short loop
 can run faster than setting up a bulk copy. A wide load can stall behind a narrow store
-through a different view of the same bytes. Check the effect on your actual workload.
+through a different view of the same bytes. Even when two queries read identical
+bytes, sharing a result can slow down later divisions. Check the effect on your actual workload.
 `python3 -B tests/performance/measure.py wide-byte-load --rounds 32 --json` compares
 the CLI edits with the originals and shows counterexamples that lint leaves alone.
 See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
@@ -146,6 +147,7 @@ Add `--advice` to see the same checks for optional suggestions. Unrecognized or 
 patterns can be silent in both modes.
 
 ```sh
+bin/goose-tools lint --explain-skipped --performance-only tests/performance/runtime_controls.goose
 bin/goose-tools lint --explain-skipped --performance-only tests/performance/shrink.goose
 bin/goose-tools lint --json tests/performance/disjoint.goose
 ```

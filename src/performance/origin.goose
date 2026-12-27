@@ -276,3 +276,68 @@ fn perf_byte_hazard(
         p.nodes[loop_node.first].symbol != read.axis ||
         write.offset > read.offset;
 }
+
+// Distinct inline arrays can have matching offsets within a page.
+// Root components, descriptors and packed storage do not supply a
+// usable displacement between their backing arrays.
+fn perf_inline_base(p: const Program&, r: PerfRegion) -> i64 {
+    if r.root < 0 || r.field < 0 { return -1; }
+    let n = p.nodes[r.field];
+    if n.kind != N_FIELD ||
+        n.integer < 0 ||
+        n.integer > 2147483647 ||
+        n.type_id < 0 ||
+        n.symbol < 0 { return -1; }
+    let owner = p.symbols[n.symbol].owner;
+    let base = p.symbols[r.root].type_id;
+    if owner < 0 ||
+        base < 0 ||
+        p.types[base].declaration != owner ||
+        p.nodes[owner].kind != N_STRUCT ||
+        (p.nodes[owner].flags & F_ROOT) != 0 { return -1; }
+    let t = p.types[n.type_id];
+    if t.kind != TY_ARRAY ||
+        t.array_kind != A_FIXED ||
+        t.element != TYPE_U8 ||
+        t.storage != 0 ||
+        t.size != t.count { return -1; }
+    return n.integer;
+}
+
+// A cost veto only, after proving byte separation. Absolute addresses
+// are unnecessary for asking if two offsets *within one owner* can
+// agree modulo 4096. Use a constant delta for a shared induction index,
+// including the immediately preceding iteration. Do not invent a
+// collision thousands of iterations ago by crossing independent ranges.
+fn perf_page_hazard(
+    p: const Program&,
+    read: PerfRegion,
+    width: i64,
+    write: PerfRegion,
+    carried: i64,
+    read_base: i64&,
+    write_base: i64&
+) -> bool {
+    if read.root < 0 || write.root != read.root ||
+        read.axis == -2 || write.axis == -2 { return false; }
+    if read.field != write.field {
+        read_base = perf_inline_base(p, read);
+        write_base = perf_inline_base(p, write);
+        if read_base < 0 || write_base < 0 { return false; }
+    }
+    let gap = write_base - read_base;
+    if read.axis == write.axis {
+        var delta = gap + write.offset - read.offset;
+        if carried >= 0 && read.axis >= 0 {
+            let loop_node = p.nodes[carried];
+            if loop_node.kind == N_FOR &&
+                loop_node.first >= 0 &&
+                p.nodes[loop_node.first].symbol == read.axis { delta--; }
+        }
+        return (delta & 4095) < width;
+    }
+    let low = gap + write.low - read.high;
+    let high = gap + write.high - read.low;
+    let residue = low & 4095;
+    return residue < width || high - low >= 4096 - residue;
+}

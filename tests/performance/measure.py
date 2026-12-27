@@ -420,6 +420,26 @@ fn main() {
     "wide-byte-load/mask": load_word(256),
     "wide-byte-load/field-mask": load_consumer(False),
     "wide-byte-load/field-divide": load_consumer(True),
+    "wide-byte-load/page-offset": ("""
+fn word(b: const u8[:]) -> u16 {
+    if b.len < 2 { return 0; }
+    return b[0] + ((b[1] as u16) << 8);
+}
+fn put(z: u8[:], v: u8) { z[0] = v; }
+fn main() {
+    var b: u8[>..] = [];
+    b.resize(16384,17);
+    let tail = b[8191..];
+    var total = 0;
+    for i in 2097152 {
+        put(tail, i as! u8);
+        let x = word(b[4095..]);
+        total += (x & 255) as! i64;
+        total += tail[0];
+    }
+    print(total);
+}
+""", "b[0] + ((b[1] as u16) << 8)", "b[0] | ((b[1] as u16) << 8)"),
     "wide-byte-load/view-overlap": load_through_view(1),
     "wide-byte-load/view-adjacent": load_through_view(5),
     "reuse-membership/early": early_match(),
@@ -452,6 +472,24 @@ fn main(){
     "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
     "duplicate-comparison": query("compare(s,t)", "compare(s,t)", "a + b*3", "a"),
     "duplicate-membership": query("contains(s,q)", "contains(s,q)", BOTH, "a"),
+    "duplicate-membership/selected-remainder": ("""
+import std;
+fn call(s: const u8[:], q: u8) -> i64 {
+    let a = contains(s,q);
+    let b = contains(s,q);
+    return (if a {127}else{105})%257 + (if b {127}else{105})%241;
+}
+fn main() {
+    var s: u8[>..] = [];
+    s.resize(16,97);
+    var total = 0;
+    for i in 1048576 {
+        s[0] = (97 + (i&1)) as! u8;
+        total += call(s,97);
+    }
+    print(total);
+}
+""", "b = contains(s,q)", "b = a"),
     "reuse-membership": query("position(s,q)", "contains(s,q)", HIT, "a >= 0"),
     "reuse-prefix": query("find(s,t)", "starts_with(s,t)", HIT, "a == 0"),
     "reuse-suffix": query("rfind(s,t)", "ends_with(s,t)", HIT, "a >= 0 && a + t.len == s.len", suffix=True),
@@ -522,13 +560,12 @@ fn main() {
 fn main() {
     var total = 0;
     for i in 2097152 {
-        var a: u8[>..] = [];
-        a.resize(0);
+        var a: u8[>..] = []; a.resize(0);
         total += a.len + i;
     }
     print(total);
 }
-""", "resize(0)", "clear()"),
+""", "var a: u8[>..] = []; a.resize(0);", "var a: u8[>..] = [];"),
     "resize-zero/nonempty": tail(False, "resize(0)", "clear()"),
     "shift-right": right_shift(131072, 64, "n * 3"),
     "shift-right/short": right_shift(33, 262144, "31 - n%4"),
@@ -631,12 +668,62 @@ fn main() {
     data[262143] = 98;
     var total = 0;
     for i in 96 {
+        data[4] = (i%3+97) as! u8;
+        if match_at_start(data,"ba") { total += i; }
+    }
+    print(total);
+}
+""", "find(s,t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
+    "prefix-test/unknown": ("""
+import std;
+fn match_at_start(s: const u8[:], t: const u8[:]) -> bool {
+    return find(s,t) == 0;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(262144,97);
+    data[262143] = 98;
+    var total = 0;
+    for i in 96 {
         data[1] = (i%3+97) as! u8;
         if match_at_start(data,"ab") { total += i; }
     }
     print(total);
 }
 """, "find(s,t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
+    "prefix-test/early": ("""
+import std;
+fn match_at_start(s: const u8[:], t: const u8[:]) -> bool {
+    return find(s,t) == 0;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(17,97);
+    var tag: u8[>..] = [];
+    tag.resize(16,97);
+    var total = 0;
+    for i in 1048576 {
+        data[16] = (i%3+97) as! u8;
+        if match_at_start(data,tag) { total += i; }
+    }
+    print(total);
+}
+""", "find(s,t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
+    "duplicate-hash/tiny-remainder": ("""
+import std;
+fn trial(a: const u8[:]) -> u64 {
+    let x = hash(a);
+    let y = hash(a);
+    return x%257 + y%257;
+}
+fn main() {
+    var a: u8[>..] = [];
+    a.resize(1,97);
+    var total: u64 = 0;
+    for i in 1048576 { total += trial(a); }
+    print(total);
+}
+""", "y = hash(a)", "y = x"),
     "bounded-fill": ("""
 fn main() {
     var data: u8[..4096] = [];
@@ -947,6 +1034,10 @@ fn main() {
 # Keep measured counterexamples in the same runner. These alternatives
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
+    "resize-zero/fresh",
+    "duplicate-membership/selected-remainder",
+    "wide-byte-load/page-offset",
+    "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "reuse-membership/early",
     "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",

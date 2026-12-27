@@ -22,7 +22,7 @@ Profile a representative input before adopting an alternative.
 Every performance finding has an `evidence` object. Its `range` points to a supporting token in the
 same file. The `fact` explains its role. For example, a second sort points back to the first sort.
 A saved copy used only for its length points forward to `len`. The two ranges can overlap, as
-when a zero inside `resize(0)` explains the replacement. If the checker cannot tie the evidence
+when an adjacent `resize(0)` explains the replacement. If the checker cannot tie the evidence
 to that source, the linter withholds the finding and edit. Compiler messages are independent.
 
 Simple paths can supply `receiver` and `input`. For example, on
@@ -61,6 +61,23 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
 - `needleBytesMin` and `needleBytesMax` bound the substring. The pass pairs each needle with
   the haystack at the same call before combining the results across callers.
 
+Try `bin/goose-tools lint --performance-only --explain-skipped tests/performance/runtime_controls.goose`.
+The [six examples](tests/performance/runtime_controls.goose) exit with status 0 and produce
+no patch. Each explains a different reason to leave the code alone.
+
+| Reason | Evidence in this example |
+| --- | --- |
+| **early-hit** | `find` returns immediately at offset zero. |
+| **division-chain** | Sharing a three-byte hash gives two remainders a common dependency. |
+| **overlapping-store** | A store to byte 28 changes a key spanning bytes 0 through 31. |
+| **unused-result** | One invocation prints the result and another discards it. |
+| **page-offset** | An earlier byte write and a disjoint two-byte load start 4096 bytes apart. |
+| **repeated-setup** | Every iteration creates a new buffer before resetting it. |
+
+The differential test deliberately forces the stale hash in a scratch copy and requires
+different output. It also checks that the other five manual changes preserve this fixture's
+output. A cost veto need not indicate a semantic error.
+
 For example, the second `hash` in [disjoint.goose](tests/performance/disjoint.goose)
 can reuse the first result. The reads cover bytes 2 through 26. The two stores are at 1
 and 27, including a store through `buf[1..]`. Changing either index to 5 would invalidate
@@ -97,11 +114,11 @@ print(a, b, buf);
 | `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. |
 | `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
 | `first-byte-test` | Byte `position` is compared to zero and the first four bytes exclude the needle | Guard the empty slice and compare one byte. |
-| `prefix-test` | A byte `find` result is compared with zero for a fitting needle of 1–16 bytes. | Guard length and the first byte before comparing the prefix. |
+| `prefix-test` | A byte `find` tests offset zero with a 1–16 byte needle and must try at least five starts. | Guard length and the first byte before comparing the prefix. |
 | `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. |
 | `remove-once` | A known integer key is probed for membership and removed on a hit. | Drop the membership guard. |
 | `remove-loop` | Membership controls at least four integer key removals with a unit step. | Break on a failed remove. |
-| `resize-zero` | An already empty scalar buffer resizes to literal zero, with no fill. | Use `clear()` or keep the preceding `clear()` and remove the duplicate reset. |
+| `resize-zero` | A zero resize directly follows a clear or an empty declaration outside repeated setup. | Keep the first statement and remove the redundant reset. |
 | `guarded-pop` | At least four adjacent scalar removals fit the same buffer. | Combine the run into one `pop_n`. |
 | `counted-pop` | A counted loop discards at least four scalar pops with enough elements available. | Rewind once, retaining the zero-trip behavior. |
 | `drain-loop` | A nonempty test guards only a discarded scalar pop with at least four elements to drain. | Keep one nonempty test and clear once. |
@@ -138,9 +155,12 @@ for performance results without unrelated compiler warnings.
    check rejects discarded names, inline slices and interior comments. The pass looks back
    at most eight statements. Shadowing, branching, arbitrary calls and unknown writes stop it.
    Both results need a live use. Follow scalar copies, single local stores and simple by-value
-   parameters. Match each return to the call that supplied the value. An unrelated invocation
-   cannot rescue a discarded result. Apply the same check to the result of a standalone
-   prefix or first-byte test. A local use can still disappear during optimization.
+   parameters. Match each return to the call that supplied the value. When a helper
+   returns the result, require a use at every traced live call. One caller printing
+   the result cannot rescue another caller discarding it. Follow the selected value
+   of a conditional expression and ignore empty statement branches. Apply the same
+   test to standalone prefix and first-byte checks. This is a necessary use check.
+   Optimization can still remove a local use.
 2. **Effects and ownership.** The library source must equal the pinned file byte for byte. The checker’s
    mutation summaries and linear-effect lists veto candidates. An empty summary alone cannot prove
    purity. The pass also inspects the actual specialized helper graph and restricts it to the pinned
@@ -190,8 +210,20 @@ The **cost checks** for these proofs are separate.
   what a search will read. The separate wide-load check still requires a bulk
   initializer to avoid a stall behind individual byte stores.
 - Require a nonempty fitting needle for prefix, suffix, prefix predicate and search-hit
-  reuse. For the direct prefix replacement, also require at most 16 bytes. The general
-  expression still handles empty and oversized needles correctly.
+  reuse. For a standalone prefix test or observation, require a 1–16 byte needle,
+  room for five candidate starts and a mismatch at each of the first four starts.
+  For example, `find("aaaaab", "ab")` fails on the second byte at starts 0 through 3.
+  Even a very long input starting with `"ab"` can finish at zero. Inspect at most
+  19 decoded bytes and protect the required portion of **both** inputs against writes
+  through aliases, helper calls and previous iterations. Keep the general expression's
+  guards for empty and oversized needles.
+- Follow both results in a pair through their scalar consumers, including a boolean
+  selecting a number, direct returns and simple stores. A divide or remainder can
+  make two independent queries faster than sharing one result. Withhold the edit on an
+  expensive or unresolved dependency. The exception is a byte hash of at least 25 bytes
+  on every checked call. It takes the longer `hash_lanes` path. This is a measured
+  reporting threshold, not a proof of speed. A positive power-of-two literal that the
+  direct backend reduces to a mask or unsigned shift does not count as a divide.
 - Across stores, support duplicate queries and reversed comparisons on at least four bytes
   per slice. The byte hash must take its longer `hash_lanes` path, above 24 bytes. A secondary
   substring must fit. Other pairs across stores lack measurements and get no replacement.
@@ -232,10 +264,15 @@ There is no capacity change or element destructor in the permitted scalar layout
 resolve to array member builtins, which have priority over same-named functions in goosew.
 
 - `resize-zero` accepts literal zero with no fill. Even a discarded fill expression could
-  have effects. Require an already empty receiver because measurements on nonempty resets
-  went both ways. In `a.clear(); a.resize(0);` keep the first statement instead of clearing
-  twice. Require the same checked receiver, simple statements and whitespace alone between
+  have effects. Replacing a resize with a clear had mixed timings even for a known
+  empty buffer. Remove the second statement only in `a.clear(); a.resize(0);` or
+  `var a: u8[>..] = []; a.resize(0);` and their supported scalar variants.
+  The first statement already establishes zero length and the base cursor.
+  Require the same checked receiver, simple statements and whitespace alone between
   them. Preserve every line ending, including CRLF. Comments between the two block fusion.
+  Resolve the owner through direct calls, then check where the program creates it.
+  Withhold the edit if creation itself can repeat in a loop. A helper can still
+  reset a preexisting buffer on each iteration.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
   `resize(a.len - k)` calls on one receiver. Each count is a positive literal. The sum
   must fit at entry, proving every prefix fits, with no intervening observation of the
@@ -497,10 +534,19 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   Earlier offsets, separate storage and disjoint checked fields can pass. A table of
   descriptors, a dynamic list of individual byte stores, an opaque call or a possible
   overlap blocks the edit.
+- Even disjoint accesses can have matching offsets within 4 KiB pages. In the measured
+  x86-64 workload, widening a two-byte read at 4095 after a byte store at 8191 lost
+  time. The `page-offset` veto checks for overlap modulo 4096 in the same owner.
+  It can use checked inline field offsets and a shared induction index, including
+  the immediately preceding iteration. It makes no prediction about separately
+  allocated arrays, exact physical addresses or the cause of a CPU stall.
+  This veto applies only to load widening. It never invalidates a disjointness proof.
 - Check what uses the loaded word. An integer divide or remainder can conceal a load saving
   or reverse it. Follow the word through scalar computations, assignments, direct calls,
   returns, simple fields, fixed arrays, lookup results and loop-carried values. A word
-  used as an index can feed another divide via the selected element. A read of an unrelated
+  used as an index can feed another divide via the selected element. A word can
+  also choose a slice base, a length or a conditional result. Follow immutable
+  view copies and simple by-value view parameters. A read of an unrelated
   field or a different constant cell is irrelevant. An earlier read can only establish a
   use across iterations of a supported loop when the slot outlives the loop. Unknown
   aliases can veto a change but cannot justify a live use.
@@ -623,7 +669,7 @@ snapshot, result lifetimes, empty-input traps, order of input evaluation and all
 
 | Rule | Evidence and alternative to measure |
 | --- | --- |
-| `prefix-search` | A forward subsequence search is compared with zero. Consider `starts_with`, preserving empty needles. |
+| `prefix-search` | A forward subsequence search must try at least five positions. Measure a guarded prefix test, preserving empty needles. |
 | `first-byte-search` | A byte position is compared with zero. Check for nonempty input and compare element zero. |
 | `split-first` | All fields are stored to read the first. Consider the first result of `split_once`. |
 | `split-count` | All fields are stored to count them. Consider `each_split`, retaining empty fields. |
@@ -781,7 +827,11 @@ For the excluded store-before-read order, use
 compares a manual change with the original on the same input. Both must be lint-clean.
 Try `wide-byte-load/field-mask` and `wide-byte-load/field-divide` to move a costly
 operation between two callers of one helper. `reuse-suffix/too-long` and
-`reuse-byte-test/early` isolate the cheap exit paths. `guarded-pop/rare` checks a
+`reuse-byte-test/early` isolate the cheap exit paths. `prefix-test/early` compares a
+successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
+away. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
+exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
+`guarded-pop/rare` checks a
 removal branch that succeeds once in 32 iterations. Compare `byte-pushes/pair` at
 both optimization levels. `dictionary-seen/hits` and `dictionary-insert-missing/hits`
 time an all-hit table at the growth boundary. Those last two timing samples compare
