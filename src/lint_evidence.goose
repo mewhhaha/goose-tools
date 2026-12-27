@@ -217,6 +217,8 @@ fn lint_evidence(
                 format(out, ", ", e.maximum, " ", e.metric);
             } else if e.maximum >= 0 {
                 format(out, ", between ", e.minimum, " and ", e.maximum, " ", e.metric);
+            } else if e.ceiling >= 0 {
+                format(out, ", unknown upper bound on ", e.metric);
             } else if e.minimum >= 0 {
                 format(out, ", at least ", e.minimum, " ", e.metric);
             } else {

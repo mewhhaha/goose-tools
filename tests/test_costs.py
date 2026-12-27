@@ -340,6 +340,8 @@ class Costs(unittest.TestCase):
             ("duplicate-hash","overlapping-store"),
             ("first-byte-test","unused-result"),
             ("reuse-suffix","search-window"),
+            ("reuse-prefix","repeated-input"),
+            ("repeat-trim","trim-window"),
             ("wide-byte-load","page-offset"),
             ("resize-zero","repeated-setup"),
         ])
@@ -349,6 +351,88 @@ class Costs(unittest.TestCase):
         self.assertIn("page-offset", details)
         self.assertIn("between 1 and 103 candidate starts", details)
         self.assertEqual(self.path.read_text(), src)
+
+    def test_trim_bounds(self):
+        for label, func, argument, maximum in [
+            ("empty", "trim", "", 0),
+            ("language-trim", "trim", r"\t\nok\x0b\x0c", 4),
+            ("ended", "trim_end", "      long x", 0),
+            ("started", "trim_start", "x            ", 0),
+            ("both", "trim", "   text ", 4),
+            ("nul", "trim", r"  \0      \0  ", 4),
+            ("high", "trim", r"  \x80               \xff ", 3),
+            ("no-space", "trim", "x"*254, 0),
+            ("dominates", "trim", " "*1023, 1023),
+            ("both-exceed", "trim", "   x  ", 5),
+            ("ends", "trim_end", " "*9, 9),
+            ("front", "trim_start", r"\x0c\x0b\n\r\tZ", 6),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn cut(s:const u8[:])->i64{
+    let t=ACTION(ACTION(s));return t.len;
+}
+fn main(){print(cut("ARG"));}
+""".replace("ACTION",func).replace("ARG",argument)
+                row = self.verify(source, "repeat-trim", maximum <= 4, "trim-window")
+                e = row["evidence"]
+                self.assertEqual(e["minimum"], 0)
+                self.assertEqual(e["maximum"], maximum)
+                self.assertEqual(e["ceiling"], 4)
+                self.assertEqual(e["checkedPaths"], 1)
+                self.assertEqual(e["metric"], "whitespace bytes removed by the inner trim")
+                if maximum > 4:
+                    self.assertIn("blocker", e)
+
+    def test_trim_stop_byte(self):
+        for label, body, allow, maximum in [
+            ("none", "print(run(a));", True, 0),
+            ("front", "a[0]=32;print(run(a));", True, 1),
+            ("both", "a[0]=32;a[63]=32;print(run(a));", True, 2),
+            ("middle", "a[33]=32;print(run(a));", True, 0),
+            ("chain", "let b=a[3..];b[0]=32;b[1]=9;print(run(b));", True, 2),
+            ("right", "a[63]=32;a[62]=32;a[61]=32;print(run(a));", True, 3),
+            ("helper", "touch(a);print(run(a));", True, 1),
+            ("short", "let b=a[..4];for &x in b{x=32;}print(run(b));", True, 4),
+            ("hidden", "let p=a[..];dirty(p);print(run(a));", False, 64),
+            ("later", "print(run(a));dirty(a);", True, 0),
+            ("earlier", "dirty(a);print(run(a));", False, 64),
+            ("back", "for i in 12{print(run(a));dirty(a);}", False, 64),
+            ("dead", "if false{dirty(a);}print(run(a));", True, 0),
+            ("slice", "dirty(a);print(run(a[5..]));", True, 0),
+            ("literal", 'print(run(a));print(run("          "));', False, 10),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn cut(s:const u8[:])->i64{let t=trim_start(trim(s));return t.len;}
+fn run(v:const u8[:])->i64{return cut(v);}
+fn touch(s:u8[:]){s[0]=32;}
+fn dirty(s:u8[:]){s[0]=32;s[1]=32;s[2]=32;s[3]=32;s[4]=32;}
+fn main(){var a:u8[>..]=[];a.resize(64,97);BODY}""".replace("BODY",body)
+                row = self.verify(source,"repeat-trim",allow,"trim-window")
+                self.assertEqual(row["evidence"]["maximum"], maximum)
+                if label == "back":
+                    self.assertTrue(row["evidence"]["backEdge"])
+                    self.assertEqual(row["evidence"]["readBytes"], {"start": 0, "end": 1})
+
+    def test_trim_view_result(self):
+        for label, use, take in [
+            ("discard", "", False),
+            ("descriptor", "let tmp=t;", False),
+            ("length", "let tmp=t.len;", False),
+            ("output", "print(t);", True),
+            ("direct", "print(t.len);", True),
+            ("copy", "let tmp=t;print(tmp.len);", True),
+            ("slice", "let tmp=t[..];print(tmp.len);", True),
+            ("consumer", "print(size(t));", True),
+            ("argument", "let tmp=size(t);", False),
+        ]:
+            with self.subTest(case=label):
+                src = """import std;
+fn size(s:const u8[:])->i64{return s.len;}
+fn cut(s:const u8[:]){let t=trim_end(trim(s));USE}
+fn main(){cut("word");}""".replace("USE",use)
+                self.verify(src,"repeat-trim",take,"unused-result")
 
     def test_reset_owner_lifetime(self):
         for label, body, take in [
@@ -1775,6 +1859,68 @@ fn main(){
                         pos = evidence["blocker"]["range"]["start"]
                         self.assertEqual(pos["line"], 7)
                         self.assertEqual(pos["character"], 1+inputs.rindex("run("))
+
+    def test_literal_search_in_a_loop(self):
+        for label, top, helper, allow in [
+            ("single", "run();", "CALL", True),
+            ("two", "run();run();", "CALL", True),
+            ("inner", "run();", "for i in 12{CALL}", False),
+            ("outer", "for i in 12{run();}", "CALL", False),
+            ("while", "var i=0;while i<12{run();i++;}", "CALL", False),
+            ("loop", "loop{run();break;}", "CALL", False),
+            ("mixed", "run();for i in 12{run();}", "CALL", False),
+            ("dead", "run();if false{for i in 12{run();}}", "CALL", True),
+            ("alias", "for i in 12{run();}", 'let s="abcda";pass(s,"d");', False),
+            ("in-pair", "run();", "CALL", False),
+            ("in-pass", "run();", "CALL", False),
+            ("other", "run();for i in 12{data[0]=i as! u8;pass(data[..5],data[3..4]);}", "CALL", True),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn pair(s:const u8[:],t:const u8[:]){
+    let a=rfind(s,t);let b=ends_with(s,t);print(a,b);
+}
+fn pass(x:const u8[:],y:const u8[:]){pair(x,y);}
+fn run(){BODY}
+fn main(){var data:u8[>..]=[];data.resize(5,97);TOP}"""
+                if label == "in-pair":
+                    source = source.replace("let a", "for i in 12{let a").replace("print(a,b);","print(a,b);}")
+                if label == "in-pass":
+                    source = source.replace("pair(x,y);", "for i in 12{pair(x,y);}")
+                source = source.replace("TOP", top).replace("BODY", helper.replace("CALL",'pass("abcda","d");'))
+                row = self.verify(source, "reuse-suffix", allow, "repeated-input")
+                self.assertEqual(row["evidence"]["maximum"], 2)
+                if not allow:
+                    self.assertIn("blocker", row["evidence"])
+
+    def test_search_repetition_location(self):
+        module = self.path.with_name("probe.goose")
+        module.write_text("""import std;
+fn prefix(s:const u8[:],t:const u8[:]){
+    let a=find(s,t);let b=starts_with(s,t);print(a,b);
+}
+""")
+        prefix = "    /* π 🪿 */ "
+        source = ('import probe;\r\nfn main(){\r\n    prefix("aa","a");\r\n'
+                  + prefix + 'for i in 12{prefix("xayyy","a");}\r\n}\r\n')
+        row = self.verify(source, "reuse-prefix", False, "repeated-input")
+        proof = row["evidence"]
+        col = len(prefix.encode())
+        self.assertEqual(row["path"], str(module))
+        self.assertEqual(proof["checkedPaths"], 2)
+        self.assertEqual(proof["blocker"], {
+            "path": str(self.path),
+            "range": {"start":{"line":3,"character":col}, "end":{"line":3,"character":col+3}},
+        })
+        status, text, err = lint("--performance-only", "--explain-skipped", "--sarif", self.path)
+        self.assertEqual((status, err), (0, ""))
+        result, = json.loads(text)["runs"][0]["results"]
+        self.assertNotIn("fixes", result)
+        blocker = result["relatedLocations"][1]
+        self.assertEqual(blocker["message"]["text"], "repeated-input")
+        where = blocker["physicalLocation"]
+        self.assertEqual(where["artifactLocation"]["uri"], self.path.as_uri())
+        self.assertEqual(where["region"]["startColumn"], 1 + len(prefix.encode("utf-16-le"))//2)
 
     def test_search_window_location(self):
         module = self.path.with_name("probe.goose")

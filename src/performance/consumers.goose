@@ -72,7 +72,7 @@ fn perf_branch_body(p: const Program&, n: Node) -> bool {
 // either can still affect an expensive consumer through a copy of the
 // descriptor. Follow by-value immutable bindings only. This does not
 // assert that the backing data is immutable or disjoint.
-fn perf_view_consumer(p: const Program&, symbol: i64) -> bool {
+fn perf_view_consumer(p: const Program&, symbol: i64, query: bool = false) -> bool {
     let s = p.symbols[symbol];
     if s.type_id < 0 || s.node < 0 || (s.flags & ~S_PARAMETER) != 0 { return false; }
     let ty = p.types[s.type_id];
@@ -92,7 +92,8 @@ fn perf_view_consumer(p: const Program&, symbol: i64) -> bool {
     }
     if d.kind != N_VARIABLE || d.first >= 0 || d.right < 0 { return false; }
     let init = p.nodes[d.right];
-    return init.next < 0 && (init.kind == N_SLICE || init.kind == N_NAME);
+    return init.next < 0 &&
+        (init.kind == N_SLICE || init.kind == N_NAME || query && init.kind == N_CALL);
 }
 
 // Each pending node is a value whose next use matters. Stop at an

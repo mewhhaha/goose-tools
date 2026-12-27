@@ -124,14 +124,16 @@ def check_composed(path):
 
 
 def check_runtime_controls(path):
-    # Six manual changes keep the output on this input. Lint withholds
-    # all six. Sharing the remaining hash would change a printed value.
+    # Eight manual changes keep the output on this input. Lint withholds
+    # all eight. Sharing the remaining hash would change a printed value.
     src = COSTS.with_name("runtime_controls.goose").read_bytes()
-    check(path, "runtime-cost-vetoes", src, 6, False, controls=[
+    check(path, "runtime-cost-vetoes", src, 8, False, controls=[
         (b"find(s, t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
         (b"let b = hash(s);", "let b = a;"),
         (b"position(s, q) == 0", "s.len > 0 && s[0] == q"),
         (b"ends_with(s, t)", "a >= 0 && a + t.len == s.len"),
+        (b"starts_with(s, t)", "a == 0"),
+        (b"trim_end(trim_end(s))", "trim_end(s)"),
         (b"b[0] + ((b[1] as u16) << 8)", "b[0] | ((b[1] as u16) << 8)"),
         (b"fresh.resize(0);", ""),
     ])
@@ -427,17 +429,24 @@ fn main(){trial(true);trial(false);}
             (b"if d.contains(k) { let _o = d.remove(k); }", "d.remove(k);"),
             (b"if d.contains(k) { d.remove(k); }", "{ d.remove(k); }"),
         ])
-        check(path, "trim-views", br"""
+        trims = br"""
 import std;
 fn trial(s:const u8[:]) {
     print(trim(trim(s)),trim_start(trim(s)),trim_end(trim(s)),
           trim_start(trim_start(s)),trim_end(trim_end(s)));
 }
-fn main(){
+"""
+        short = trims + br"""fn main(){
+    trial("");trial(" ");trial("a");trial("\0");trial("x \t \r");
+    trial("\r\t\n ");trial("\x80 \xff");trial("  a\0b  ");
+}
+"""
+        check(path, "trim-views", short, 5, False)
+        check(path, "trim-views/long", trims + br"""fn main(){
     trial("");trial(" ");trial("a");trial("\0");trial("x \t \r");
     trial("\r\t\n \x0b\x0c");trial("\x80 \xff");trial("   a\0b  ");
 }
-""", 5, False)
+""", 5, False, witness=short)
         check(path, "failed-read", b"""
 fn top(a:i64[>..]&) {
     let v=a[3];

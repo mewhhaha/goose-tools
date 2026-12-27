@@ -517,6 +517,21 @@ fn main() {
     print(total);
 }
 """, "trim_start(trim(s))", "trim(s)"),
+    "repeat-trim/whitespace": ("""
+import std;
+fn cut(s:const u8[:])->i64{
+    let v=trim_end(trim_end(s));
+    return v.len;
+}
+fn main(){
+    var data:u8[>..]=[];data.resize(9,32);
+    var total=0;
+    for it in 786432 {
+        total+=cut(data)+it;
+    }
+    print(total);
+}
+""", "trim_end(trim_end(s))", "trim_end(s)"),
     "guarded-pop": ("""
 fn release(data: u8[>..]&) {
     if data.len >= 4 { data.resize(data.len - 1); data.pop(); data.pop(); data.pop(); }
@@ -936,6 +951,23 @@ fn main() {
 }
 """, "let hit = position(s, q) == 0;", "let hit = s.len > 0 && s[0] == q;"),
     # A hit at one end need not be cheap to find from the other.
+    "reuse-suffix/literal": ("""
+import std;
+fn pair(s:const u8[:],t:const u8[:])->i64{
+    let a=rfind(s,t);
+    let b=ends_with(s,t);
+    return a+(if b {3}else{0});
+}
+fn main(){
+    var buf:u8[>..]=[];buf.resize(122,97);
+    var pat:u8[>..]=[];pat.resize(1,97);
+    var total=0;
+    for it in 393216{
+        total+=pair("TEXT","b");
+    }
+    print(total);
+}
+""".replace("TEXT", "a" * 111 + "ba"), "let b=ends_with(s,t);", "let b=a >= 0 && a + t.len == s.len;"),
     "reuse-suffix/overlap": ("""
 import std;
 fn widen(value: u8) -> i64 { return value; }
@@ -1094,7 +1126,7 @@ fn main() {
 # Keep measured counterexamples in the same runner. These alternatives
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
-    "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
+    "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh",
     "duplicate-membership/selected-remainder",
     "wide-byte-load/page-offset",

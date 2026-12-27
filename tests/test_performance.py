@@ -158,7 +158,11 @@ class Performance(unittest.TestCase):
         self.assertEqual([(t, prev, f["receiver"], f["input"]) for t, prev, f in copies],
                          [("copy_from", False, "b.data", "src")])
         inner, = evidence("costs", 1, "repeat-trim")
-        self.assertEqual(inner, ("trim", False, {"input": "s", "fact": "inner trim covers this boundary"}))
+        self.assertEqual(inner, ("trim", False, {
+            "input": "s", "fact": "inner trim covers this boundary", "checkedPaths": 6,
+            "metric": "whitespace bytes removed by the inner trim",
+            "minimum": 0, "maximum": 3, "ceiling": 4,
+        }))
 
     def test_gain_check_requires_both_metrics_and_orders(self):
         # Only deterministic synthetic samples belong in the unit suite.

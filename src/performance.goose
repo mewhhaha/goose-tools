@@ -122,7 +122,8 @@ fn perf_trim(
     rows[rows.len - 1].evidence = PerfEvidence {
         token: p.nodes[n.first].token,
         fact: "inner trim covers this boundary",
-        input: p.nodes[n.first].first
+        input: p.nodes[n.first].first,
+        query: id
     };
 }
 

@@ -30,6 +30,17 @@ fn suffix(s: const u8[:], t: const u8[:]) {
     print(a, b);
 }
 
+fn repeated(s: const u8[:], t: const u8[:]) -> i64 {
+    let a = find(s, t);
+    let b = starts_with(s, t);
+    return a + (if b { 3 } else { 0 });
+}
+
+fn trimmed(s: const u8[:]) -> i64 {
+    let v = trim_end(trim_end(s));
+    return v.len;
+}
+
 fn word(b: const u8[:]) -> u16 {
     if b.len < 2 { return 0; }
     return b[0] + ((b[1] as u16) << 8);
@@ -48,10 +59,13 @@ fn main() {
     changed(data, 7);
     data[5] = 92;
     suffix(data[..113], data[2..11]);
+    print(trimmed("         "));
 
+    var total = 0;
     for i in 12 {
+        total += repeated("xbaaaaaaaa", "b");
         var fresh: u8[>..] = [];
         fresh.resize(0);
-        print(fresh.len + i);
+        print(fresh.len + i + total);
     }
 }

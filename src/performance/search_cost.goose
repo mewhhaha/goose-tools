@@ -1,7 +1,7 @@
 // The standard find checks the first byte before comparing a complete
 // candidate. Its empty-needle and too-long-needle paths do no scan.
 // Model the byte and substring cases separately.
-import performance.stores;
+import performance.frequency;
 import performance.views;
 
 fn perf_byte_probe(rule: const u8[:]) -> bool {
@@ -128,14 +128,14 @@ fn perf_search_owner(
     x: const PerfContext&,
     path: PerfPath,
     input: i64,
-    prefix: bool,
+    bytes: bool,
     region: PerfRegion&,
     size: PerfSize,
     fuel: i64&
 ) -> i64 {
     // Even when a fixed-size slice gives its length locally, its bytes
     // can still belong to a parameter of the caller.
-    if !prefix || size.owner >= 0 { return size.owner; }
+    if !bytes || size.owner >= 0 { return size.owner; }
     region = perf_region(p, x, path, input, fuel);
     if perf_base_parameter(p, region) {
         return p.symbols[region.root].owner;
@@ -243,6 +243,9 @@ struct PerfSearch {
     direction: i64 = 0,
     starts: i64 = 0,
     limiting_call: i64 = -1,
+    boundary: bool = false,
+    repeated: bool = false,
+    repeated_at: i64 = -1,
     minimum: i64 = 9223372036854775807,
     maximum: i64 = 0,
     gap: i64 = 9223372036854775807,
@@ -265,8 +268,9 @@ recursive fn perf_fits_on(
     let t = perf_size_on(p, x, path, p.nodes[input].next, site, result.audit.fuel);
     var left = PerfRegion {};
     var right = PerfRegion {};
-    let a = perf_search_owner(p, x, path, input, prefix, left, s, result.audit.fuel);
-    let b = perf_search_owner(p, x, path, p.nodes[input].next, prefix, right, t, result.audit.fuel);
+    let bytes = prefix || result.boundary;
+    let a = perf_search_owner(p, x, path, input, bytes, left, s, result.audit.fuel);
+    let b = perf_search_owner(p, x, path, p.nodes[input].next, bytes, right, t, result.audit.fuel);
     result.audit.reason = "needle-size";
     if a >= 0 || b >= 0 {
         if path.count >= path.calls.len || a >= 0 && b >= 0 && a != b { return false; }
@@ -317,6 +321,20 @@ recursive fn perf_fits_on(
             result.direction,
             result.audit.fuel
         );
+        // A successful early match can still lose. On constant inputs
+        // inside a loop, making a cheap boundary test wait on the index
+        // took longer even when it removed calls and byte loads.
+        if result.boundary && !result.repeated && left.root < 0 && right.root < 0 {
+            var check = PerfAudit { fuel: result.audit.fuel };
+            let depth = path.calls.len - path.count;
+            if !perf_outside_loops(p, x, path, site, depth, check) {
+                result.repeated = true;
+                result.repeated_at = if check.blocker >= 0 { check.blocker } else {
+                    result.audit.blocker
+                };
+            }
+            result.audit.fuel = check.fuel;
+        }
         if work > result.starts {
             result.starts = work;
             result.limiting_call = result.audit.blocker;
@@ -362,7 +380,10 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
         row.evidence.metric = "excluded initial candidate positions";
         row.evidence.threshold = 4;
     }
-    var result = PerfSearch { direction: row.evidence.search_direction };
+    var result = PerfSearch {
+        direction: row.evidence.search_direction,
+        boundary: row.evidence.search_direction != 0 && row.rule != "reuse-search-hit"
+    };
     if perf_fits_on(p, x, PerfPath {}, site, prefix, result) && result.paths > 0 {
         if prefix {
             row.evidence.minimum = 4;
@@ -382,6 +403,12 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
                 row.evidence.blocker = result.limiting_call;
                 row.evidence.skipped = "search-window";
                 row.detail = "No edit. A long first search can dominate a cheap second test. Reuse was slower in measured examples. A short enough search was not established for every call.";
+                return false;
+            }
+            if result.repeated {
+                row.evidence.blocker = result.repeated_at;
+                row.evidence.skipped = "repeated-input";
+                row.detail = "No edit. Reusing an index for a boundary test was slower in loops over two literals. The analysis could not exclude repeated calls on constant inputs.";
                 return false;
             }
         }

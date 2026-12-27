@@ -50,7 +50,7 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
 
 - `minimum`, `metric` and `threshold` give the lower bound and the reporting cutoff in the
   same units. Growth loops can also report `maximum` when the known upper bound differs.
-  A search can instead have a `ceiling`. In that case the upper bound must fit under
+  A search or a trim can instead have a `ceiling`. In that case the upper bound must fit under
   that ceiling on every path. An unknown or larger upper bound blocks the edit.
   A missing minimum is unknown. A capacity gives only an upper bound on length.
 - `checkedPaths` counts successful paths through direct calls or storage checks. An edit
@@ -68,7 +68,7 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   the haystack at the same call before combining the results across callers.
 
 Try `bin/goose-tools lint --performance-only --explain-skipped tests/performance/runtime_controls.goose`.
-The [seven examples](tests/performance/runtime_controls.goose) exit with status 0 and produce
+The [nine examples](tests/performance/runtime_controls.goose) exit with status 0 and produce
 no patch. Each explains a different reason to leave the code alone.
 
 | Reason | Evidence in this example |
@@ -78,11 +78,13 @@ no patch. Each explains a different reason to leave the code alone.
 | **overlapping-store** | A store to byte 28 changes a key spanning bytes 0 through 31. |
 | **unused-result** | One invocation prints the result and another discards it. |
 | **search-window** | The first reverse search may take 103 candidate starts before the witnessed match. The cost ceiling is two. |
+| **repeated-input** | In a loop both inputs to a prefix check can be literals. A first match after one byte still left a slower dependency in measured examples. |
+| **trim-window** | The inner trim can remove nine whitespace bytes. The reporting ceiling is four. |
 | **page-offset** | An earlier byte write and a disjoint two-byte load start 4096 bytes apart. |
 | **repeated-setup** | Every iteration creates a new buffer before resetting it. |
 
 The differential test deliberately forces the stale hash in a scratch copy and requires
-different output. It also checks that the other five manual changes preserve this fixture's
+different output. It also checks that the other eight manual changes preserve this fixture's
 output. A cost veto need not indicate a semantic error.
 
 For example, the second `hash` in [disjoint.goose](tests/performance/disjoint.goose)
@@ -122,7 +124,7 @@ print(a, b, buf);
 | `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
 | `first-byte-test` | Byte `position` is compared to zero and the first four bytes exclude the needle | Guard the empty slice and compare one byte. |
 | `prefix-test` | A byte `find` tests offset zero with a 1–16 byte needle and must try at least five starts. | Guard length and the first byte before comparing the prefix. |
-| `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. |
+| `repeat-trim` | An observed view comes from an inner trim covering the same boundary and removing at most four bytes. | Keep the inner call. |
 | `remove-once` | A known integer key is probed for membership and removed on a hit. | Drop the membership guard. |
 | `remove-loop` | Membership controls at least four integer key removals with a unit step. | Break on a failed remove. |
 | `resize-zero` | A zero resize directly follows a clear or an empty declaration outside repeated setup. | Keep the first statement and remove the redundant reset. |
@@ -238,6 +240,13 @@ The **cost checks** for these proofs are separate.
   Equal queries and a leading `starts_with` do not require this bound. This
   policy can miss profitable long scans, including searches in both directions
   that fail after checking the whole input.
+- For a search followed by a boundary test, also check whether a loop can repeat
+  the two operations on literal inputs. Even very short searches in this case
+  have taken longer after reuse. The check follows the particular argument path,
+  looks for loops in every intervening helper, then checks all live callers
+  above it. A repeated call on a different buffer need not block a straight-line
+  call on two literals. An unresolved pair can be constant. The same loop walk
+  checks where the program creates a buffer for `resize-zero`.
 - Follow both results in a pair through their scalar consumers, including a boolean
   selecting a number, direct returns and simple stores. A divide or remainder can
   make two independent queries faster than sharing one result. Withhold the edit on an
@@ -259,6 +268,17 @@ outside this model. Never apply edits to a stale document.
   the inner call has already excluded whitespace at the requested edge. On empty output
   the outer call slices from zero to zero, retaining the very same empty view. Only a bare
   same-line call with a named parameter and no interior comments gets an edit.
+  The view or a value derived from it must reach a use. A long scan of whitespace
+  can dominate the redundant test. Require at most four whitespace bytes removed
+  by the **inner** trim, summed over both ends if it trims both. A short view
+  supplies an upper bound directly. On a longer input, look for a byte outside
+  ASCII space and codes 9 through 13 near each relevant end. For example, on
+  a 64-byte buffer filled with `'x'`, writes to bytes 0 and 63 can leave protected
+  stopping bytes at 1 and 62. At most two bytes can come off even if the middle
+  changes. Track writes through aliases, helper calls and previous iterations.
+  A write to a possible stop forces a search for another protected byte. A proof
+  at the right edge requires the exact length. The limit comes from measured
+  regressions, including a nine-space input, and is a reporting policy.
 - `remove-once` checks that both specializations share one read-only `dict_probe` body,
   including the integer hash and tag helpers. On a miss `remove` returns before the first
   store. On a hit the same deletion still runs, including its backward shifts. The only
