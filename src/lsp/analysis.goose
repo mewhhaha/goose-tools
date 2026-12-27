@@ -27,7 +27,7 @@ fn clear_program(p: Program&) {
     p.type_properties.clear(); p.builtin_symbols.clear();
     p.type_buckets.clear(); p.type_links.clear(); p.type_indexed = 0;
     p.type_scan_marks.clear(); p.type_scan_stamp = 0; p.type_holds.clear(); p.enum_fixed_cache.clear();
-    p.inline_sites.clear(); p.instantiation_stack.clear(); p.instantiation_depth = 0;
+    p.inline_sites.clear(); p.function_order.clear(); p.instantiation_stack.clear(); p.instantiation_depth = 0;
     p.region_profile.clear(); ident_pool_reset(p.idents); p.ident_count = 0;
     p.cache_probes.clear(); p.cache_probe_text.clear();
     p.entry = -1; p.first_decl_source = -1;
