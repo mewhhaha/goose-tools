@@ -11,12 +11,14 @@ fn cut(b: Owner&) {
 }
 
 fn total(a: i64[>..]&) {
+    if a.len < 4 { return; }
     for k in a.len {
         a.pop();
     }
 }
 
 fn suffix(a: i64[>..]&) {
+    if a.len < 7 { return; }
     for k in 3..a.len {
         a.pop();
     }

@@ -1,3 +1,5 @@
+import performance.cost;
+import performance.context;
 import performance.loops;
 import performance.evidence;
 import performance.shrink;
@@ -19,7 +21,7 @@ import performance.reuse;
 // pointing to the whole embedded file, even for an import or a constant
 // path. Compare actual content so a second spelling cannot hide an alias.
 // Scan tokens once for the whole entry, and only if there are edits.
-fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&, lanes: const u8[:]) {
+fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&) {
     var pending: bool[>..] = [];
     var blocked = false;
     for &row in rows {
@@ -47,16 +49,12 @@ fn perf_guard_edits(p: const Program&, rows: LintRow[>..]&, lanes: const u8[:]) 
             }
         }
     }
-    if !blocked && lanes.len == 0 { return; }
-    // Withhold the entire suggestion for an observed source or a
-    // wide load next to a recognized overlapping store.
+    if !blocked { return; }
+    // Withhold the entire suggestion for an observed source.
     var kept = 0;
     for i in rows.len {
         let row = rows[i];
         if row.reuse >= 0 && !pending[row.d.source] { continue; }
-        if lanes.len > 0 &&
-            row.rule == "wide-byte-load" &&
-            lanes[p.nodes[row.evidence.input].symbol] < row.evidence.operations { continue; }
         if kept != i {
             rows[kept] = row;
         }
@@ -136,6 +134,7 @@ fn performance_checks(
     p: Program&,
     scopes: const Scopes&,
     advice: bool,
+    explain: bool,
     rows: LintRow[>..]&
 ) {
     var lib = -1;
@@ -171,7 +170,7 @@ fn performance_checks(
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library &&
                 (perf_builtin(p, id, 24) &&
-                    perf_limited(p, p.nodes[n.first].type_id) ||
+                    perf_limited(p, perf_receiver(p, n.first)) ||
                     perf_builtin(p, id, 27) ||
                     perf_builtin(p, id, 26) ||
                     perf_builtin(p, id, 28) ||
@@ -200,13 +199,22 @@ fn performance_checks(
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library {
                 possible = true;
+            } else if n.kind == N_VARIABLE &&
+                n.next >= 0 &&
+                p.nodes[n.next].kind == N_FOR &&
+                n.right >= 0 &&
+                p.nodes[n.right].kind == N_ARRAY &&
+                p.nodes[n.right].third >= 0 {
+                // A direct [..N] reservation can justify a bulk push
+                // without an earlier resize, clear or pop in the program.
+                possible = true;
             } else if n.kind == N_VARIABLE && lib >= 0 && perf_fixed_trip(p, n.next) {
                 possible = true;
             } else if n.kind == N_VARIABLE &&
                 n.right >= 0 &&
                 (p.nodes[n.right].kind == N_BINARY ||
                     n.next >= 0 &&
-                    p.nodes[n.next].kind == N_VARIABLE) {
+                    (p.nodes[n.next].kind == N_VARIABLE || perf_plain_store(p, n.next))) {
                 let q = perf_plain_let(p, n);
                 if q.call >= 0 {
                     let name = perf_std(p, lib, q.call);
@@ -234,6 +242,7 @@ fn performance_checks(
                 n.kind == N_WHILE ||
                 n.kind == N_BINARY ||
                 n.kind == N_INDEX ||
+                n.kind == N_ASSIGN ||
                 n.kind == N_IF) {
             if seen[n.token] < 2 {
                 seen[n.token]++;
@@ -282,7 +291,6 @@ fn performance_checks(
     };
     var work: PerfStep[>..] = [];
     var past: PerfQuery[>..] = [];
-    var lanes: u8[>..] = [];
     // A checked callee can be reached only from a folded-out branch.
     // Start at the same program roots as goosew and discover direct calls
     // while walking live expression positions. A check-only module can
@@ -360,12 +368,10 @@ fn performance_checks(
                 let callee = p.symbols[n.symbol];
                 if (callee.flags & (S_FUNCTION | S_BUILTIN | S_EXTERN)) == S_FUNCTION &&
                     callee.node >= 0 {
-                    if single_thread {
-                        perf_word_caller(p, step, callee.node, lanes);
-                    }
                     if !walked[callee.node] { pending.push(callee.node); }
                 }
             }
+            let begin = rows.len;
             if report &&
                 single_thread &&
                 lib >= 0 &&
@@ -398,7 +404,7 @@ fn performance_checks(
                 var reduced = false;
                 if single_thread && p.nodes[step.parent].kind == N_BLOCK {
                     if n.kind == N_CALL {
-                        reduced = perf_shrink(p, perf_after_shift(p, step), rows);
+                        reduced = perf_shrink(p, perf_after_shift(p, step), seen, rows);
                     }
                     if n.kind == N_FOR && visits > 1 {
                         reduced = perf_bounded(p, step, rows) ||
@@ -556,6 +562,7 @@ fn performance_checks(
                     );
                 }
             }
+            for at in begin..rows.len { rows[at].site = id; }
             perf_children(
                 p,
                 c,
@@ -565,5 +572,6 @@ fn performance_checks(
             );
         }
     }
-    perf_guard_edits(p, rows, lanes);
+    perf_guard_edits(p, rows);
+    perf_screen(p, scopes, walked, dict, single_thread, rows, explain);
 }

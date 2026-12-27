@@ -153,7 +153,7 @@ fn perf_indexed_push(
             rows,
             p.nodes[push].token,
             "indexed-conversion",
-            "The loop converts consecutive indexed elements and publishes a new length per push. For large inputs benchmark one checked resize and indexed stores. Preserve range bounds, wrapping, aliasing and partial failures. Extra initialization may cost more."
+            "Each indexed conversion publishes a new length per push. Pre-sizing initializes slots that the conversion then overwrites. That extra pass has been slower at -O0 even on large inputs. Measure both profiles and preserve range bounds, wrapping, aliasing and partial failures."
         );
         return;
     }
@@ -233,7 +233,7 @@ fn perf_loop(
                 rows,
                 call.token,
                 "pop-loop",
-                "Each discarded pop checks for emptiness and updates length. Consider pop_n only for a valid nonnegative count with no observable partial removals."
+                "Each discarded pop checks for emptiness and updates length. A single pop_n can be slower for short runs and trap before any partial removals. Check the count, available elements and observed failure behavior."
             );
         } else if n.kind == N_WHILE {
             perf_truncate(

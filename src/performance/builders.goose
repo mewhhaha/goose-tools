@@ -136,7 +136,7 @@ fn perf_batch(
             rows,
             a.token,
             "byte-pushes",
-            "Adjacent byte pushes update one buffer length separately. At -O2 a fixed append of 2 to 8 u8 values can reserve and publish once in direct Wasm. Review partial writes and failure order."
+            "These pushes update the same length separately. Direct Wasm at -O2 can publish 2 to 8 bytes together. At -O0 building the argument can cost more than the saved updates. Measure both profiles and preserve partial writes and failure order."
         );
     } else if kind == 2 {
         perf_note(
@@ -144,7 +144,7 @@ fn perf_batch(
             rows,
             a.token,
             "literal-appends",
-            "Adjacent literal appends each extend the same buffer. Consider a single literal if partial writes, failure order and source readability permit."
+            "Each literal append extends the same buffer. Combining literals can change copy costs, partial writes and failure order. Measure the actual lengths and alignment."
         );
     } else {
         perf_note(

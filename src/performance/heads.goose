@@ -66,7 +66,7 @@ fn perf_head_note(
             rows,
             b.token,
             "prefix-test",
-            "find may scan later candidate positions, but the result only tests offset zero. Compare one length-guarded prefix, including the empty needle.",
+            "find may scan later candidate positions, but the result only tests offset zero. Keep the empty check and first-byte rejection before comparing one prefix.",
             false,
             first,
             end,
@@ -76,7 +76,8 @@ fn perf_head_note(
     rows[rows.len - 1].evidence = PerfEvidence {
         token: end,
         fact: "search result compared with offset zero",
-        input: b.first
+        input: b.first,
+        query: n.left
     };
 }
 
@@ -164,7 +165,7 @@ fn perf_prefix(
             rows,
             p.nodes[n.left].token,
             "prefix-search",
-            "find can search beyond offset zero but the comparison only tests zero. Consider starts_with (negated for !=) after checking overloads and input limits."
+            "find can search beyond offset zero but the comparison only tests zero. If this is hot, measure a length and first-byte guard before comparing just the prefix. Preserve the empty-needle case."
         );
     } else {
         perf_note(
@@ -178,6 +179,7 @@ fn perf_prefix(
     rows[rows.len - 1].evidence = PerfEvidence {
         token: p.nodes[n.right].token,
         fact: "search result compared with offset zero",
-        input: p.nodes[n.left].first
+        input: p.nodes[n.left].first,
+        query: n.left
     };
 }

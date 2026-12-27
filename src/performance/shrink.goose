@@ -315,13 +315,194 @@ fn perf_has_tail(
     );
 }
 
-// Array member builtins take precedence over user functions in goosew
-// (check_array_member_builtin). Keep the exact original receiver in place.
+// The only mutable state is the length and region cursor of an ordinary
+// scalar owner. Accept exact member calls used as statements. No callback,
+// arithmetic operand, conversion, temporary receiver or result is discarded.
+struct PerfDiscard {
+    count: i64 = -1,
+    last: i64 = -1,
+}
+
+fn perf_discard(p: const Program&, id: i64) -> PerfDiscard {
+    let none = PerfDiscard {};
+    if !perf_builtin(p, id, 26) && !perf_builtin(p, id, 27) && !perf_builtin(p, id, 28) { return none; }
+    let n = p.nodes[id];
+    let at = n.token;
+    if at < 1 ||
+        at + 3 >= p.tokens.len ||
+        !perf_plain_buffer(p, n.first) ||
+        p.tokens[at - 1].kind != T_DOT ||
+        p.tokens[at + 1].kind != T_LPAREN ||
+        (n.flags & (F_VALUE_USED | F_LINEAR_MOVE | F_DISPATCH)) != 0 { return none; }
+    let arg = perf_second(p, id);
+    if perf_builtin(p, id, 26) {
+        if arg < 0 &&
+            token_is(p, at, "pop") &&
+            p.tokens[at + 2].kind == T_RPAREN &&
+            p.tokens[at + 3].kind == T_SEMI &&
+            perf_flat_tokens(p, at, at + 3) {
+            return PerfDiscard { count: 1, last: at + 3 };
+        }
+        return none;
+    }
+    if arg < 0 || p.nodes[arg].next >= 0 { return none; }
+    let x = p.nodes[arg];
+    let resize = perf_builtin(p, id, 28);
+    if resize {
+        if !token_is(p, at, "resize") ||
+            x.kind != N_BINARY ||
+            x.integer != T_MINUS ||
+            x.type_id != TYPE_I64 ||
+            (x.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
+            x.right < 0 ||
+            !perf_builtin(p, x.left, 21) ||
+            !perf_same_place(p, n.first, p.nodes[x.left].first) ||
+            x.token < at + 5 ||
+            x.token >= p.tokens.len ||
+            p.tokens[x.token].kind != T_MINUS ||
+            !token_is(p, x.token - 1, "len") ||
+            (x.token - at) % 2 != 1 { return none; }
+        for i in at + 2..x.token {
+            if p.tokens[i].kind != (if (i - at) % 2 == 0 { T_IDENT } else { T_DOT }) { return none; }
+        }
+    } else if !token_is(p, at, "pop_n") { return none; }
+    let v = if resize { p.nodes[x.right] } else { x };
+    if v.kind != N_INTEGER ||
+        v.type_id != TYPE_I64 ||
+        v.integer <= 0 ||
+        v.integer > 2147483647 ||
+        (v.flags & (F_UNSIGNED | F_SYNTHETIC)) != 0 ||
+        v.token != (if resize { x.token + 1 } else { at + 2 }) ||
+        v.token + 2 >= p.tokens.len ||
+        p.tokens[v.token].kind != T_INTLIT ||
+        p.tokens[v.token + 1].kind != T_RPAREN ||
+        p.tokens[v.token + 2].kind != T_SEMI ||
+        !perf_flat_tokens(p, at, v.token + 2) { return none; }
+    return PerfDiscard { count: v.integer, last: v.token + 2 };
+}
+
+// A single resize-to-pop_n comparison goes both ways on x64. Compress
+// a run only when its combined count fits at entry. Each prefix therefore
+// fits too. No intervening code can observe an intermediate cursor.
+fn perf_discard_run(
+    p: const Program&,
+    step: PerfStep,
+    seen: const u8[:],
+    rows: LintRow[>..]&
+) -> bool {
+    let first = perf_discard(p, step.id);
+    if first.count < 0 { return false; }
+    let n = p.nodes[step.id];
+    // The statement walker uses a stack. Later members are visited
+    // first. Leave the decision about a run to its first removal.
+    if step.previous >= 0 &&
+        perf_discard(p, step.previous).count > 0 &&
+        perf_same_place(p, p.nodes[step.previous].first, n.first) { return true; }
+    let source = p.tokens[n.token].source;
+    let label = perf_label(p, n.first, source);
+    if label.len == 0 { return false; }
+    var next = n.next;
+    var total = first.count;
+    var ops = 1;
+    var last = first.last;
+    while next >= 0 && ops < 32 {
+        let d = perf_discard(p, next);
+        if d.count < 0 || total > 2147483647 - d.count { break; }
+        let call = p.nodes[next];
+        let k = call.token;
+        if seen[k] != 1 ||
+            k <= last + 2 ||
+            !perf_same_place(p, n.first, call.first) ||
+            !perf_layout_gap(p, last) ||
+            !perf_flat_tokens(p, last + 1, k) ||
+            p.text[p.tokens[last + 1].start..p.tokens[k - 2].end] != label { break; }
+        total += d.count;
+        ops++;
+        last = d.last;
+        next = call.next;
+    }
+    if ops < 4 && !perf_builtin(p, step.id, 28) { return false; }
+    var e = perf_has_tail(p, step, n.first, total);
+    if e.token < 0 { return false; }
+    e.receiver = n.first;
+    e.operations = ops;
+    perf_note(
+        p,
+        rows,
+        n.token,
+        "guarded-pop",
+        "Adjacent scalar discards repeatedly check and update the same length and region cursor. Their sum fits before the first removal. Rewind once with pop_n.",
+        false,
+        last,
+        last,
+        total
+    );
+    rows[rows.len - 1].evidence = e;
+    return true;
+}
+
+// Clearing a plain buffer publishes its base and sets length to zero.
+// An immediately following zero resize cannot change either value.
+// Keep the original clear spelling. Only remove the second operation
+// if it is a complete adjacent statement with whitespace-only gaps.
+fn perf_repeat_reset(
+    p: const Program&,
+    step: PerfStep,
+    seen: const u8[:],
+    rows: LintRow[>..]&
+) -> bool {
+    let prev = p.nodes[step.previous];
+    let n = p.nodes[step.id];
+    let first = prev.token;
+    let last = n.token + 4;
+    if prev.next != step.id ||
+        first < 1 ||
+        first + 6 > n.token ||
+        last >= p.tokens.len ||
+        seen[first] != 1 ||
+        perf_second(p, step.previous) >= 0 ||
+        !perf_same_place(p, prev.first, n.first) ||
+        p.tokens[first - 1].kind != T_DOT ||
+        !token_is(p, first, "clear") ||
+        p.tokens[first + 1].kind != T_LPAREN ||
+        p.tokens[first + 2].kind != T_RPAREN ||
+        p.tokens[first + 3].kind != T_SEMI ||
+        p.tokens[last].kind != T_SEMI ||
+        !perf_flat_tokens(p, first, first + 3) ||
+        !perf_layout_gap(p, first + 3) ||
+        !perf_flat_tokens(p, first + 4, last) { return false; }
+    let label = perf_label(p, n.first, p.tokens[first].source);
+    if label.len == 0 ||
+        p.text[p.tokens[first + 4].start..p.tokens[n.token - 2].end] != label {
+        return false;
+    }
+    perf_note(
+        p,
+        rows,
+        first,
+        "resize-zero",
+        "Clear has already reset this buffer. The adjacent resize checks growth and publishes the same empty state again. Keep the first reset.",
+        false,
+        last,
+        last,
+        first
+    );
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: n.token,
+        fact: "zero resize immediately after clear",
+        receiver: n.first,
+        operations: 2
+    };
+    return true;
+}
+
 fn perf_shrink(
     p: const Program&,
     step: PerfStep,
+    seen: const u8[:],
     rows: LintRow[>..]&
 ) -> bool {
+    if perf_discard_run(p, step, seen, rows) { return true; }
     if !perf_builtin(p, step.id, 28) { return false; }
     let n = p.nodes[step.id];
     let arg = perf_second(p, step.id);
@@ -335,77 +516,31 @@ fn perf_shrink(
         !token_is(p, at, "resize") ||
         p.tokens[at + 1].kind != T_LPAREN { return false; }
     let x = p.nodes[arg];
-    if x.kind == N_INTEGER &&
-        x.integer == 0 &&
-        x.token == at + 2 &&
-        p.tokens[x.token].kind == T_INTLIT &&
-        p.tokens[at + 3].kind == T_RPAREN &&
-        perf_flat_tokens(p, at, at + 3) {
-        perf_note(
-            p,
-            rows,
-            at,
-            "resize-zero",
-            "A literal zero on this scalar buffer cannot grow it. Wasm resize checks the requested size and branches on growth. Clear resets the same length and cursor directly.",
-            false,
-            at,
-            at + 3
-        );
-        rows[rows.len - 1].evidence = PerfEvidence {
-            token: x.token,
-            fact: "literal zero length",
-            receiver: n.first
-        };
-        return true;
-    }
-    if x.kind != N_BINARY ||
-        x.integer != T_MINUS ||
-        x.type_id != TYPE_I64 ||
-        (x.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
-        x.right < 0 ||
-        !perf_builtin(p, x.left, 21) ||
-        p.nodes[x.left].type_id != TYPE_I64 ||
-        !perf_same_place(p, n.first, p.nodes[x.left].first) { return false; }
-    let amount = p.nodes[x.right];
-    if amount.kind != N_INTEGER ||
-        amount.type_id != TYPE_I64 ||
-        amount.integer <= 0 ||
-        amount.integer > 2147483647 ||
-        amount.token <= at + 3 ||
-        amount.token + 1 >= p.tokens.len ||
-        p.tokens[amount.token].kind != T_INTLIT ||
-        p.tokens[amount.token + 1].kind != T_RPAREN ||
-        !perf_flat_tokens(p, at, amount.token + 1) { return false; }
-    var evidence = perf_has_tail(
-        p,
-        step,
-        n.first,
-        amount.integer
-    );
-    if evidence.token < 0 { return false; }
-    evidence.receiver = n.first;
-    // Only the unparenthesized form a.b.len - k. A closing parenthesis
-    // inside this expression must never be mistaken for the call end.
-    if x.token != amount.token - 1 ||
-        p.tokens[x.token].kind != T_MINUS ||
-        !token_is(p, x.token - 1, "len") ||
-        (x.token - at) % 2 != 1 { return false; }
-    for i in at + 2..x.token {
-        if p.tokens[i].kind != (if (i - at) % 2 == 0 { T_IDENT } else { T_DOT }) {
-            return false;
-        }
+    if x.kind != N_INTEGER ||
+        x.integer != 0 ||
+        x.token != at + 2 ||
+        p.tokens[x.token].kind != T_INTLIT ||
+        p.tokens[at + 3].kind != T_RPAREN ||
+        !perf_flat_tokens(p, at, at + 3) { return false; }
+    if perf_builtin(p, step.previous, 29) &&
+        perf_same_place(p, p.nodes[step.previous].first, n.first) {
+        return perf_repeat_reset(p, step, seen, rows);
     }
     perf_note(
         p,
         rows,
         at,
-        "guarded-pop",
-        "The proven length covers the entire removal. Use pop_n to avoid the explicit length subtraction and general resize growth checks.",
+        "resize-zero",
+        "The buffer is already empty. General resize still checks the requested size and branches on growth. Clear keeps the same empty length and cursor.",
         false,
-        amount.token,
-        amount.token + 1
+        at,
+        at + 3
     );
-    rows[rows.len - 1].evidence = evidence;
+    rows[rows.len - 1].evidence = PerfEvidence {
+        token: x.token,
+        fact: "literal zero length",
+        receiver: n.first
+    };
     return true;
 }
 

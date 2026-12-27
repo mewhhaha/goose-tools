@@ -8,12 +8,9 @@ import tempfile
 
 from measure import ENV, GOOSEW, WTIME, TOOL, WAT, run
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from test_performance import COSTS, edit
+from test_performance import COSTS, EDITS, edit, span
+from test_costs import enclosing_values
 
-
-EDITS = {"costs": 4, "queries": 8, "relations": 4, "searches": 12,
-         "buffers": 1, "builders": 1, "shrink": 12, "storage": 1, "probes": 1, "bounded": 5, "hoist": 8,
-         "cursor": 5, "tails": 1, "shifts": 7, "heads": 7, "words": 6, "counted": 5, "right": 4}
 
 
 def fix_rows(path):
@@ -41,11 +38,52 @@ def execute(path, opt):
     return (result.returncode, result.stdout, result.stderr), stats
 
 
-def check(path, label, src, count, trap):
+def checked_prefix(path, src, witness, count):
+    """Reuse exact CLI ranges on a byte-identical function in a stress test.
+
+    The alternative main reaches short inputs, aliasing or traps the cost
+    screen must exclude. This does not bypass a check in the product.
+    """
+    prefix = witness.split(b"fn main(")[0].rstrip()
+    assert prefix and src.startswith(prefix), (src[:100], prefix[:100])
+    path.write_bytes(witness)
+    options = fixes(path)
+    assert len(options) == count
+    for option in options:
+        _, end = span(witness, option["range"])
+        assert end <= len(prefix)
+    return options
+
+
+def manual_controls(src, replacements):
+    """Standalone negative controls for mixed hit rates. No CLI edit."""
+    options = []
+    for old, new in replacements:
+        assert src.count(old) == 1
+        lo = src.index(old)
+        line = src[:lo].count(b"\n")
+        col = lo - src[:lo].rfind(b"\n") - 1
+        options.append({"range": {"start": {"line": line, "character": col},
+                                  "end": {"line": line, "character": col + len(old)}},
+                        "newText": new})
+    return options
+
+
+def check(path, label, src, count, trap, *, witness=None, controls=()):
     for opt in ("-O0", "-O2"):
         path.write_bytes(src)
-        options = fixes(path)
-        assert len(options) == count, options
+        offered = fixes(path)
+        if witness:
+            options = checked_prefix(path, src, witness, count)
+            assert all(f in options for f in offered), (label, offered)
+            assert len(offered) < count, (label, "expected a cost veto", offered)
+            path.write_bytes(src)
+        elif controls:
+            assert not offered, (label, offered)
+            options = manual_controls(src, controls)
+        else:
+            options = offered
+        assert len(options) == count, (label, options)
         baseline, stats = execute(path, opt)
         if trap:
             expected = trap if isinstance(trap, bytes) else b"assert"
@@ -54,16 +92,36 @@ def check(path, label, src, count, trap):
             assert baseline[0] == 0 and baseline[1] and not baseline[2], baseline
         for subset in [[f] for f in options] + ([options] if count > 1 else []):
             path.write_bytes(edit(src, subset))
-            assert len(fixes(path)) == count - len(subset)
+            remaining = len([f for f in offered if f not in subset])
+            assert len(fixes(path)) == remaining, (label, remaining, subset)
             result, after = execute(path, opt)
             assert result == baseline, (opt, label, subset, result, baseline)
-        print(opt, label, count, "individual and combined edits matched",
+        print(opt, label, len(offered), "CLI edits,", count - len(offered), "controls, matched",
               "trap" if trap else "output", "WAT loops/selected calls", stats, after, flush=True)
+
+
+def check_enclosing_values(path):
+    # All originals must compile. Compare with the real compiler on
+    # a manual candidate even when the CLI declines to recommend it.
+    total = vetoes = 0
+    for name, source, allowed, offer in enclosing_values():
+        path.write_text(source)
+        run([GOOSEW, path, "--check"])
+        assert source.count("for i in n{out.push(42);}") == 1
+        path.write_text(source.replace("for i in n{out.push(42);}", "out.resize(out.len+n,42);"))
+        out = subprocess.run([GOOSEW, path, "--check"], capture_output=True, timeout=30, env=ENV)
+        assert (out.returncode == 0) == allowed and (allowed or not offer), (name, out)
+        if not allowed:
+            assert b"array shrink invalidates" in out.stdout + out.stderr, (name, out)
+            vetoes += 1
+        total += 1
+    print("lifetime controls", total, "compiler vetoes", vetoes, flush=True)
 
 
 def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         path = Path(directory).resolve() / "case.goose"
+        check_enclosing_values(path)
         for name, count in EDITS.items():
             check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
         # Every pair of zero/one byte sequences through length four,
@@ -94,7 +152,8 @@ fn main() {
         for name in ("relations", "searches", "hoist", "heads"):
             count = EDITS[name]
             prefix = COSTS.with_name(name + ".goose").read_bytes().split(b"fn main()")[0]
-            check(path, name + "-binary-2883", prefix + exhaustive, count, False)
+            witness = COSTS.with_name(name + ".goose").read_bytes() if name != "hoist" else None
+            check(path, name + "-binary-2883", prefix + exhaustive, count, False, witness=witness)
         # Exhaust the two-byte domain. Use the same values unaligned,
         # at the ends of wider loads and on both sides of the top bit.
         words = COSTS.with_name("words.goose").read_bytes().split(b"fn main()")[0]
@@ -113,6 +172,7 @@ fn main() {
         small(s[..2],true,d);
         assert(d.size==n);
         assert(pair(s)==n);
+        assert(owner(s)==0);
         assert(word(s)==n+(65535-n)*65536);
         assert(wide(s)==word(s));
         for i in 4 {b[i]=s[i];b[i+4]=s[i];}
@@ -122,11 +182,11 @@ fn main() {
     }
     print(total,src_line());
 }
-""", EDITS["words"] - 1, False)
+""", EDITS["words"], False, witness=COSTS.with_name("words.goose").read_bytes())
         # Observe both the overlapping view and its full owner, including
         # the untouched prefix, suffix and short inputs. The slice builtin
         # has to win over an ordinary function with the same spelling.
-        check(path, "shift-overlap", b"""
+        overlap = b"""
 fn move_from(dst:i64[:],src:i64[:]) {print("wrong overload",dst.len,src.len);}
 fn trial(a:i64[:]) {
     for i in 3..a.len {a[i-2]=a[i];}
@@ -144,7 +204,9 @@ fn main(){
         print(a);
     }
 }
-""", 2, False)
+"""
+        witness = overlap.split(b"fn main(")[0] + b"fn main(){var a:i64[>..]=[];a.resize(128,0);trial(a[..]);}"
+        check(path, "shift-overlap", overlap, 2, False, witness=witness)
         # Peeling the first checked assignment keeps the original failures.
         # Compare all owner bytes around the overlapping subslice, including
         # empty views, a singleton move, a longer suffix and a zero-trip start.
@@ -156,6 +218,7 @@ fn trial(s:u8[:], at:i64) {
     print(src_line());
 }
 """
+        forward = suffix + b"fn main(){var a:u8[>..]=[];a.resize(128,0);trial(a[..],2);}"
         check(path, "shift-offset", suffix + b"""
 fn main(){
     var a:u8[>..] = [];
@@ -170,7 +233,7 @@ fn main(){
     trial(a[..],9223372036854775806);
     print(a);
 }
-""", 1, False)
+""", 1, False, witness=forward)
         for k in ("-1", "-2", "9223372036854775807", "-9223372036854775807-1"):
             check(path, "shift-trap-" + k, suffix + ("""
 fn main(){
@@ -178,7 +241,7 @@ fn main(){
     a.append("sentinel");
     trial(a[..],%s);
 }
-""" % k).encode(), 1, b"array index out of bounds")
+""" % k).encode(), 1, b"array index out of bounds", witness=forward)
         # Every legal pair of initial and final indices through length 48.
         # Compare the entire array, both boundary values and the final counter.
         backward = b"""
@@ -192,6 +255,7 @@ fn trial(a:i64[>..]&, high:i64, low:i64) {
     print(a,i,low,src_line());
 }
 """
+        descending = backward + b"fn main(){var a:i64[>..]=[];a.resize(128,0);trial(a,110,3);}"
         check(path, "shift-right-indices", backward + b"""
 fn main(){
     var a:i64[>..]=[];
@@ -207,7 +271,7 @@ fn main(){
     trial(a,-1,-1);
     trial(a,9223372036854775807,9223372036854775807);
 }
-""", 1, False)
+""", 1, False, witness=descending)
         # Negative limits must retain all original stores leading up to
         # the failed read. A bad initial destination must still trap first.
         for high,low in [("7","-1"), ("7","-9223372036854775807-1"), ("8","1"),
@@ -219,11 +283,11 @@ fn main(){
     print(a,src_line());
     trial(a,%s,%s);
 }
-""" % (high,low)).encode(), 1, b"array index out of bounds")
+""" % (high,low)).encode(), 1, b"array index out of bounds", witness=descending)
         # The store may fail, and the original failure must precede the edit.
         for mode,body in [
-            ("self", "a[2]=9; a.resize(a.len-3);"),
-            ("sibling", "let x=a[0]; b[x]=9; a.resize(a.len-1);"),
+            ("self", "a[3]=9; a.pop();a.pop();a.pop();a.pop();"),
+            ("sibling", "a.resize(4,9);let x=a[3];b[x]=9;a.pop();a.pop();a.pop();a.pop();"),
         ]:
             check(path, "failed-store-" + mode, ("""
 fn main(){
@@ -254,8 +318,8 @@ fn main(){run("",1);run("xyz", 'y');}
         check(path, "pop-underflow", b"""
 fn main() {
     var a:u8[>..] = [];
-    a.pop_n(8);
-    for i in 8 { a.push(0); }
+    a.pop_n(16);
+    for i in 16 { a.push(0); }
     print(a);
 }
 """, 1, b"pop count out of bounds")
@@ -284,7 +348,10 @@ fn trial(skip:bool) {
     }
 }
 fn main(){trial(true);trial(false);}
-""", 2, False)
+""", 2, False, controls=[
+            (b"if d.contains(k) { let _o = d.remove(k); }", "d.remove(k);"),
+            (b"if d.contains(k) { d.remove(k); }", "{ d.remove(k); }"),
+        ])
         check(path, "trim-views", br"""
 import std;
 fn trial(s:const u8[:]) {
@@ -298,12 +365,22 @@ fn main(){
 """, 5, False)
         check(path, "failed-read", b"""
 fn top(a:i64[>..]&) {
-    let v=a[a.len-1];
-    a.resize(a.len-1);
+    let v=a[3];
+    a.pop();a.pop();a.pop();a.pop();
     print(v);
 }
 fn main(){var a:i64[>..] = []; print("before"); top(a);}
 """, 1, b"index out of bounds")
+        check(path, "trapping-alias-bound", b"""
+import std;
+fn trial(a:const u8[:]){
+    let first=hash(a);
+    let part=a[2..7];
+    let last=hash(a);
+    print(first,last,part.len);
+}
+fn main(){trial("abcdefgh");trial("abc");}
+""", 1, b"bounds")
         for fn in ("min", "max"):
             src = f'''import std;
 fn sample(s: const u8[:]) {{

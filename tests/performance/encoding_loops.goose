@@ -36,6 +36,7 @@ fn encode(
 
 fn main() {
     var d = Data {};
+    d.tmp.resize(16, 13);
     d.tmp.append([
         -1,
         0,
@@ -44,7 +45,7 @@ fn main() {
     var out: u8[>..] = [];
     encode(
         out,
-        "sample",
+        "a sample message",
         1234567,
         d,
         0

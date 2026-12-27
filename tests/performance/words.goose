@@ -39,7 +39,8 @@ fn wide(b: const u8[:]) -> u32 {
 
 fn owner(b: const u8[:]) -> i64 {
     var a: u8[>..] = [];
-    a.append(b);
+    a.resize(64, 0);
+    if b.len > 0 { a[63] = b[0]; }
     if a.len < 2 { return 0; }
     return a[0] + (a[1] as i64) * 256;
 }

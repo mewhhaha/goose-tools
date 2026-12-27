@@ -50,6 +50,34 @@ fn write(b: Owner&) {
     print(b.data, b.seen);
 }
 
+fn batch(a: u8[>..]&) {
+    if a.len >= 10 {
+        a.resize(a.len - 1);
+        a.resize(a.len - 2);
+        a.resize(a.len - 3);
+        a.resize(a.len - 4);
+    }
+    if a.len >= 10 {
+        a.pop_n(1);
+        a.pop_n(2);
+        a.pop_n(3);
+        a.pop_n(4);
+    }
+    if a.len >= 4 {
+        a.pop();
+        a.pop();
+        a.pop();
+        a.pop();
+    }
+    if a.len >= 6 {
+        a.pop();
+        a.pop_n(2);
+        a.pop();
+        a.resize(a.len - 2);
+    }
+    if a.len > 0 { a.resize(a.len - 1); }
+}
+
 fn main() {
     var b = Owner {};
     reduce(b, 0);
@@ -58,4 +86,10 @@ fn main() {
     reduce(b, 8);
     stack(b);
     write(b);
+    var a: u8[>..] = [];
+    a.resize(0);
+    a.resize(128, 0);
+    batch(a);
+    print(a.len);
+    a.resize(0);
 }

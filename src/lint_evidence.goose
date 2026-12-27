@@ -2,6 +2,7 @@
 import std;
 import fmt;
 import lsp.text;
+import lsp.lookup;
 import performance.evidence;
 
 fn lint_support(p: const Program&, row: LintRow) -> i64 {
@@ -14,6 +15,43 @@ fn lint_support(p: const Program&, row: LintRow) -> i64 {
         t.end <= t.start ||
         t.end > s.text_start + s.text_len { return -1; }
     return e.token;
+}
+
+// Unlike the primary proof, a veto may be in a different file. Its
+// position must be computed with that file's line table and encoding.
+fn lint_blocker(p: const Program&, row: LintRow) -> i64 {
+    let e = row.evidence;
+    let id = e.blocker;
+    if e.skipped.len == 0 || id < 0 || id >= p.tokens.len || id == e.token { return -1; }
+    let t = p.tokens[id];
+    if t.source >= p.sources.len || t.start >= t.end { return -1; }
+    let s = p.sources[t.source];
+    if t.start < s.text_start || t.end > s.text_start + s.text_len { return -1; }
+    return id;
+}
+
+fn lint_veto_location(
+    p: const Program&,
+    row: LintRow,
+    machine: bool,
+    out: u8[>..]&
+) {
+    let id = lint_blocker(p, row);
+    if id < 0 { return; }
+    let t = p.tokens[id];
+    let path = source_path(p, t.source);
+    let base = p.sources[t.source].text_start;
+    var where = LineCursor { text: source_text(p, t.source) };
+    if machine {
+        out.append(",\"blocker\":{\"path\":");
+        put_string(out, path);
+        out.append(",\"range\":");
+        put_range(out, where, t.start - base, t.end - base);
+        out.push('}');
+    } else {
+        let column = seek_column(where, t.start - base);
+        format(out, "  blocked at ", path, ":", where.line + 1, ":", column + 1, "\n");
+    }
 }
 
 fn lint_json_facts(
@@ -40,6 +78,43 @@ fn lint_json_facts(
     }
     if e.element_bytes > 0 {
         format(out, ",\"elementBytes\":", e.element_bytes);
+    }
+    if e.needle_min >= 0 {
+        format(out, ",\"needleBytesMin\":", e.needle_min, ",\"needleBytesMax\":", e.needle_max);
+    }
+    if e.disjoint > 0 {
+        format(out, ",\"disjointStores\":", e.disjoint);
+    }
+    if e.read_start >= 0 {
+        format(out, ",\"readBytes\":{\"start\":", e.read_start, ",\"end\":", e.read_end, "}");
+        format(out, ",\"storeBounds\":{\"start\":", e.store_start, ",\"end\":", e.store_end, "}");
+        if e.back_edge {
+            out.append(",\"backEdge\":true");
+        }
+    }
+    if e.ownership.len > 0 {
+        out.append(",\"ownership\":");
+        put_string(out, e.ownership);
+    }
+    if e.paths > 0 {
+        format(out, ",\"checkedPaths\":", e.paths);
+    }
+    if e.skipped.len > 0 {
+        out.append(",\"skipped\":");
+        put_string(out, e.skipped);
+    }
+    if e.metric.len > 0 {
+        out.append(",\"metric\":");
+        put_string(out, e.metric);
+        if e.minimum >= 0 {
+            format(out, ",\"minimum\":", e.minimum);
+        }
+        if e.maximum >= 0 {
+            format(out, ",\"maximum\":", e.maximum);
+        }
+        if e.threshold >= 0 {
+            format(out, ",\"threshold\":", e.threshold);
+        }
     }
     if e.room >= 0 {
         format(out, ",\"spaceFor\":", e.room);
@@ -71,6 +146,7 @@ fn lint_evidence(
             t.end - s.text_start
         );
         lint_json_facts(p, row, out);
+        lint_veto_location(p, row, true, out);
         out.push('}');
     } else {
         let receiver = perf_label(p, e.receiver, row.d.source);
@@ -107,6 +183,37 @@ fn lint_evidence(
                 " operations"
             );
         }
+        if e.needle_min >= 0 {
+            format(out, ", needle ", e.needle_min, "..", e.needle_max, " bytes");
+        }
+        if e.disjoint > 0 {
+            format(out, ", disjoint stores ", e.disjoint);
+        }
+        if e.read_start >= 0 {
+            format(out, ", reads bytes [", e.read_start, ", ", e.read_end, ")");
+            format(out, ", store within [", e.store_start, ", ", e.store_end, ")");
+        }
+        if e.ownership.len > 0 {
+            format(out, ", ", e.ownership);
+        }
+        if e.paths > 0 {
+            format(out, ", checked storage paths ", e.paths);
+        }
+        if e.metric.len > 0 {
+            if e.maximum >= 0 {
+                format(out, ", between ", e.minimum, " and ", e.maximum, " ", e.metric);
+            } else if e.minimum >= 0 {
+                format(out, ", at least ", e.minimum, " ", e.metric);
+            } else {
+                format(out, ", unknown lower bound on ", e.metric);
+            }
+            if e.threshold >= 0 {
+                format(out, " (threshold ", e.threshold, ")");
+            }
+        }
+        if e.skipped.len > 0 {
+            format(out, ", skipped (", e.skipped, ")");
+        }
         if e.room >= 0 {
             format(
                 out,
@@ -125,5 +232,6 @@ fn lint_evidence(
             );
         }
         out.push('\n');
+        lint_veto_location(p, row, false, out);
     }
 }

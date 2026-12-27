@@ -34,6 +34,7 @@ fn build(
     for i in n {
         dst.pop();
     }
+    if b.output.len < 4 { return; }
     while b.output.len > 0 {
         b.output.pop();
     }
@@ -52,8 +53,8 @@ fn main() {
     build(
         b,
         dst,
-        "abcdef",
-        2,
+        "abcdefghijabcdefghij",
+        8,
         3
     );
 }

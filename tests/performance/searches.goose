@@ -54,12 +54,8 @@ fn answer(
 }
 
 fn main() {
-    answer("", "", 0);
-    answer("", "x", 0);
-    answer("ababa", "aba", 'a');
-    answer("aaa", "", 'b');
-    answer("a\0b", "\0", 0);
-    answer("x", "xy", 'x');
-    answer("abcdefghijklmno", "o", 'o');
-    answer("abcdefghijklmnopqrstuvwxyz0123456789", "89", 'g');
+    answer("abcdefgh", "abcdlmno", 'g');
+    answer("aaaabbbb", "aaaabbbb", 'z');
+    answer("abcx\0xxx", "aaaa\0bbb", 0);
+    answer("12345678", "09876543", '5');
 }

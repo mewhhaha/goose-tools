@@ -8,6 +8,7 @@ without executing the program, fetching packages or changing source. These check
 bin/goose-tools lint --list-rules
 bin/goose-tools lint --explain invariant-guard
 bin/goose-tools lint --json tests/performance/relations.goose    # four warnings, exit 1
+bin/goose-tools lint --explain-skipped tests/performance/shrink.goose
 bin/goose-tools lint --advice tests/performance/encoding.goose   # suggestions, exit 0
 bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 ```
@@ -30,6 +31,54 @@ Simple paths can supply `receiver` and `input`. For example, on
 When space is proven, `spaceFor` is a lower bound in elements on the room available before the loop.
 Adjacent calls can show `operations` and the end of the run. No count estimates time or hotness.
 
+## When lint withholds an edit
+
+Two questions matter. Does the substitution preserve the program? Is the cost it avoids
+large enough to justify suggesting it? Fewer source operations can mean more elapsed time.
+A new dependency, an early return, a slice check or a partial store can reverse the result.
+The conditions in this guide are specific to the [pinned toolchain](#limits-and-reproduction).
+The linter never executes or profiles the user's program.
+
+Use `--explain-skipped` to inspect matched candidates that failed a cost or ownership check.
+They have `severity: advice`, `evidence.skipped`, no replacement and no exit penalty. Add
+`--advice` for the optional rules. A failed safety match can be silent in both modes.
+`--no-fixes` does the same screening before it skips the edit trial.
+
+- `minimum`, `metric` and `threshold` give the lower bound and the reporting cutoff in the
+  same units. Growth loops can also report `maximum` when the known upper bound differs.
+  A missing minimum is unknown. A capacity gives only an upper bound on length.
+- `checkedPaths` counts successful paths through direct calls or storage checks. An edit
+  requiring multiple checks can inspect the same call more than once.
+- `ownership` describes the relation established at that site. `disjointStores` counts
+  intervening byte assignments outside the queried ranges. On a conflict, `readBytes`
+  and `storeBounds` can show the half-open read interval and the interval containing
+  possible writes, in bytes relative to the same storage. A range of possible writes
+  does not imply that every offset will be written. `backEdge: true` points to a store
+  that can reach the load on a later iteration.
+- `blocker` gives a path and source range for a contributing store, loan, call or expensive
+  consumer when one can be located. It may be in a different file. Text output gives its
+  location on a separate line. SARIF records a related location in UTF-16 coordinates.
+- `needleBytesMin` and `needleBytesMax` bound the substring. The pass pairs each needle with
+  the haystack at the same call before combining the results across callers.
+
+For example, the second `hash` in [disjoint.goose](tests/performance/disjoint.goose)
+can reuse the first result. The reads cover bytes 2 through 26. The two stores are at 1
+and 27, including a store through `buf[1..]`. Changing either index to 5 would invalidate
+the match. A write through an unrelated parameter is also a barrier because it may alias.
+The pass keeps each write and its original bounds check. In
+[intervals.goose](tests/performance/intervals.goose), it can also prove where a store
+lands over a literal loop range. A single possible hit blocks reuse for the whole loop.
+
+```goose
+let x: const u8[:] = buf[2..27];
+let tail = buf[1..];
+let a = hash(x);
+buf[1] = byte;
+tail[26] = byte;
+let b = hash(x); // can use a
+print(a, b, buf);
+```
+
 ## Default warnings
 
 | Rule | Checked evidence | Replacement or action |
@@ -40,37 +89,38 @@ Adjacent calls can show `operations` and the end of the run. No count estimates 
 | `duplicate-hash` | Same byte-slice `hash` twice | Reuse the first u64. |
 | `duplicate-comparison` | Same lexicographic byte comparison twice | Reuse the first i64. |
 | `duplicate-membership` | Same byte `contains` twice | Reuse the first boolean. |
-| `reuse-membership` | `position(s,q)` then `contains(s,q)` | Test `index >= 0`. |
-| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` | Test `first == 0`. |
-| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` | Test `last >= 0 && last + t.len == s.len`. |
+| `reuse-membership` | `position(s,q)` then `contains(s,q)` with four initial nonmatching bytes | Test `index >= 0`. |
+| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a nonempty needle that fits | Test `first == 0`. |
+| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a nonempty needle that fits | Test `last >= 0 && last + t.len == s.len`. |
 | `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. |
 | `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. |
-| `reuse-byte-test` | Equivalent byte membership tests, or two first-byte predicates | Reuse the boolean with the correct polarity. |
+| `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. |
 | `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
-| `first-byte-test` | Byte `position` is tested for equality or inequality with zero | Guard the empty slice and compare one byte. |
-| `prefix-test` | A byte `find` result is compared with zero. | Compare one prefix after checking the length. |
+| `first-byte-test` | Byte `position` is compared to zero and the first four bytes exclude the needle | Guard the empty slice and compare one byte. |
+| `prefix-test` | A byte `find` result is compared with zero for a fitting needle of 1–16 bytes. | Guard length and the first byte before comparing the prefix. |
 | `repeat-trim` | Inner trim already covered the outer boundary on a byte parameter | Keep the inner call. |
-| `remove-once` | The only operation after `contains(k)` removes the same integer key using the same read-only probe. | Drop the membership guard. |
-| `remove-loop` | Membership controls removal of the same integer key followed by a unit key step. | Break on a failed remove. |
-| `resize-zero` | An ordinary scalar buffer resizes to literal zero, without a fill expression. | Replace the general size and growth tests with `clear()`. |
-| `guarded-pop` | The same buffer is known to have at least the literal count being removed. | Use `pop_n(k)`, avoiding general resize checks. |
-| `counted-pop` | A counted loop discards scalar pops with a proven lower bound or the same length snapshot. | Rewind once, keeping a guard when zero trips are possible. |
-| `drain-loop` | A nonempty test guards only a discarded scalar pop from that buffer. | Keep one nonempty test and clear once. |
-| `bounded-truncate` | Discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
-| `wide-byte-load` | Separate raw byte reads assemble a little-endian word using disjoint arithmetic lanes. | Use shift and OR to expose a single wide load to direct Wasm. Avoid this after an overlapping byte store. |
-| `shift-left` | A forward loop copies an integer sequence to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
-| `shift-right` | A descending unit-step loop copies the preceding element to the same array. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
-| `bounded-fill` | A single integer literal is pushed for a fixed number of iterations known to fit. | Use one `resize` with that fill. |
-| `bounded-append` | All elements of a separate fixed integer array fit in the destination. | Append the entire input once. |
+| `remove-once` | A known integer key is probed for membership and removed on a hit. | Drop the membership guard. |
+| `remove-loop` | Membership controls at least four integer key removals with a unit step. | Break on a failed remove. |
+| `resize-zero` | An already empty scalar buffer resizes to literal zero, with no fill. | Use `clear()` or keep the preceding `clear()` and remove the duplicate reset. |
+| `guarded-pop` | At least four adjacent scalar removals fit the same buffer. | Combine the run into one `pop_n`. |
+| `counted-pop` | A counted loop discards at least four scalar pops with enough elements available. | Rewind once, retaining the zero-trip behavior. |
+| `drain-loop` | A nonempty test guards only a discarded scalar pop with at least four elements to drain. | Keep one nonempty test and clear once. |
+| `bounded-truncate` | At least four discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
+| `wide-byte-load` | Separate reads assemble disjoint lanes, with checked write history and uses of the word. | Use shift and OR to expose a single wide load to direct Wasm. |
+| `shift-left` | A forward loop copies at least 64 integer elements to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
+| `shift-right` | A descending unit-step loop shifts at least 32 elements of up to 16 bytes each. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
+| `bounded-fill` | At least 16 pushes of an integer literal fit in unloaned storage. | Use one `resize` with that fill. |
+| `bounded-append` | A separate fixed integer input of at least eight elements fits in the destination. | Append the entire input once. |
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
 | `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. |
 
-For example, with `s` and `t` both `const u8[:]`, the second initializer has a JSON `fix` with
-`newText` equal to `first == 0`.
+With immutable byte slices `s` and `t`, if every caller supplies a nonempty `t` that fits
+and both results are read, the second initializer can use `first == 0`.
 
 ```goose
 let first = find(s, t);
 let prefix = starts_with(s, t);
+print(first, prefix);
 ```
 
 Edits refer to the exact input snapshot. Apply disjoint replacements in descending byte order per
@@ -81,13 +131,16 @@ for performance results without unrelated compiler warnings.
 
 ### Why the query edits are narrow
 
-1. **Binding and scope.** Each reuse candidate is an inferred immutable declaration in a live block.
-   Its arguments resolve to immutable byte parameters in that function. Reuse requires identical
-   symbols, or the exact reversed pair for the comparison rule. The pass looks back at most eight
-   declarations. It can cross other approved queries and simple immutable scalar bindings such as
-   `let seen = index >= 0;`. Writes, shadowing, branches, unrecognized calls and conversions end the
-   window. The single-line token check rejects slices, discarded names and comments inside the
-   matched declaration. Comments between declarations remain untouched.
+1. **Binding and scope.** Each result is bound by an inferred immutable declaration in a live
+   block. Arguments are parameter values or checked immutable views. Compose constant half-open
+   intervals back to the same parameter, including a named slice's own `len` endpoint.
+   Two separate snapshots of a writable parameter remain distinct. The single-line token
+   check rejects discarded names, inline slices and interior comments. The pass looks back
+   at most eight statements. Shadowing, branching, arbitrary calls and unknown writes stop it.
+   Both results need a live use. Follow scalar copies, single local stores and simple by-value
+   parameters. Match each return to the call that supplied the value. An unrelated invocation
+   cannot rescue a discarded result. An observed use is a necessary cost check. A local use
+   can still disappear during optimization.
 2. **Effects and ownership.** The library source must equal the pinned file byte for byte. The checker’s
    mutation summaries and linear-effect lists veto candidates. An empty summary alone cannot prove
    purity. The pass also inspects the actual specialized helper graph and restricts it to the pinned
@@ -99,8 +152,13 @@ for performance results without unrelated compiler warnings.
    the linter withholds that edit and its suggestion. A program can print its own source length.
 3. **Order and traps.** The first operation remains where it was, including any assertion on empty
    `min` or `max`. On success a repeated read sees the same bytes. No addition, hash step or floating
-   point operation is reassociated. There is no intervening write or new allocation. In this group, no operation
-   moves across a branch or out of a loop.
+   point operation is reassociated. Intervening byte stores must miss every input on both
+   calls. This proof uses only local storage identity and checked offsets. No observation
+   about today's callers can make two parameter roots disjoint for this substitution.
+   A store index can use one stable induction variable plus a constant. Only a
+   literal count or literal half-open range establishes independence for this rewrite.
+   Distinct descriptor fields alone do not prove separate backing arrays.
+   No operation moves across a branch or out of a loop.
 4. **Related queries.** `position` returns -1 exactly on a miss. `find` returns zero on an empty
    needle. `rfind` returns the input length for an empty needle, and otherwise its successful result
    is at most `s.len - t.len`. The missing sentinel short circuits the suffix expression, so the sum
@@ -114,11 +172,29 @@ for performance results without unrelated compiler warnings.
    edit requires immutable `const u8[:]` and `u8` parameters and introduces no function lookup.
 6. **Direct tests.** The whole initializer of an inferred `let`, the full condition of `if` or
    `while` and an explicit, single-value `return` can use the guarded byte test. For a byte slice
-   needle, `find(s, t) == 0` becomes `t.len <= s.len && s[..t.len] == t`. The empty needle matches,
-   and an overlong needle never reaches the slice. Inequality uses the short-circuit complement.
+   needle, `find(s, t) == 0` becomes
+   `t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)`.
+   The empty needle matches. The length guard protects both first-byte reads and the slice.
+   The first-byte check retains the cheap rejection path of `find`. Inequality uses the
+   short-circuit complement.
    The compiler synthesizes byte equality and no `starts_with` lookup is introduced. These edits
    do not extend to `rfind`. Nested conditions, comments inside the expression and call arguments
    are left alone or get separate advice.
+
+The **cost checks** for these proofs are separate.
+
+- For `reuse-membership`, `reuse-byte-test` and the direct byte test, prove at least four
+  initial nonmatches in decoded literal bytes, a constant fixed array or a known fill
+  of fresh storage. A matching initial byte, an unknown needle or a possible write
+  to the prefix can make the original search cheaper. A four-byte fill can prove
+  what a search will read. The separate wide-load check still requires a bulk
+  initializer to avoid a stall behind individual byte stores.
+- Require a nonempty fitting needle for prefix, suffix, prefix predicate and search-hit
+  reuse. For the direct prefix replacement, also require at most 16 bytes. The general
+  expression still handles empty and oversized needles correctly.
+- Across stores, support duplicate queries and reversed comparisons on at least four bytes
+  per slice. The byte hash must take its longer `hash_lanes` path, above 24 bytes. A secondary
+  substring must fit. Other pairs across stores lack measurements and get no replacement.
 
 These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is
@@ -142,6 +218,11 @@ outside this model. Never apply edits to a stale document.
   On the terminating miss, `remove` returns false without modifying the table or evaluating the
   step. The new `loop` preserves the line boundaries, including the line of a possible overflow.
 
+Misses matter. Removing the guard can cost more on a miss. For a recommendation require
+an immediately preceding insertion of the same key or a checked consecutive run with
+a known starting key. For `remove-loop`, at least four distinct hits must follow from that
+run. The terminating miss and the original update's overflow behavior still matter.
+
 ### Buffer edits
 
 The direct Wasm `cg_array_builtin` lowering stores the length and rewinds the region cursor.
@@ -150,9 +231,17 @@ element width. A shrink by `k` moves it back by exactly `k` elements. Clearing s
 There is no capacity change or element destructor in the permitted scalar layout. Both spellings
 resolve to array member builtins, which have priority over same-named functions in goosew.
 
-- `resize-zero` accepts the literal with no fill. Even a discarded fill expression could have effects.
-- `guarded-pop` needs a fresh proof from the first statement of a true branch, a preceding early
-  return on the opposite condition or an immediately preceding push of an ordinary scalar.
+- `resize-zero` accepts literal zero with no fill. Even a discarded fill expression could
+  have effects. Require an already empty receiver because measurements on nonempty resets
+  went both ways. In `a.clear(); a.resize(0);` keep the first statement instead of clearing
+  twice. Require the same checked receiver, simple statements and whitespace alone between
+  them. Preserve every line ending, including CRLF. Comments between the two block fusion.
+- `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
+  `resize(a.len - k)` calls on one receiver. Each count is a positive literal. The sum
+  must fit at entry, proving every prefix fits, with no intervening observation of the
+  partially shortened buffer. Preserve line breaks and decline gaps containing comments.
+  A lone `resize` can beat `pop_n` on x64. The safety bound can come from the first
+  statement of a true branch or a preceding early return on the opposite condition.
   A completed read of `a[j]` proves at least `j+1` elements for a nonnegative literal index.
   A completed read of `a[a.len-k]` proves at least `k`. The read stays in place, including its
   bounds trap. This fact can also come from the final comparison in a guard, or an indexed
@@ -161,13 +250,18 @@ resolve to array member builtins, which have priority over same-named functions 
   to a distinct owner with a side-effect-free index and value also preserves the prior
   read's bound. The store, including any index failure, stays in place.
   A successful indexed read may cross one read-only branch test, or a single checked
-  left shift that cannot change length. This includes a tested first element followed
-  by a shift and one removal. No fact crosses an opaque call, an arbitrary loop or a back edge.
-  Only the last operand of a conjunction can establish
-  a fresh bound. When the bound is unknown, the resize and pop traps may differ.
+  left shift that cannot change length. No fact crosses an opaque call, an arbitrary
+  loop or a back edge.
+  Only the last operand of a conjunction can establish a fresh safety bound.
+  The cost check is stricter. When a length guard supplies the proof, require a
+  separate bound **before** the test that establishes entry into the removal path.
+  An equality guard needs an exact length. Charge every earlier adjacent conditional
+  batch its full possible consumption. An unknown condition, a conjunction or even one
+  short caller can veto the change with `guard-frequency`. Combining calls in a branch
+  that rarely executes has made the enclosing loop slower on x64.
 - `drain-loop` changes `while` to `if` and `pop` to `clear`. It keeps the initial guard so an empty array
   receives no write. Even a multiline replacement preserves every comment and line break.
-- `counted-pop` checks the same lower bound for a literal count of two or more.
+- `counted-pop` checks the same lower bound for a literal count or uses a length snapshot.
   `for i in 4 { a.pop(); }` becomes `a.pop_n(4);` only where four elements are available.
   For `for i in k..a.len`, a nonnegative literal `k` and the single length snapshot give
   exactly `max(0, original_len - k)` removals. The edit is `if a.len > k { a.resize(k); }`.
@@ -179,27 +273,58 @@ These checks require the same checked receiver path. Indexed receivers, explicit
 owning or linear elements and ambiguous specializations are excluded. Buffer builtins work in
 programs without an import of `std`. The same thread, unsafe-cast and embedded-source vetoes apply.
 
+All three loop edits, including `bounded-truncate` below, require a lower bound of four
+discarded elements. Replacing a short loop can add a branch and length arithmetic.
+
 ### Bulk edits with a space proof
 
-Both bulk edits require a local mutable buffer, a single push, exactly matching ordinary integer
-elements and a fixed count of at least eight. The count threshold keeps very small cases out.
-The checked iteration source is either an integer literal or a separate fixed array parameter
-passed by value. No discarded call, cast, reference binding, effectful fill or loop exit qualifies.
-The same thread, unsafe-cast and embedded-source restrictions apply. The replacement keeps
-the line breaks inside the braces so later `src_line()` observations still agree. Comments
-or line breaks inside code that the edit would discard prevent a fix.
+A single push must write an ordinary integer to a stable local buffer, a checked reference
+or a direct array field. A fill needs at least 16 iterations of a literal count. An append
+needs at least eight elements in a separate fixed array, declared locally or passed by value.
+The different cutoffs account for the setup cost of a resize on previously used storage.
+Neither operation may discard calls, casts, reference bindings, effects or early exits.
+Line breaks stay inside the replacement so later `src_line()` observations agree.
+Comments or line breaks inside a discarded header or method call prevent a fix.
+
+These are alternative proofs of room before the loop. Each one retains the operation that
+established the bound, including any trap.
 
 - A fresh empty limited array or a just-cleared one proves space through its static capacity.
   For `var a: u8[..16] = []; for i in 16 { a.push(7); }` the edit is `a.resize(16, 7);`.
-- For a growable array, a successful `a.pop_n(k)` immediately before the loop proves that
-  `a.len + n` for `n <= k` fits the old length and byte extent. The original pop and its
-  potential trap stay in place. The pinned lowering rewinds the region without shrinking
-  its allocation. A fill uses `a.resize(a.len + n, value)`. Appending a separate fixed
-  input uses `a.append(input)`. Both publish the final length once, with no possible growth
-  of the allocation or intervening observation of the partial result.
-- `clear()` on a growable array proves no minimum capacity. An intervening call, a different
-  owner, unknown input length or insufficient space also blocks the edit. Avoid assuming
-  that an early allocation failure and failure on a later push would be interchangeable.
+- A literal reservation such as `var a: u8[..] = [..40];` proves room for 40 elements.
+  With an intervening `a.resize(8, 1);`, only 32 are available. The edit extends the
+  existing prefix. The same subtraction works on a limited array with fixed capacity.
+  A variable reservation does not establish a literal capacity.
+- A growable array that just held 64 elements can hold 64 again after `clear()`. This
+  requires an immediately preceding successful resize to a known size. A clear alone
+  proves nothing about available capacity.
+- A successful `a.pop_n(k)` on a growable array proves that `a.len + n` for `n <= k`
+  fits the old length and byte extent. One intervening literal push spends one of
+  those slots. The pinned lowering rewinds the region without shrinking its allocation.
+
+See [reserved.goose](tests/performance/reserved.goose) and
+[fields.goose](tests/performance/fields.goose). A nonempty fill uses
+`a.resize(a.len + n, value)`. A copy uses `a.append(input)`. Both publish the final
+length once. Neither can grow the allocation or expose a partial result. An unknown
+capacity, insufficient space or an unsupported intervening effect blocks the edit.
+A failure during one early allocation and a failure after several pushes can differ.
+
+The growth checks also cover opt-in rewrites to resize, concatenate or append.
+Goose can accept `push` and reject `resize` on the same buffer. Follow references,
+immutable slices, field ownership, direct caller arguments and the checker's exported
+provenance. Check aggregate holders, earlier arguments, partially built expressions,
+assignment targets and active iteration views. For example, `consume(a[..], grow(a))`
+may hold the slice during `grow`. A completed scalar read or print can end a local
+view's use, but a deferred read or a later iteration can keep it alive.
+Unknown holders veto the resize suggestion. Both inputs to a concatenation must
+be separate from its destination. The input slices may overlap each other.
+
+Check actual arguments together at each call. If `a` and `b` are distinct local arrays,
+`copy_into(a,b)` and `copy_into(b,a)` both pass the separation check. A single
+`copy_into(a,a)` invalidates that conclusion. Combining the possible sources and
+destinations independently would lose this distinction. An outstanding borrow can be
+hidden inside a record. The analysis checks the underlying roots and subsequent uses
+before treating an immutable local holder as expired.
 
 ### Invariant queries in nonempty loops
 
@@ -244,8 +369,7 @@ to reflow them. Unknown trip counts and other unsupported layouts can still rece
 `while a.len > cursor { a.pop(); }` becomes `if a.len > cursor { a.resize(cursor); }` only
 for ordinary growable scalar storage and a stable, nonnegative i64 limit. With the guard true
 the requested length is strictly smaller, so no fill, allocation or new failure can occur.
-The empty path stays untouched. This removes a loop, with a tradeoff on very short tails.
-In the one-element `tails.goose` case the general resize adds a branch and a multiplication.
+The empty path stays untouched. An unknown or shorter tail receives no edit.
 
 Evidence can come from a positive literal, an immutable saved size, a fresh branch test or
 a locally tracked cursor. For the last case the compiler establishes a nonnegative literal or
@@ -289,20 +413,11 @@ in bounds, so `1 <= i < s.len`. The next index is representable and the two rema
 views have the same length, possibly zero. A short suffix can cost more. The actual CLI
 edit keeps line breaks in place. Run `fmt` separately for the layout above.
 
-Only successful transfers can benefit. A limited array has a static capacity, even
-when passed by reference. With displacement `d`, a successful source index must be
-at least `d`. A later literal start tightens this lower bound. If capacity minus
-the lower bound is below two, no repeated copy is possible. For byte elements,
-skip this suggestion when even a full array permits fewer than 16 transfers.
-This is a reporting policy. It never justifies removing the bounds checks.
-
-In a Linux x86-64 Wasm-AOT sweep over full limited byte arrays, moves of one to
-four positions usually cost more. The crossover varied with loop form and build
-profile. At eight positions the counted form could win while a range with the
-same copies lost. The first sweep favored all three forms at 16, 20, 24, 32 and
-64 positions in both profiles. Other targets can differ. The length of a growable
-array, a slice or a partially full limited array can still make a proposed move
-too short to pay off.
+The cost check needs a **lower** bound of 64 transfers on every supported path.
+It uses the minimum source length and the maximum starting index or displacement.
+A capacity of 64 alone says nothing about the live length. In matched byte-array runs
+on x64, even a counted loop and a range with the same eight transfers could favor
+different implementations. The conservative cutoff leaves out some profitable moves.
 
 The opposite loop `a[i] = a[i - 1]` propagates earlier writes. Different receivers may
 alias and a mismatched shift can trap. Neither case gets a replacement.
@@ -341,26 +456,18 @@ if i > start {
   and packed records of integer and boolean fields whose checked offsets cover every byte.
   References, padding, conditional scans, overloaded operations and extra updates prevent
   a rewrite. A descending loop that propagates earlier writes also fails the test.
-- Suppress known negative limits, impossible fixed-array starts and shifts known to
-  move at most one element. For byte-sized slots, also skip shifts bounded above by
-  eleven elements. Skip records larger than 32 bytes. These reporting limits reflect
-  the paired array and record trials below. They cannot predict a break-even
-  point on another target. Use the fixed extent, checker’s constant evaluator
-  and immediately preceding initializers only to suppress reports. The replacement
-  does not depend on these estimates.
+- Require a counter initialized immediately before the loop and establish at least
+  32 transfers per invocation. A checked length minus one or a bounded initial
+  index must put the first write inside the array. Exclude elements wider than
+  16 bytes. The safety checks above remain even with a known trip count.
 
 The direct Wasm builtin uses overlapping `memory.copy`. For records, this can combine many
 small copies of exactly the same total byte count. The slice checks can cost more on short
 shifts. The actual edit preserves line breaks. Run `fmt` separately for the layout above.
 
-In a Linux x86-64 Wasm-AOT sweep, shifts of five through eight bytes lost time with
-both fixed and growable storage. At nine through eleven bytes the results varied.
-Twelve was the first tested length that consistently favored a move across the two
-storage kinds, literal and signed lower limits and both build profiles. For records
-with i64 fields, shifts of 48-byte records could lose even on long runs at `-O2`.
-The checker can see a record's size. It often cannot bound the number of transfers.
-In particular, a signed runtime limit can leave just the first checked assignment
-and a zero-length move. Check the actual distribution before taking an edit.
+Short copies can lose on slice setup. Wide records can lose even on long runs. The
+cutoffs are empirical margins for the measured Linux x86-64 Wasm-AOT backend.
+They do not predict a universal break-even point.
 
 ### Little-endian byte assembly
 
@@ -380,13 +487,26 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
 - Only a complete initializer, simple assignment or explicit return qualifies.
   A partial expression, an intervening call, a different base, an interior comment,
   dynamic offsets, reversed lanes and code already joined with OR are left alone.
-- After a narrow store, a wide load that includes the stored byte can be slower
-  than separate reads. Withhold the finding for a recognized adjacent byte assignment
-  to any lane, including at a live direct call to a one-argument reader. Match the
-  checked buffer and either constant positions or the same index plus literal
-  offsets. A single such caller is enough to withhold the edit everywhere in this
-  entry. This filter cannot track all aliases, indirect calls or store histories.
-  Measure the actual callers, especially when collecting bytes into a mutable buffer.
+- A wide load can stall behind a narrower store to any of its lanes. Trace the base
+  to a literal, a checked bulk initialization or a known local owner on **every**
+  supported path. Follow helpers and sibling arguments. Inspect earlier statements,
+  both possible branches and each loop back edge, including stores after the load.
+  With an increasing index, a store at `i + 4` can feed a later four-byte read at `i`.
+  Earlier offsets, separate storage and disjoint checked fields can pass. A table of
+  descriptors, a dynamic list of individual byte stores, an opaque call or a possible
+  overlap blocks the edit.
+- Check what uses the loaded word. An integer divide or remainder can conceal a load saving
+  or reverse it. Follow the word through scalar computations, assignments, direct calls,
+  returns, simple fields, fixed arrays, lookup results and loop-carried values. A word
+  used as an index can feed another divide via the selected element. A read of an unrelated
+  field or a different constant cell is irrelevant. An earlier read can only establish a
+  use across iterations of a supported loop when the slot outlives the loop. Unknown
+  aliases can veto a change but cannot justify a live use.
+- The division check recognizes the pinned backend's reductions, including unsigned
+  division by a positive literal power of two. Narrow integers also need this check.
+  It withholds the edit on an unresolved
+  consumer, a possible expensive division or an unobserved result. This is a conservative
+  dataflow check. It cannot predict instruction scheduling or microarchitectural stalls.
 
 ## Opt-in suggestions
 
@@ -402,9 +522,9 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
 | `loop-boundary` | An unchanged prefix or suffix test guards a scalar update. Cache the test on the first iteration. |
 | `front-insertion` | `insert_at` at zero can move the suffix each time. Consider a reversed batch. |
 | `front-removal` | `remove_at` at zero shifts remaining elements. Consider a head cursor or queue. |
-| `pop-loop` | A counted loop discards one pop each time. Consider `pop_n` for valid counts. |
-| `offset-shift` | A suffix shifts down starting at a variable offset. Check bounds and addition overflow before considering `move_from`. |
-| `truncate-loop` | A loop tests length and discards individual pops down to a separate bound. Consider a guarded `pop_n` after validating the threshold. |
+| `pop-loop` | A counted loop discards one pop each time. Short runs can favor individual pops. Check counts, underflow and partial removals. |
+| `offset-shift` | A suffix shifts down at a variable offset. Slice setup can cost more on short tails. Check addition, bounds and zero trips. |
+| `truncate-loop` | Individual pops stop at a separate bound. Measure the discarded length. A bulk change can cost more on short tails. |
 
 The query rules accept a count, a half-open range with a parameter end, or by-value iteration over
 a constant byte slice. The only write must be a narrowly recognized update to a fresh scalar. A search result
@@ -418,23 +538,35 @@ The mutation rules require review of all intermediate states and failure points.
 | `push-loop` | One unchanged scalar is pushed per source element. Consider `append`. |
 | `indexed-append` | Consecutive source indices feed pushes. Consider one slice append. |
 | `offset-append` | Each push reads a fixed base plus the loop counter. Check offset arithmetic and empty ranges before slicing. |
-| `indexed-conversion` | A counter reads consecutive elements, widens or wraps each integer, and grows the output on every push. Check the range, partial writes and initialization cost before pre-sizing. |
-| `convert-push` | An unsigned conversion also updates length per element. Benchmark pre-sizing and converting into slots against extra initialization. |
+| `indexed-conversion` | A counter reads and converts consecutive elements. Pre-sizing can add an initialization pass even on long runs. Measure the conversion and the destination writes together. |
+| `convert-push` | An unsigned conversion updates length per element. Pre-sizing and overwriting the new slots has shown opposite costs at `-O0` and `-O2`. |
 | `fill-loop` | One invariant scalar is pushed for each integer iteration. Check whether one resize with fill is legal. A live slice can prevent it. |
 | `multiple-fills` | Two independent buffers receive invariant values in one loop. Check separate bulk resizes. |
 | `bulk-push` | The actual `push_n` specialization loops over builtin push. Consider a checked final length and resize. |
-| `byte-pushes` | Adjacent byte pushes publish length separately. Includes wrapping casts of immutable integers, literal shifts and masks. Consider a fixed append of two to eight bytes. |
-| `literal-byte-loop` | A loop pushes a short fixed list of literal bytes. Consider a fixed byte append. |
-| `packed-bytes` | Fixed shifts extract two to eight bytes from one scalar, including descending shifts in big-endian writers. Preserve shift order and conversions in a fixed append. |
-| `literal-appends` | Adjacent literal appends grow one destination separately. Consider combining literals. |
+| `byte-pushes` | Adjacent byte pushes publish length separately. A fixed append of two to eight bytes has a specialized `-O2` path. Argument setup can cost more at `-O0`. |
+| `literal-byte-loop` | The loop pushes a short fixed list of literal bytes. A fixed append has shown opposite costs across profiles. |
+| `packed-bytes` | Fixed shifts extract two to eight bytes, including in big-endian order. A fixed append can cost more at `-O0`. Preserve shifts, conversions and failure order. |
+| `literal-appends` | Each literal append extends the same buffer. Combining literals changes copy costs, alignment and the order of partial writes. |
 | `contiguous-appends` | Adjacent slices touch at the same checked endpoint. Consider a single append. |
-| `resize-tail` | A length minus a positive constant uses general resize code. Consider `pop_n`. |
-| `resize-push` | General resize and fill are used to add one scalar. Consider `push`. |
+| `resize-tail` | A length minus a positive constant uses general resize code. A single `pop_n` has mixed measured cost. |
+| `resize-push` | General resize and fill add one scalar. A single `push` can still run slower. |
 | `resize-tail-copy` | A saved length and the same increment identify an entire newly filled tail overwritten by `copy_from`. Consider appending only a slice already available before growth. |
 | `resize-copy` | An empty buffer grows with fill before every slot is overwritten from a consecutive input. Consider appending that prefix. |
 | `resize-fill` | The same full overwrite uses one scalar. Consider supplying it directly as the resize fill. |
 
-The backend’s fixed-byte append path is specific to `-O2`. Packing can be slower at `-O0`.
+For growth loops, the linter checks the destination's ownership before considering the size.
+It follows direct helper calls, including a count passed separately from the input. If every
+known run is short and all paths are covered, it withholds the suggestion. The cutoffs are
+8 elements for copies and 16 for fills and conversions. Mixed and unknown counts can still
+produce opt-in observations about length updates, without a recommended substitution.
+For example, if calls to the same loop supply 2 and 64 bytes, the bounds can be
+`minimum: 2`, `maximum: 64`, `threshold: 8`. A single observed call with 64 bytes cannot
+promise the others are large. These cutoffs are conservative screening criteria. Actual break-even points vary.
+
+Conversion loops only describe the tradeoff. A resize can write each new slot twice,
+once during initialization and again during conversion. Even a large input can lose time
+on the first pass. The backend’s fixed-byte append path is specific to `-O2`. Packing
+can be slower at `-O0`.
 Check overlaps, source stability, existing length, integer overflow, available space, borrow
 lifetimes and partial writes. Two different reference parameters can alias. Syntactic inequality
 of their names gives no disjointness guarantee.
@@ -521,21 +653,29 @@ Review any write observable through another view.
 
 | Rule | Evidence and alternative to measure |
 | --- | --- |
-| `dictionary-seen` | An early exit on membership is followed by insertion of a literal marker. Consider testing whether `insert` returned true only if replacing a hit and growth on hits are acceptable. |
-| `dictionary-helper` | A resolved helper starts with `get` on the same parameters just tested by `contains`. Both reach the same read-only probe definition. Consider passing the result through. |
+| `dictionary-seen` | An early exit on membership precedes insertion of a literal marker. Unconditional `insert` can be slower on hits, overwrite a marker and grow the table. |
+| `dictionary-helper` | On a hit a resolved helper starts with `get` on the same parameters just tested by `contains`. Both reach the same read-only probe. Measure hit rates and check lifetimes. |
 | `dictionary-accumulate` | A lookup conditionally adds to a scalar before insertion of the total under the same key. Consider `update` after checking the scalar’s later uses, arithmetic and growth order. |
 | `dictionary-reserve` | A fresh literal dictionary receives the consecutive loop indices. At least six distinct keys trigger growth beyond eight slots. Consider `reserve`. |
-| `dictionary-get` | `contains` and `get` call the same probe for the same integer key. Test the optional result once. |
-| `dictionary-remove` | A hit leads to a second identical probe. Consider using the removal result. |
-| `dictionary-insert-missing` | A miss is followed by a slot search. Consider `get_or_insert`. |
+| `dictionary-get` | On a hit `contains` and `get` call the same probe twice. On a miss only one probe runs. |
+| `dictionary-remove` | A hit leads to a second identical probe. Removing the guard can slow down misses. |
+| `dictionary-insert-missing` | A miss is followed by a slot search. Even on a hit `get_or_insert` checks room and can grow the table. |
 | `dictionary-upsert` | A membership test precedes the same specialized slot lookup on either branch. The callback overwrites the value with the integer inserted on a miss. Consider one `insert`. |
-| `dictionary-replace` | A hit is followed by a room check and slot search. Consider assignment through `get`. |
+| `dictionary-replace` | A hit is followed by a room check and slot search. Assigning through `get` skips growth and can change slot order. |
 
 These rules require the pinned dictionary and standard library. The true branch may rely on a
 final membership test in an `&&` chain. The two-branch check requires the membership test alone,
 one call per branch and a single checked assignment to the callback parameter. Reservation requires a literal count
 between 6 and 16,777,216, one index-keyed insertion per iteration and a simple scalar value.
 Review eager evaluation, growth on hits, memory use, iteration order and lifetimes of returned references.
+
+For example, consider five entries in eight slots. The pinned `dict_room` tests
+`(count + 1) * 3 > slots.len * 2` **before** looking up the key. Even if every key
+is present, replacing a membership guard with `insert` or `get_or_insert` can grow the
+table from 8 to 16 slots. Assigning through `get` instead of inserting on a hit can
+make the opposite change. The [differential tests](tests/performance/differential.py)
+check that the keys and values still agree while the slot counts differ. These cases
+never receive edits.
 
 ## Limits and reproduction
 
@@ -555,6 +695,14 @@ dead branches, short-circuited operands and empty loops. For a check-only progra
 uses the checker's reachable declarations. It cannot prove arbitrary reachability, alias disjointness
 or purity. It can miss indirect calls, closures, dispatch, generic specializations, other library
 versions, complicated control flow and user-defined equivalents. These are deliberate limits.
+
+For input-dependent costs the linter follows up to 12 nested direct call edges in the
+storage walk, checks each actual argument in its formal position and stops on a function
+used as a value, open entry points, recursion or exhausted analysis budgets. It tracks
+nonnegative i64 ranges only where operations cannot wrap. It does not infer exclusive
+ownership from a name, or purity from missing effect information. The byte-store analysis
+supports one affine induction variable per address. More general pointer arithmetic,
+path predicates, register pressure and CPU cache state remain outside the model.
 
 The walk tracks true, false and unknown through built-in boolean negation,
 short circuits and boolean equality. It inspects at most 64 logical nodes per
@@ -586,9 +734,10 @@ On Linux x86-64, run from the repository root.
 GOOSEW_DAEMON=0 GOOSE_TEST_PERFORMANCE=1 GOOSE_OPT=-O2 ./build.sh
 python3 -B tests/test_lint.py
 python3 -B tests/test_performance.py
+python3 -B tests/test_costs.py
 python3 -B tests/performance/measure_lint.py --rounds 9 tests/performance/costs.goose
 # With goosew and wtime-aot on PATH, or set GOOSEW and WTIME_AOT
-python3 -B tests/performance/measure.py
+python3 -B tests/performance/measure.py --json --rounds 32 >build/pairs.jsonl
 # Optional, with WABT 1.0.39 on PATH or WASM2WAT and WAT2WASM set
 python3 -B tests/performance/measure_work.py first-byte-test reuse-search-hit
 python3 -B tests/performance/measure_work.py >build/work.jsonl
@@ -597,29 +746,44 @@ python3 -B tests/performance/measure_work.py >build/work.jsonl
 Repeat the build and tests with `GOOSE_OPT=-O0`. The extra build step applies every emitted edit
 form separately and in combination and rechecks the result. It compiles and runs the edit tests
 and each manual alternative in [differential.py](tests/performance/differential.py) at both optimization
-levels. Set `WASM2WAT` to a compatible executable to also record structural evidence. The examples
+levels. Separate tests check small inputs, early returns and shared storage where the same
+substitution is withheld. Set `WASM2WAT` to a compatible executable to also record structural evidence. The examples
 compare finite inputs. Passing them cannot prove a manual rewrite safe for other callers.
 The timing scripts report matched process timings, including startup. The example runner
-covers every default warning and selected manual alternatives. For one rule, run
+covers every default warning and selected manual alternatives. It checks the CLI's actual
+edit byte for byte, alternates execution order, discards three warm-up pairs and checks
+identical output and exit status. JSON distinguishes `cli`, `withheld` and `manual` cases.
+Each record includes raw elapsed samples and child CPU samples under `cpu`. In each pair
+the original is first in the data, even when it ran second. Negative `paired_percent`
+quartiles mean less time. Compare `original_first_pct` with `edited_first_pct` to spot
+order sensitivity. Rerun on a quiet machine with representative inputs. A change to a
+fixture, toolchain, layout or host can change the result. For one rule, run
 `python3 -B tests/performance/measure.py shift-right`. This includes long byte shifts,
 one-to-four-byte shifts and packed records. Use `shift-right/short` to isolate the small input.
 The tests require exact CLI replacements for warning cases and a clean result on every
 alternative. For forward shifts, run
 `python3 -B tests/performance/measure.py shift-left --known-bytes 8`.
-Repeat at 16 to test the other side of the capacity filter. Each byte count runs
+Repeat at 64 to cross the reporting threshold. Each byte count runs
 a range, a counted loop and a variable offset on the same full limited array.
 
 For descending shifts, probe a known byte count with
 `python3 -B tests/performance/measure.py shift-right --known-bytes 8`.
-Repeat at 12 to cross the reporting threshold. Both storage kinds and both lower
+Repeat at 32 to cross the reporting threshold. Both storage kinds and both lower
 limits use identical inputs within each pair. To vary a record's number of i64
 fields use `python3 -B tests/performance/measure.py shift-right --record-words 6`.
-Repeat at 3 for a narrower record. Excluded cases measure a manual change and
+Repeat at 2 for a narrower record. Excluded cases measure a manual change and
 require a clean lint result on both versions.
 
 For the excluded store-before-read order, use
 `python3 -B tests/performance/measure.py wide-byte-load --store-control`. This control
 compares a manual change with the original on the same input. Both must be lint-clean.
+Try `wide-byte-load/field-mask` and `wide-byte-load/field-divide` to move a costly
+operation between two callers of one helper. `reuse-suffix/too-long` and
+`reuse-byte-test/early` isolate the cheap exit paths. `guarded-pop/rare` checks a
+removal branch that succeeds once in 32 iterations. Compare `byte-pushes/pair` at
+both optimization levels. `dictionary-seen/hits` and `dictionary-insert-missing/hits`
+time an all-hit table at the growth boundary. Those last two timing samples compare
+logical output and omit slot counts. These are control experiments.
 Wall-clock times are never test thresholds.
 
 `measure_lint.py` accepts

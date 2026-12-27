@@ -62,8 +62,14 @@ fn work(
 
 fn main() {
     work(
-        "",
-        "",
+        "eight more bytes",
+        "more",
+        32,
+        0
+    );
+    work(
+        "xxx",
+        "x",
         0,
         0
     );

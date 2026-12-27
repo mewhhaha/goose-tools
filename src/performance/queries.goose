@@ -1,6 +1,7 @@
 // A closed set of byte queries in the pinned standard library. The
 // checker's effect summaries are a veto only. They are not a purity oracle.
 import performance.evidence;
+import performance.views;
 import performance.facts;
 import performance.invariants;
 
@@ -215,7 +216,8 @@ fn perf_query(
     scopes: const Scopes&,
     lib: i64,
     id: i64,
-    owner: i64
+    owner: i64,
+    views: bool = false
 ) -> const u8[:] {
     let name = perf_std(p, lib, id);
     if !perf_query_name(name) { return ""; }
@@ -243,7 +245,10 @@ fn perf_query(
         let a = p.nodes[arg];
         if a.kind != N_NAME || a.symbol < 0 || a.type_id < 0 { return ""; }
         let s = p.symbols[a.symbol];
-        if s.owner != owner || s.flags != S_PARAMETER || s.type_id != a.type_id {
+        if s.owner != owner ||
+            s.type_id != a.type_id ||
+            s.flags != S_PARAMETER &&
+            (!views || perf_view(p, arg, owner).root < 0) {
             return "";
         }
         let t = p.types[a.type_id];

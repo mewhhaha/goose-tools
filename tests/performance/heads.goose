@@ -32,12 +32,9 @@ fn answer(
 }
 
 fn main() {
-    answer("", "", 0);
-    answer("", "x", 1);
-    answer("ababa", "aba", 'a');
-    answer("ba", "a", 'a');
-    answer("abc", "abcd", 'b');
-    answer("a\0b", "\0", 0);
+    answer("ababa", "aba", 'x');
+    answer("baaaa", "a", 'x');
+    answer("abcde", "abcd", 'e');
+    answer("abcd\0b", "\0", 0);
     answer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "aaaaaaaaaab", 'b');
-    answer("abcdefghijklmnopqrstuvwxyz", "", 0);
 }

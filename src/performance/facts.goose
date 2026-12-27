@@ -18,6 +18,29 @@ struct PerfEvidence {
     element_bytes: i64 = -1,
     operations: i64 = -1,
     room: i64 = -1,
+    extend: bool = false,
+    paths: i64 = -1,
+    minimum: i64 = -1,
+    maximum: i64 = -1,
+    threshold: i64 = -1,
+    metric: const u8[:] = "",
+    skipped: const u8[:] = "",
+    // Optional source token that blocked the edit, possibly in an importing caller.
+    blocker: i64 = -1,
+    ownership: const u8[:] = "",
+    // Exact calls already accepted by perf_query. Never infer purity
+    // of a different call from its spelling or its effect summary.
+    query: i64 = -1,
+    also: i64 = -1,
+    disjoint: i64 = 0,
+    // Half-open byte offsets relative to the same checked owner.
+    read_start: i64 = -1,
+    read_end: i64 = -1,
+    store_start: i64 = -1,
+    store_end: i64 = -1,
+    back_edge: bool = false,
+    needle_min: i64 = -1,
+    needle_max: i64 = -1,
 }
 
 struct LintRow {
@@ -27,6 +50,7 @@ struct LintRow {
     advice: bool = false,
     reuse: i64 = -1,
     expression: i64 = -1,
+    site: i64 = -1,
     negate: bool = false,
     evidence: PerfEvidence = PerfEvidence {},
 }

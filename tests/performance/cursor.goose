@@ -24,6 +24,7 @@ fn run(s: const u8[:], extra: const u8[:]) {
         a.pop();
     }
     print(a);
+    if a.len < 6 { return; }
     while a.len > 2 {
         a.pop();
     }

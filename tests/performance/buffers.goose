@@ -71,12 +71,13 @@ fn run(
 fn main() {
     var p = P {};
     var out: u8[>..] = [];
+    out.resize(0);
     run(
         out,
-        "abcdef",
+        "abcdefghijklmnopqrstuvwxyz0123456789",
         0,
-        2,
-        2,
+        16,
+        16,
         p
     );
 }

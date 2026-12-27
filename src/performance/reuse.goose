@@ -117,7 +117,7 @@ fn perf_same_inputs(
     var x = a.first;
     var y = b.first;
     while x >= 0 && y >= 0 {
-        if p.nodes[x].symbol != p.nodes[y].symbol { return false; }
+        if !perf_same_input(p, x, y) { return false; }
         x = p.nodes[x].next;
         y = p.nodes[y].next;
     }
@@ -189,9 +189,9 @@ fn perf_pair(
     let same = a.symbol == b.symbol && a.type_id == b.type_id;
     let reversed = same &&
         name == "compare" &&
-        p.nodes[a.first].symbol != p.nodes[b.first].symbol &&
-        p.nodes[a.first].symbol == p.nodes[p.nodes[b.first].next].symbol &&
-        p.nodes[b.first].symbol == p.nodes[p.nodes[a.first].next].symbol;
+        !perf_same_input(p, a.first, b.first) &&
+        perf_same_input(p, a.first, p.nodes[b.first].next) &&
+        perf_same_input(p, b.first, p.nodes[a.first].next);
     if !reversed && !perf_same_inputs(p, a, b) { return false; }
     if first.test != 0 || second.test != 0 && a.type_id == TYPE_BOOL {
         return perf_boolean_pair(
@@ -225,7 +225,7 @@ fn perf_pair(
         var why: const u8[:] = "";
         if reversed {
             related = "reverse-comparison";
-            why = "The second byte comparison reads the same parameters in reverse. The pinned comparator returns only -1, 0 or 1. Negate the earlier result.";
+            why = "The second byte comparison reads the same bytes in reverse. The pinned comparator returns only -1, 0 or 1. Negate the earlier result.";
         } else if name == "find" && next_name == "starts_with" {
             related = "reuse-prefix";
             why = "The prefix check compares the same bytes just searched by find. Test the earlier index for zero, including the empty needle.";
@@ -250,22 +250,22 @@ fn perf_pair(
         return true;
     }
     var rule: const u8[:] = "duplicate-scan";
-    var detail: const u8[:] = "Immutable bindings run the same byte search on the same parameters twice. Reuse the earlier i64 result.";
+    var detail: const u8[:] = "Immutable bindings run the same byte search on unchanged input twice. Reuse the earlier i64 result.";
     if name == "contains" {
         rule = "duplicate-membership";
-        detail = "Immutable bindings search for the same byte in the same parameter twice. Reuse the earlier boolean.";
+        detail = "Immutable bindings search for the same byte in the same range twice. Reuse the earlier boolean.";
     } else if name == "starts_with" || name == "ends_with" {
         rule = "duplicate-boundary";
-        detail = "Immutable bindings compare the same byte boundary twice with unchanged parameters. Reuse the earlier boolean.";
+        detail = "Immutable bindings compare the same byte boundary twice with unchanged inputs. Reuse the earlier boolean.";
     } else if name == "sum" || name == "min" || name == "max" {
         rule = "duplicate-reduction";
-        detail = "Immutable bindings repeat the same full byte reduction on an unchanged parameter. Reuse the earlier u8 result.";
+        detail = "Immutable bindings repeat the same full byte reduction on an unchanged range. Reuse the earlier u8 result.";
     } else if name == "hash" {
         rule = "duplicate-hash";
-        detail = "Immutable bindings compute the same byte hash twice on an unchanged parameter. Reuse the earlier u64 result.";
+        detail = "Immutable bindings compute the same byte hash twice on an unchanged range. Reuse the earlier u64 result.";
     } else if name == "compare" {
         rule = "duplicate-comparison";
-        detail = "Immutable bindings repeat the same lexicographic byte comparison on unchanged parameters. Reuse the earlier i64 result.";
+        detail = "Immutable bindings repeat the same lexicographic byte comparison on unchanged ranges. Reuse the earlier i64 result.";
     }
     perf_note(
         p,
@@ -300,7 +300,17 @@ fn perf_bindings(
     while at >= 0 {
         let n = p.nodes[at];
         if perf_stops(p, c, at) { return; }
+        let current = at;
         at = n.next;
+        if past.len > 0 && n.token >= 0 && seen[n.token] == 1 && perf_plain_store(p, current) {
+            if past.len < 8 {
+                past.push(PerfQuery {});
+            } else {
+                past[pos] = PerfQuery {};
+            }
+            pos = (pos + 1) % 8;
+            continue;
+        }
         if !perf_let(p, n) ||
             seen[n.token] != 1 ||
             n.scope < 0 ||
@@ -319,7 +329,8 @@ fn perf_bindings(
                 scopes,
                 lib,
                 q.call,
-                owner
+                owner,
+                true
             );
             if q.test != 0 &&
                 q.name != "position" &&
@@ -328,7 +339,7 @@ fn perf_bindings(
                 q.name = "";
             }
         }
-        if q.name.len == 0 && !perf_quiet(p, n.right) {
+        if q.name.len == 0 && !perf_quiet(p, n.right) && perf_view(p, n.right, owner).root < 0 {
             past.clear();
             pos = 0;
             continue;
@@ -355,10 +366,21 @@ fn perf_bindings(
                 q,
                 rows
             ) {
+                var via_view = false;
+                for call in [prev.call, q.call] {
+                    var arg = p.nodes[call].first;
+                    while arg >= 0 {
+                        if p.symbols[p.nodes[arg].symbol].flags != S_PARAMETER { via_view = true; }
+                        arg = p.nodes[arg].next;
+                    }
+                }
                 rows[rows.len - 1].evidence = PerfEvidence {
                     token: prev.binding,
                     fact: "earlier result",
-                    input: p.nodes[prev.call].first
+                    input: p.nodes[prev.call].first,
+                    ownership: if via_view { "identical checked byte ranges" } else { "" },
+                    query: prev.call,
+                    also: q.call
                 };
                 break;
             }

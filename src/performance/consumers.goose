@@ -1,0 +1,213 @@
+// A load can save instructions without saving elapsed time on the
+// critical path of an integer divide. Follow local scalar dependencies,
+// direct returns and by-value arguments. Never estimate machine cycles.
+import performance.fields;
+
+// The direct backend's cg_numeric_const_divmod uses a mask for a
+// remainder by a positive literal power of two, and a shift for the
+// corresponding unsigned quotient. Recognize only that checked subset.
+fn perf_divides(p: const Program&, n: Node) -> bool {
+    let op = n.integer;
+    if op != T_DIV && op != T_MOD && op != T_DIVEQ && op != T_MODEQ { return false; }
+    var ty = if n.kind == N_ASSIGN { p.nodes[n.left].type_id } else { n.type_id };
+    if n.kind == N_BINARY &&
+        n.aux >= 0 &&
+        n.aux < p.types.len &&
+        p.types[n.aux].kind == TY_INT { ty = n.aux; }
+    if ty < 0 || ty >= p.types.len || p.types[ty].kind != TY_INT { return false; }
+    // A custom storage representation or an index type cannot take
+    // cg_const_divisor's fast path. Only admit primitive integers.
+    if ty < TYPE_I8 || ty > TYPE_U64 { return true; }
+    let rhs = p.nodes[n.right];
+    // goosew marks inferred unsigned literals F_SYNTHETIC. The
+    // backend uses the checked integer, including these literals.
+    if rhs.kind != N_INTEGER || rhs.integer <= 0 || (rhs.flags & F_DISPATCH) != 0 { return true; }
+    let v = rhs.integer;
+    let signed = ty <= TYPE_I64;
+    let bits = p.types[ty].count;
+    if bits < 64 && v > (1 << (if signed { bits - 1 } else { bits })) - 1 { return true; }
+    return (v & (v - 1)) != 0 ||
+        (v > 1 && signed && (op == T_DIV || op == T_DIVEQ));
+}
+
+fn perf_scalar_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64 {
+    if !perf_call(p, call) { return -1; }
+    let n = p.nodes[call];
+    let s = p.symbols[n.symbol];
+    if (s.flags & (S_EXTERN | S_FUNCTION)) != S_FUNCTION || s.node < 0 { return -1; }
+    let f = p.nodes[s.node];
+    if f.kind != N_FUNCTION ||
+        f.right < 0 ||
+        (f.flags & (F_CHECKED | F_RECURSIVE | F_CORO | F_CAPTURE | F_GENERIC | F_TRUSTED | F_CHECKFREE)) != F_CHECKED {
+        return -1;
+    }
+    var param = f.first;
+    var at = n.first;
+    while param >= 0 && at >= 0 && fuel > 0 {
+        fuel--;
+        let formal = p.nodes[param];
+        if at == arg {
+            if formal.symbol < 0 || perf_actual(p, call, formal.symbol) != arg { return -1; }
+            return formal.symbol;
+        }
+        at = p.nodes[at].next;
+        param = formal.next;
+    }
+    return -1;
+}
+
+// Each pending node is a value whose next use matters. Stop at an
+// observation. Follow simple stores until their uses too, including
+// loop-carried dependencies. Unknown memory edges veto the suggestion.
+fn perf_consumer_cost(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    value: i64,
+    blocker: i64&
+) -> const u8[:] {
+    var pending: PerfUse[>..] = [PerfUse { id: value }];
+    var seen: PerfUse[>..] = [];
+    var observed = false;
+    var fuel = 4096;
+    let unknown = "unknown-consumer";
+    while pending.len > 0 && fuel > 0 {
+        fuel--;
+        var v = pending.pop();
+        let at = v.id;
+        // Mutually dependent accumulators can form a cycle. Every
+        // new value must still reach a real observation.
+        var duplicate = false;
+        for previous in seen {
+            fuel--;
+            if fuel <= 0 { return "analysis-limit"; }
+            if perf_same_use(previous, v) {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate { continue; }
+        seen.push(v);
+        let up = x.links[at].parent;
+        if up < 0 { return unknown; }
+        let n = p.nodes[up];
+        let k = n.kind;
+        if (n.flags & (F_LINEAR_MOVE | F_DISPATCH)) != 0 { return unknown; }
+        if k == N_BINARY || k == N_ASSIGN {
+            if perf_divides(p, n) {
+                blocker = n.token;
+                return "division-chain";
+            }
+            if k == N_ASSIGN {
+                if n.left == at { continue; }
+                var slot = perf_written_slot(p, up);
+                slot.path = v.path;
+                let before = pending.len;
+                if !perf_slot_reads(p, x, slot, -1, 12, pending, fuel) { return unknown; }
+                if pending.len == before { return "unused-result"; }
+                if !v.witness {
+                    for i in before..pending.len { pending[i].witness = false; }
+                }
+                continue;
+            }
+            pending.push(perf_use(v, up));
+            continue;
+        }
+        // Choosing a cell is a dependency too. Inspect the result of
+        // the lookup, including nested lookups and checked field reads.
+        // An address used for a store alone cannot prove a live result.
+        if k == N_INDEX || k == N_MEMBER {
+            if k == N_MEMBER && (n.symbol < 0 || p.nodes[n.symbol].kind != N_FIELD) {
+                return unknown;
+            }
+            if (n.flags & F_REFERENCE) != 0 { return unknown; }
+            pending.push(perf_use(v, up));
+            continue;
+        }
+        if k == N_CAST ||
+            k == N_UNARY ||
+            (k == N_BLOCK && (n.right == at || (p.nodes[at].flags & F_TAIL) != 0)) ||
+            (k == N_IF && n.left != at) {
+            pending.push(perf_use(v, up));
+            continue;
+        }
+        if k == N_RETURN {
+            let owner = perf_owner(p, scopes, up);
+            if v.path.count > 0 {
+                v.path.count--;
+                let call = v.path.calls[v.path.count];
+                if owner < 0 || p.symbols[p.nodes[call].symbol].node != owner { return unknown; }
+                pending.push(perf_use(v, call, x.links[call].live));
+                continue;
+            }
+            var edge = perf_incoming(p, x, owner);
+            if edge < 0 { return unknown; }
+            while edge >= 0 && fuel > 0 {
+                fuel--;
+                let call = x.callers[edge].id;
+                if !perf_dead_arm(p, x, call) {
+                    pending.push(perf_use(v, call, x.links[call].live));
+                }
+                edge = x.callers[edge].next;
+            }
+            continue;
+        }
+        if k == N_IF ||
+            k == N_WHILE ||
+            k == N_FOR ||
+            k == N_SLICE ||
+            k == N_RANGE ||
+            perf_builtin(p, up, 0) ||
+            perf_builtin(p, up, 3) {
+            if v.witness { observed = true; }
+            continue;
+        }
+        var symbol = -1;
+        if k == N_CALL {
+            if v.path.count >= v.path.calls.len { return unknown; }
+            symbol = perf_scalar_formal(p, up, at, fuel);
+            v.path.calls[v.path.count] = up;
+            v.path.count++;
+        } else if k == N_VARIABLE && n.first < 0 {
+            symbol = n.symbol;
+        }
+        if symbol < 0 { return unknown; }
+        let s = p.symbols[symbol];
+        if s.type_id < TYPE_BOOL ||
+            s.type_id > TYPE_U64 ||
+            (s.flags & ~(S_MUTABLE | S_PARAMETER)) != 0 ||
+            x.changed[symbol] { return unknown; }
+        var edge = x.first_read[symbol];
+        var read = false;
+        while edge >= 0 && fuel > 0 {
+            fuel--;
+            let use = x.reads[edge].id;
+            if !perf_dead_arm(p, x, use) {
+                pending.push(perf_use(v, use, x.links[use].live));
+                if x.links[use].live { read = true; }
+            }
+            edge = x.reads[edge].next;
+        }
+        if !read { return "unused-result"; }
+    }
+    if fuel <= 0 { return "analysis-limit"; }
+    return if observed { "" } else { "unused-result" };
+}
+
+fn perf_load_cost(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    row: LintRow&
+) -> bool {
+    if !perf_read_cost(p, x, row) { return false; }
+    let skip = perf_consumer_cost(p, scopes, x, row.expression, row.evidence.blocker);
+    if skip.len == 0 { return true; }
+    row.evidence.skipped = skip;
+    row.detail = if skip == "division-chain" {
+        "No edit. The loaded word can feed an integer divide or remainder. Fewer loads did not reliably save time along this path."
+    } else {
+        "No edit. The analysis could not establish how the assembled word reaches a live scalar use."
+    };
+    return false;
+}

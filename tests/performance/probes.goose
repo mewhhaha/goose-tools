@@ -48,7 +48,6 @@ fn visit(
 
 fn main() {
     visit(12, 4, 2);
-    visit(6, 0, 3);
-    visit(3, 5, 1);
-    visit(0, 0, 0);
+    visit(8, 0, 3);
+    visit(15, 2, 1);
 }

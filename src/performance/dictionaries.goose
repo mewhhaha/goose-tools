@@ -59,7 +59,7 @@ fn perf_lookup_pair(
             rows,
             t,
             "dictionary-get",
-            "contains and get invoke the same dictionary probe on the same integer key. Consider testing the optional get result once if the reference can stay live."
+            "On a hit contains and get execute the same probe twice. On a miss there is only one probe. Measure the hit rate and check the optional reference lifetime before sharing a result."
         );
     } else if !missing &&
         name == "remove" &&
@@ -69,7 +69,7 @@ fn perf_lookup_pair(
             rows,
             t,
             "dictionary-remove",
-            "On a hit contains and remove probe the same dictionary key twice. Consider using the boolean result of remove if the branch needs no earlier observation."
+            "On a hit contains and remove probe the key twice. On a miss the guarded form avoids calling remove and can be faster. Measure misses and preserve earlier branch observations."
         );
     } else if name == "insert" &&
         stmt.kind == N_CALL &&
@@ -83,7 +83,7 @@ fn perf_lookup_pair(
                 rows,
                 t,
                 "dictionary-insert-missing",
-                "On a miss contains probes before insert searches for a slot for the same key. Consider get_or_insert if eager evaluation, growth on hits and reference lifetimes permit."
+                "On a miss contains probes before insert searches for a slot. On a hit get_or_insert still checks room and can grow the table or invalidate references. Measure misses and growth before changing this guard."
             );
         } else {
             perf_note(
@@ -91,7 +91,7 @@ fn perf_lookup_pair(
                 rows,
                 t,
                 "dictionary-replace",
-                "On a hit contains probes before insert checks room and searches again. Consider assigning through get if value semantics, growth and reference lifetimes permit."
+                "On a hit contains probes before insert checks room and searches again. Assignment through get can skip growth, changing slot layout and iteration order. Measure hits and check value and reference semantics."
             );
         }
     }
@@ -440,7 +440,7 @@ fn perf_seen_key(
         rows,
         p.nodes[n.next].token,
         "dictionary-seen",
-        "On a miss in a nonempty dictionary, contains searches before insert looks for the same key. Consider testing the new-key result of insert if replacing a hit with this marker, growth on hits and iteration order are acceptable."
+        "On a miss in a nonempty table contains probes before insert searches again. Unconditional insert can be slower on hits, overwrite a marker and grow the table before finding an existing key. Measure the miss rate and slot growth."
     );
     rows[rows.len - 1].evidence = PerfEvidence {
         token: p.nodes[n.left].token,
@@ -623,7 +623,7 @@ fn perf_probe_helper(
         rows,
         call.token,
         "dictionary-helper",
-        "The called helper starts with get on the integer key just tested by contains. Both reach the same read-only dict_probe definition. Consider passing the lookup result through if later effects and the reference lifetime permit."
+        "On a hit the helper starts with get on the key just probed by contains. Both call the same read-only dict_probe. Measure the hit rate and check later effects and reference lifetimes before passing a result through."
     );
     rows[rows.len - 1].evidence = PerfEvidence {
         token: p.nodes[test].token,

@@ -61,11 +61,26 @@ fn sarif_region(
     );
 }
 
+fn sarif_artifact(
+    p: const Program&,
+    source: i64,
+    prefix: const u8[:],
+    out: u8[>..]&
+) {
+    var uri: u8[>..] = [];
+    path_uri(source_path(p, source), uri);
+    let start = if starts_with(uri, prefix) { prefix.len } else { 0 };
+    out.append("{\"uri\":");
+    put_string(out, uri[start..]);
+    out.push('}');
+}
+
 fn sarif_result(
     p: const Program&,
     out: u8[>..]&,
     row: LintRow,
     artifact: const u8[:],
+    prefix: const u8[:],
     c: LineCursor&
 ) {
     let d = row.d;
@@ -114,6 +129,18 @@ fn sarif_result(
             t.start - base,
             t.end - base
         );
+        let blocker = lint_blocker(p, row);
+        if blocker >= 0 {
+            let at = p.tokens[blocker];
+            let offset = p.sources[at.source].text_start;
+            var cursor = LineCursor { text: source_text(p, at.source) };
+            out.append("}},{\"id\":2,\"message\":{\"text\":");
+            put_string(out, row.evidence.skipped);
+            out.append("},\"physicalLocation\":{\"artifactLocation\":");
+            sarif_artifact(p, at.source, prefix, out);
+            out.append(",\"region\":");
+            sarif_region(out, cursor, at.start - offset, at.end - offset);
+        }
         out.append("}}],\"properties\":{\"evidence\":{\"fact\":");
         put_string(out, row.evidence.fact);
         lint_json_facts(p, row, out);
@@ -168,20 +195,14 @@ fn print_sarif(p: const Program&, rows: const LintRow[:]) -> bool {
         }
     }
     var artifact: u8[>..] = [];
-    var uri: u8[>..] = [];
     var source = -1;
     var c = LineCursor { text: "" };
     for row, i in rows {
         if row.d.source != source {
             source = row.d.source;
             c = LineCursor { text: source_text(p, source) };
-            uri.clear();
-            path_uri(source_path(p, source), uri);
-            let start = if starts_with(uri, prefix) { prefix.len } else { 0 };
             artifact.clear();
-            artifact.append("{\"uri\":");
-            put_string(artifact, uri[start..]);
-            artifact.push('}');
+            sarif_artifact(p, source, prefix, artifact);
         }
         out.clear();
         if i > 0 {
@@ -192,6 +213,7 @@ fn print_sarif(p: const Program&, rows: const LintRow[:]) -> bool {
             out,
             row,
             artifact,
+            prefix,
             c
         );
         write_stdout(out);

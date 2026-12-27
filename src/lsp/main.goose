@@ -34,6 +34,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             }
             continue;
         }
+        if lint && a == "--explain-skipped" {
+            options.explain_skipped = true;
+            continue;
+        }
         if lint && a == "--advice" {
             options.advice = true;
             continue;
@@ -91,6 +95,7 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             options.sarif ||
             options.diff ||
             options.advice ||
+            options.explain_skipped ||
             options.no_fixes ||
             options.performance_only {
             fmt_error(

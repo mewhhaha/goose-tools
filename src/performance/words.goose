@@ -176,71 +176,6 @@ fn perf_word_proof(
     return -1;
 }
 
-// Normalize only a nonnegative literal or a stable base plus such a
-// literal. The base is a node ID, or -1 for an absolute position.
-fn perf_byte_offset(p: const Program&, id: i64) -> i64, i64 {
-    if id < 0 { return -1, 0; }
-    let n = p.nodes[id];
-    if n.kind == N_INTEGER && n.integer >= 0 { return -1, n.integer; }
-    if n.kind == N_BINARY &&
-        n.integer == T_PLUS &&
-        n.left >= 0 &&
-        n.right >= 0 &&
-        (n.flags & F_DISPATCH) == 0 {
-        let amount = p.nodes[n.right];
-        if amount.kind == N_INTEGER && amount.integer >= 0 { return n.left, amount.integer; }
-    }
-    return id, 0;
-}
-
-// A wide load can be slower immediately after a smaller overlapping
-// store. This is a reason to abstain, never a proof of independence.
-// Return the written lane relative to the read, or eight for no match.
-fn perf_written_lane(p: const Program&, store: i64, input: i64) -> i64 {
-    if store < 0 || input < 0 { return 8; }
-    let write = p.nodes[store];
-    if write.kind != N_ASSIGN || write.left < 0 { return 8; }
-    let index = p.nodes[write.left];
-    if index.kind != N_INDEX ||
-        index.type_id != TYPE_U8 ||
-        index.right < 0 ||
-        (index.flags & (F_FROM_END | F_DISPATCH)) != 0 { return 8; }
-    let arg = p.nodes[input];
-    let slice = arg.kind == N_SLICE;
-    if slice && (arg.flags & (F_FROM_END | F_DISPATCH)) != 0 { return 8; }
-    if !perf_same_place(p, index.left, if slice { arg.left } else { input }) { return 8; }
-    let a, at = perf_byte_offset(p, index.right);
-    let b, start = perf_byte_offset(p, if slice { arg.right } else { -1 });
-    if at < start || ((a >= 0 || b >= 0) && !perf_same_place(p, a, b)) { return 8; }
-    return min(8, at - start);
-}
-
-// A store in the caller can be next to the read after inlining. Remember
-// the lowest overlapping lane for the actual parameter symbol. A single
-// such use vetoes the edit for all callers, independent of walk order.
-fn perf_word_caller(p: const Program&, step: PerfStep, owner: i64, lanes: u8[>..]&) {
-    let parent = p.nodes[step.parent].kind;
-    let store = if parent == N_BLOCK { step.previous } else { step.prior };
-    if store < 0 ||
-        p.nodes[store].kind != N_ASSIGN ||
-        (parent != N_ASSIGN &&
-            parent != N_VARIABLE &&
-            parent != N_RETURN &&
-            parent != N_BLOCK &&
-            !(parent == N_CALL && p.nodes[step.parent].first == step.id)) ||
-        !perf_call(p, step.id) { return; }
-    let call = p.nodes[step.id];
-    if p.nodes[call.first].next >= 0 { return; }
-    let lane = perf_written_lane(p, store, call.first);
-    if lane >= 8 { return; }
-    let f = p.nodes[owner];
-    if f.kind != N_FUNCTION || f.first < 0 || p.nodes[f.first].next >= 0 { return; }
-    let param = p.nodes[f.first].symbol;
-    if param < 0 { return; }
-    if lanes.len == 0 { lanes.resize(p.symbols.len, 8); }
-    if lane < lanes[param] { lanes[param] = lane as u8; }
-}
-
 // Exact statement boundaries keep a different precedence from capturing
 // a neighbouring expression. Permit line breaks only at the term joins,
 // and keep those gaps verbatim. Reject comments within the replaced bytes.
@@ -363,10 +298,6 @@ fn perf_word(
         width
     );
     if proof < 0 { return; }
-    let write = if step.previous < 0 || p.nodes[step.previous].kind == N_IF { step.prior } else {
-        step.previous
-    };
-    if perf_written_lane(p, write, base) < width { return; }
     let end = perf_word_end(
         p,
         start,

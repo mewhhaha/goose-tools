@@ -1,0 +1,278 @@
+// Resolve the storage, separately from the checked place used for edits.
+// Two different names can designate the same byte, even in different frames.
+import performance.extent;
+
+struct PerfPath {
+    calls: i64[12] = [0; 12],
+    count: i64 = 0,
+}
+
+// Paths are outermost first so a checked argument can be resolved
+// outwards and effects of a nested helper can be followed inwards.
+fn perf_prepend(path: PerfPath, call: i64) -> PerfPath {
+    var outer = path;
+    for i in path.count {
+        outer.calls[path.count - i] = path.calls[path.count - i - 1];
+    }
+    outer.calls[0] = call;
+    outer.count++;
+    return outer;
+}
+
+struct PerfRegion {
+    // -1 unknown. -2 a string literal in immutable storage.
+    root: i64 = -1,
+    literal: i64 = -1,
+    field: i64 = -1,
+    // At most one stable induction variable plus a constant. -1 means
+    // absolute, -2 an unknown offset within this owner.
+    axis: i64 = -1,
+    offset: i64 = 0,
+    low: i64 = 0,
+    high: i64 = 0,
+}
+
+fn perf_base_parameter(p: const Program&, r: PerfRegion) -> bool {
+    return r.root >= 0 && (p.symbols[r.root].flags & S_PARAMETER) != 0;
+}
+
+fn perf_byte_index(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    id: i64,
+    region: PerfRegion&,
+    fuel: i64&
+) -> bool {
+    if id < 0 { return true; }
+    var cursor = id;
+    var level = path.count;
+    while cursor >= 0 && fuel > 0 {
+        fuel--;
+        let n = p.nodes[cursor];
+        if n.type_id != TYPE_I64 ||
+            (n.flags & (F_LINEAR_MOVE | F_DISPATCH | F_FROM_END | F_SYNTHETIC | F_UNSIGNED)) != 0 {
+            return false;
+        }
+        if n.kind == N_INTEGER || n.kind == N_BINARY && n.integer == T_PLUS && n.right >= 0 {
+            let k = if n.kind == N_INTEGER { n } else { p.nodes[n.right] };
+            if k.kind != N_INTEGER || k.integer < 0 || k.integer > 2147483647 - region.high {
+                return false;
+            }
+            region.offset += k.integer;
+            region.low += k.integer;
+            region.high += k.integer;
+            if n.kind == N_INTEGER { return true; }
+            cursor = n.left;
+            continue;
+        }
+        if n.kind != N_NAME || n.symbol < 0 || x.changed[n.symbol] { return false; }
+        let s = p.symbols[n.symbol];
+        if s.node < 0 || s.type_id != TYPE_I64 { return false; }
+        if s.flags == S_PARAMETER && level > 0 {
+            level--;
+            cursor = perf_actual(p, path.calls[level], n.symbol);
+            continue;
+        }
+        let decl = p.nodes[s.node];
+        if s.flags != 0 { return false; }
+        if decl.kind == N_VARIABLE &&
+            decl.symbol == n.symbol &&
+            decl.first < 0 &&
+            (decl.flags & (F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE)) == 0 {
+            cursor = decl.right;
+            continue;
+        }
+        if decl.kind != N_BINDING || region.axis != -1 { return false; }
+        let bounds = perf_amount(p, x, cursor, s.node, 16, fuel);
+        if bounds.high < bounds.low || bounds.high > 2147483647 - region.high { return false; }
+        region.axis = n.symbol;
+        region.low += bounds.low;
+        region.high += bounds.high;
+        return true;
+    }
+    return false;
+}
+
+fn perf_region(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    id: i64,
+    fuel: i64&
+) -> PerfRegion {
+    let unknown = PerfRegion {};
+    var r = PerfRegion {};
+    var cursor = id;
+    var level = path.count;
+    var expected = -1;
+    while cursor >= 0 && fuel > 0 {
+        fuel--;
+        let n = p.nodes[cursor];
+        if n.type_id < 0 ||
+            (n.flags & (F_DISPATCH | F_LINEAR_MOVE | F_REUSABLE | F_FROM_END | F_TO_END)) != 0 {
+            return unknown;
+        }
+        let ty = p.types[n.type_id];
+        if (ty.flags & (TF_LINEAR | TF_OPTIONAL)) != 0 ||
+            ty.holds_linear ||
+            ty.storage != 0 ||
+            ty.length_storage >= 0 &&
+            !(ty.kind == TY_ARRAY && ty.array_kind == A_LIMITED && !ty.length_explicit) {
+            return unknown;
+        }
+        if n.kind == N_STRING {
+            r.root = -2;
+            r.literal = cursor;
+            return r;
+        }
+        if n.kind == N_UNARY && (n.integer == T_MUL || n.integer == T_BITAND) {
+            cursor = n.left;
+            continue;
+        }
+        if n.kind == N_SLICE || n.kind == N_INDEX {
+            if n.left < 0 { return unknown; }
+            let base = perf_receiver(p, n.left);
+            if base < 0 { return unknown; }
+            // Indexing a table of descriptors crosses an indirection.
+            // The table's owner is not the selected view's byte owner.
+            let element = p.types[base].element;
+            if element < 0 || (n.kind == N_INDEX && life_is_ref(p, element)) { return unknown; }
+            // Keep storage identity even if the offset is opaque. Never
+            // use an element count as a byte offset for a wider type.
+            var here = path;
+            here.count = level;
+            if p.types[base].element != TYPE_U8 ||
+                r.field >= 0 ||
+                !perf_byte_index(p, x, here, n.right, r, fuel) { r.axis = -2; }
+            cursor = n.left;
+            continue;
+        }
+        if n.kind == N_MEMBER {
+            if n.symbol < 0 ||
+                p.nodes[n.symbol].kind != N_FIELD ||
+                (p.nodes[n.symbol].flags & (F_REFERENCE | F_PAD | F_REUSABLE)) != 0 ||
+                life_is_ref(p, n.type_id) ||
+                life_is_ref(p, p.nodes[n.symbol].type_id) { return unknown; }
+            if r.field >= 0 { r.axis = -2; }
+            r.field = n.symbol;
+            cursor = n.left;
+            continue;
+        }
+        if n.kind != N_NAME || n.symbol < 0 { return unknown; }
+        let s = p.symbols[n.symbol];
+        if s.node < 0 || s.type_id != n.type_id ||
+            (s.flags & ~(S_MUTABLE | S_PARAMETER)) != 0 { return unknown; }
+        if (s.flags & S_PARAMETER) != 0 {
+            if x.changed[n.symbol] || expected >= 0 && expected != n.symbol { return unknown; }
+            if level == 0 {
+                r.root = n.symbol;
+                return r;
+            }
+            level--;
+            expected = -1;
+            cursor = perf_actual(p, path.calls[level], n.symbol);
+            continue;
+        }
+        let d = p.nodes[s.node];
+        if d.kind != N_VARIABLE ||
+            d.symbol != n.symbol ||
+            d.first >= 0 ||
+            (d.flags & (F_REUSABLE | F_REFERENCE | F_LINEAR_MOVE | F_MULTI | F_SYNTHETIC)) != 0 {
+            return unknown;
+        }
+        if life_is_ref(p, n.type_id) {
+            if d.right < 0 || x.changed[n.symbol] || p.nodes[d.right].next >= 0 { return unknown; }
+            if s.provenance >= 0 {
+                let owner = perf_root_proof(p, n.symbol);
+                if owner < 0 || expected >= 0 && expected != owner { return unknown; }
+                expected = owner;
+            }
+            // A parameter-derived view often has no exported local proof.
+            // Trace its actual checked initializer and require a closed
+            // caller path. No union, opaque return, or mutable rebind.
+            cursor = d.right;
+            continue;
+        }
+        if expected >= 0 && expected != n.symbol { return unknown; }
+        if ty.kind != TY_ARRAY && ty.kind != TY_STRUCT { return unknown; }
+        if d.right < 0 ||
+            (p.nodes[d.right].kind != N_ARRAY &&
+                p.nodes[d.right].kind != N_FILL &&
+                p.nodes[d.right].kind != N_RECORD) {
+            return unknown;
+        }
+        r.root = n.symbol;
+        return r;
+    }
+    return unknown;
+}
+
+fn perf_disjoint_fields(p: const Program&, a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 || a == b { return false; }
+    let left = p.nodes[a];
+    let right = p.nodes[b];
+    if left.symbol < 0 ||
+        right.symbol < 0 ||
+        left.type_id < 0 ||
+        right.type_id < 0 ||
+        p.symbols[left.symbol].owner != p.symbols[right.symbol].owner ||
+        left.integer < 0 ||
+        right.integer < 0 { return false; }
+    let owner = p.symbols[left.symbol].owner;
+    if owner < 0 || p.nodes[owner].kind != N_STRUCT { return false; }
+    // check_layout_fields gives each root component its own storage.
+    // The recorded offsets index pointer slots, not the backing arrays.
+    // cg_root_layouts lays those components out later for direct Wasm.
+    if (p.nodes[owner].flags & F_ROOT) != 0 {
+        return left.integer != right.integer &&
+            p.types[left.type_id].kind == TY_ARRAY &&
+            p.types[right.type_id].kind == TY_ARRAY;
+    }
+    // Use the layout in the checked field nodes. Bit fields, padding,
+    // indirection and unusual storage never establish disjointness.
+    let m = p.types[left.type_id].size;
+    let n = p.types[right.type_id].size;
+    return m > 0 &&
+        n > 0 &&
+        (m <= right.integer - left.integer || n <= left.integer - right.integer);
+}
+
+fn perf_separate(p: const Program&, a: PerfRegion, b: PerfRegion) -> bool {
+    if a.root == -2 || b.root == -2 { return true; }
+    if a.root < 0 || b.root < 0 { return false; }
+    if a.root == b.root {
+        return perf_disjoint_fields(p, a.field, b.field);
+    }
+    // Two formal parameters can alias. A freshly declared local owner
+    // and an input of the same invocation have different backing storage.
+    return !(perf_base_parameter(p, a) && perf_base_parameter(p, b));
+}
+
+fn perf_byte_hazard(
+    p: const Program&,
+    read: PerfRegion,
+    width: i64,
+    write: PerfRegion,
+    carried: i64
+) -> bool {
+    if perf_separate(p, read, write) { return false; }
+    if read.root < 0 ||
+        read.root != write.root ||
+        read.field != write.field ||
+        read.axis == -2 ||
+        write.axis == -2 { return true; }
+    if write.high < read.low || write.low >= read.high + width { return false; }
+    if read.axis != write.axis { return true; }
+    if carried < 0 || read.axis < 0 {
+        return write.offset >= read.offset && write.offset < read.offset + width;
+    }
+    // The only safe cross-iteration relation recognized here is a plain
+    // increasing for index. Prior writes at i+k are behind the current
+    // read at i+j when k <= j. A higher store can hit a later iteration.
+    let loop_node = p.nodes[carried];
+    return loop_node.kind != N_FOR ||
+        loop_node.first < 0 ||
+        p.nodes[loop_node.first].symbol != read.axis ||
+        write.offset > read.offset;
+}

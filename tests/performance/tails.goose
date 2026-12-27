@@ -25,6 +25,7 @@ fn run(
     while b.data.len > cursor {
         b.data.pop();
     }
+    b.data.resize(32, 1);
     while b.data.len > 1 {
         b.data.pop();
     }

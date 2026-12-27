@@ -14,6 +14,7 @@ fn sample(
         let found = d.get(n);
         print(found);
     }
+    d.insert(n, n);
     if d.contains(n) {
         d.remove(n);
     }

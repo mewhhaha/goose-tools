@@ -186,7 +186,7 @@ fn perf_shift(
             rows,
             n.token,
             "offset-shift",
-            "The forward loop moves each suffix element down separately. Consider move_from only after proving the starting index, addition and slice bounds valid. Preserve failures and zero trips."
+            "This loop shifts a suffix one element at a time. The slice checks in move_from can cost more for short tails. Measure the suffix lengths and check addition, bounds, zero trips and failures."
         );
     } else {
         if base.kind != N_INTEGER ||

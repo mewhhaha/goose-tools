@@ -13,7 +13,7 @@ import lsp.lookup;
 import lsp.text;
 
 const LINT_USAGE: const u8[:] = """
-    usage: goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--performance-only] [--stdlib dir] entry.goose
+    usage: goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--explain-skipped] [--performance-only] [--stdlib dir] entry.goose
 
            goose-tools lint [--json] (--list-rules | --explain RULE)
 
@@ -27,6 +27,8 @@ const LINT_USAGE: const u8[:] = """
       --no-fixes     Report diagnostics without constructing or checking replacements.
       --performance-only
                      Omit compiler warnings. Errors still fail the check.
+      --explain-skipped
+                     Explain withheld performance edits (no fix or exit penalty).
       --advice       Include conditional performance suggestions (no exit penalty).
       --list-rules   List stable IDs, severity and category without opening a project.
       --explain RULE Describe a rule, its action and when it runs.
@@ -42,6 +44,7 @@ struct LintOptions {
     diff: bool = false,
     no_fixes: bool = false,
     advice: bool = false,
+    explain_skipped: bool = false,
     performance_only: bool = false,
 }
 
@@ -342,6 +345,7 @@ fn lint_program(
             p,
             scopes,
             options.advice,
+            options.explain_skipped,
             found
         );
         // A specialization or generated token can lack a concrete second

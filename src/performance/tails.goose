@@ -53,7 +53,7 @@ fn perf_truncate(
         rows,
         call.token,
         "truncate-loop",
-        "This length test discards one pop at a time down to a separate bound. Consider a guarded pop_n(len - bound) only for 0 <= bound < len. Preserve overflow, zero trips, views and partial failures."
+        "Each discarded pop checks and updates the same length. A bulk change can cost more for short tails. Check the number of removals, overflow, zero trips, live views and partial failures."
     );
 }
 

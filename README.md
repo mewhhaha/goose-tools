@@ -44,7 +44,7 @@ Compatibility and limits
 
 ## Linter
 
-`bin/goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--performance-only] [--advice] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+`bin/goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--performance-only] [--advice] [--explain-skipped] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
 program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
 goosew front end as the language server, including lifetime checks after a successful type check. It never writes
 fixes or fetches packages. The wrapper supplies the standard library unless you override it.
@@ -81,15 +81,16 @@ bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits
 ```
 
 For a CI gate that only needs diagnostics, run `bin/goose-tools lint --no-fixes --json entry.goose`.
-It keeps the same findings, evidence and exit status, omits replacements and skips the second compiler
-pass on proposed edits. It can be combined with `--advice` or `--performance-only`. A patch
+The ownership and cost checks still run. This mode omits replacements and skips the second compiler
+pass on proposed edits. Combine it with `--advice` or `--performance-only`. A patch
 request (`--diff`) is incompatible with `--json`, `--sarif` and `--no-fixes`.
 
 Use `bin/goose-tools lint --sarif entry.goose >lint.sarif` to generate a SARIF 2.1.0 report. Run from
 the repository root for relative file URIs. Files outside that directory use absolute file URIs.
 The report includes the rule catalogue, related locations for supporting evidence and the same
 checked fixes as JSON. SARIF counts one-based lines and UTF-16 code units, with the end excluded.
-Advice appears as a note only with `--advice`. Choose one output format. Exit codes stay the same.
+Suggestions and skipped candidates appear as notes when requested. Choose one output format.
+Exit codes stay the same.
 
 The rule catalogue is built into the executable. Lookups work without an entry file or a checkout.
 
@@ -129,18 +130,33 @@ test "$status" -eq 1 && git apply --check build/review.patch
 
 ### Performance
 
-After type and lifetime checking, 30 rules warn about repeated searches, loop-invariant queries, reductions, comparisons,
-trims, avoidable whole-slice scans, buffer shrinks, repeated pushes with known space, byte assembly, overlapping moves and
-redundant dictionary probes.
-All 30 can supply a JSON `fix` with a source `range` and
-`newText`. For example, a test of `position(s, q) == 0` on checked immutable byte parameters
-can use `s.len > 0 && s[0] == q`. The length check protects empty slices.
-Lint never writes files. Apply independent edits to the exact input snapshot in descending byte order
-and recheck the result.
+After type and lifetime checking, 30 rules can warn about repeated work and supply a JSON `fix`
+with a source `range` and `newText`. Each rule has a [safety argument](PERFORMANCE.md) and
+the linter can withhold an otherwise legal change on cost grounds. For example, a short loop
+can run faster than setting up a bulk copy. A wide load can stall behind a narrow store
+through a different view of the same bytes. Check the effect on your actual workload.
+`python3 -B tests/performance/measure.py wide-byte-load --rounds 32 --json` compares
+the CLI edits with the originals and shows counterexamples that lint leaves alone.
+See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
+
+Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
+Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.
+When available, `evidence.blocker` points to the store, use or call that stopped the edit.
+Add `--advice` to see the same checks for optional suggestions. Unrecognized or unsafe
+patterns can be silent in both modes.
+
+```sh
+bin/goose-tools lint --explain-skipped --performance-only tests/performance/shrink.goose
+bin/goose-tools lint --json tests/performance/disjoint.goose
+```
+
+Lint never writes files. Apply independent edits to the exact input snapshot in descending byte
+order and recheck the result.
 
 `--advice` enables 90 more rules for loop work, buffers, materialization, repeated passes and
-dictionaries. These suggestions describe the cost at the site and an alternative to measure. They
-never carry edits or affect the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
+dictionaries. Some observations describe a cost without recommending a substitution. For example,
+pre-sizing a conversion loop can add an initialization pass even on large inputs. Advice never
+carries edits or affects the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from
 the compiler diagnostics. Editor formatting, including on save, uses the [same layout](STYLE.md) as `fmt`.
 
@@ -398,6 +414,7 @@ python3 tests/test_format.py
 python3 tests/test_lsp.py
 python3 tests/test_lint.py
 python3 tests/test_performance.py
+python3 tests/test_costs.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.

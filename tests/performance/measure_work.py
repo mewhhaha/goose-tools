@@ -12,8 +12,8 @@ import sys
 import tempfile
 
 from check_edits import EDITS, fix_rows
-from differential import CASES, PRE, POST
-from measure import GOOSEW, WTIME, WAT, run
+from differential import CASES, PRE, scenarios
+from measure import GOOSEW, WTIME, WAT, TOOL, run
 from test_performance import COSTS, edit
 
 WASM2WAT = WAT or shutil.which("wasm2wat")
@@ -103,10 +103,21 @@ def samples(root):
         assert len(options) == count
         for i, row in enumerate(options, 1):
             yield f"{name}-{i}", row["rule"], src, edit(src, [row["fix"]]), row.get("evidence", {})
-    for name, (a, b) in CASES.items():
+    for name, a, b, post, reason in scenarios():
+        if reason:
+            continue
         # Fail the first predicate to exercise early exit.
-        post = POST.replace('"ab cd"', r'"\0b cd"') if name in ("count-all", "filter-all") else POST
-        yield name, name, (PRE + a + post).encode(), (PRE + b + post).encode(), {}
+        if name in ("count-all", "filter-all"):
+            post = post.replace('"ab cd"', r'"\0b cd"')
+        original = (PRE + a + post).encode()
+        # A change in the cost model must not silently turn a positive
+        # measurement into a measurement of a withheld substitution.
+        scratch = root / "manual.goose"
+        scratch.write_bytes(original)
+        output, err = run([TOOL, "lint", "--advice", "--json", scratch])
+        row, = json.loads(output)
+        assert not err and row["rule"] == name and row["severity"] == "advice" and "fix" not in row, (name, row)
+        yield name, name, original, (PRE + b + post).encode(), {}
 
 
 def main():
@@ -147,6 +158,12 @@ def main():
                 elif rule in ("invariant-guard", "invariant-value"):
                     assert changed["loop"] < before["loop"], (name, opt, before, changed)
                     assert changed["load8"] < before["load8"], (name, opt, before, changed)
+                elif rule == "duplicate-hash":
+                    # The pinned 4..8 byte branch hashes two overlapping
+                    # 32-bit loads. Longer strings can use 64-bit loads.
+                    loads = ("load8", "i32Loads", "i64Loads")
+                    assert sum(changed[k] for k in loads) < sum(before[k] for k in loads), (name, opt, before, changed)
+                    assert changed["i64Multiplies"] < before["i64Multiplies"], (name, opt, before, changed)
                 elif rule == "wide-byte-load":
                     # The words fixture includes both plain views and an owner whose
                     # metadata loads also change. The new data load must cover all lanes.
@@ -154,6 +171,12 @@ def main():
                     wider = {2: "load16", 4: "i32Loads", 8: "i64Loads"}[width]
                     assert (before["load8"] - changed["load8"] ==
                             width * (changed[wider] - before[wider]) > 0), (name, opt, before, changed)
+                elif rule in ("reuse-prefix", "reuse-prefix-test", "reuse-search-hit", "reuse-suffix"):
+                    # On the eight-byte inputs the optimized equality
+                    # loop can read entire words instead of single bytes.
+                    def volume(row):
+                        return row["load8"] + 2*row["load16"] + 4*row["i32Loads"] + 8*row["i64Loads"]
+                    assert volume(changed) < volume(before), (name, opt, before, changed)
                 elif rule not in CASES:
                     assert changed["load8"] < before["load8"], (name, opt, before, changed)
                 assert any(changed[k] < before[k] for k in COUNTERS), (name, opt, before, changed)

@@ -11,8 +11,8 @@ root struct Table {
 }
 
 fn fixed(high: i64) {
-    var codes: u8[32] = [0; 32];
-    for k in 32 { codes[k] = (k + 1) as u8; }
+    var codes: u8[96] = [0; 96];
+    for k in 96 { codes[k] = (k + 1) as u8; }
     var i = high;
     while i > 0 {
         codes[i] = codes[i - 1];
@@ -35,11 +35,13 @@ fn saved(items: const u8[:]) {
 }
 
 fn signed(data: Table&, low: i64, high: i64) {
+    if data.entries.len < 48 { return; }
     var m = high;
     while m > low {
         data.entries[m] = data.entries[m - 1];
         m -= 1;
     }
+    if data.levels.len < 48 { return; }
     var start = low;
     var j = high;
     while j > start {
@@ -53,19 +55,14 @@ fn signed(data: Table&, low: i64, high: i64) {
 }
 
 fn main() {
-    fixed(0);
-    fixed(1);
-    fixed(31);
-    saved("");
-    saved("xy");
-    saved("abcdefghijklmnopqrstuv");
+    fixed(32);
+    fixed(95);
+    saved("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
     var data = Table {};
     for i in 48 {
         data.entries.push(Item { i as i32, (i * 3) as u32, i as u8, i % 2 == 0 });
         data.levels.push(i + 11);
     }
-    signed(data, 0, 0);
-    signed(data, 2, 1);
-    signed(data, 1, 2);
+    signed(data, 0, 35);
     signed(data, 3, 42);
 }

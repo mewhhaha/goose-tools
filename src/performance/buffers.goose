@@ -130,7 +130,7 @@ fn perf_pack(
             rows,
             at,
             "literal-byte-loop",
-            "The loop pushes a fixed list of two to eight byte values individually. At -O2 a fixed byte append can reserve and publish once. Check partial writes and failure order."
+            "The loop pushes two to eight literal bytes individually. A fixed append has a specialized -O2 path, but building the argument can cost more than the loop at -O0. Check partial writes and failure order."
         );
         return;
     }
@@ -169,7 +169,7 @@ fn perf_pack(
         rows,
         at,
         "packed-bytes",
-        "This fixed loop extracts bytes from one scalar and extends the buffer per byte. At -O2 benchmark a fixed append in the same shift order if conversion, length overflow and failure behavior permit. It can cost more at -O0."
+        "This loop extracts a fixed number of bytes and extends the buffer per byte. A fixed append can cost more at -O0 despite specialized -O2 lowering. Measure both profiles and preserve shift order, conversions, overflow and failure behavior."
     );
 }
 
@@ -209,7 +209,7 @@ fn perf_convert(
         rows,
         p.nodes[push].token,
         "convert-push",
-        "Every unsigned element conversion also updates the output length. For large stable inputs, benchmark one checked resize and indexed conversion against the extra initialization. Preserve conversion, aliasing and failure order."
+        "Every unsigned conversion also updates the output length. Pre-sizing adds initialization before the stores. That extra pass has been slower at -O0 even on large inputs. Profile conversion and destination writes together."
     );
 }
 
@@ -301,7 +301,7 @@ fn perf_resize(
             rows,
             n.token,
             "resize-tail",
-            "Shrinking by a positive literal uses the general resize checks and growth branch. Consider pop_n for this count if underflow traps and view lifetimes permit."
+            "Shrinking by a positive literal uses the general resize checks and growth branch. Isolated removals have mixed timings. A smaller instruction count alone is insufficient to recommend a change."
         );
     } else if x.integer == T_PLUS &&
         perf_number(p, x.right, 1) &&
@@ -314,7 +314,7 @@ fn perf_resize(
             rows,
             n.token,
             "resize-push",
-            "Growing by exactly one scalar via resize emits general growth and fill code. Consider push if length overflow and failure behavior permit."
+            "Growing by one via resize emits general growth and fill code. A push can still take longer in an optimized build. Check the actual workload, length overflow and failure order."
         );
     }
     if rows.len > mark {

@@ -5,8 +5,8 @@ import re
 import tempfile
 from measure import GOOSEW, WTIME, TOOL, WAT, run
 
-# All pairs see both inputs. They are chosen for these programs' success
-# paths and do not establish equivalence for arbitrary user programs.
+# Each pair sees identical inputs. These successful executions cannot
+# establish equivalence for arbitrary user programs.
 PRE = """import std;
 import dictionary;
 fn helper(d:const dictionary<i64,i64>&,k:i64,other:i64)->i64 {
@@ -25,6 +25,24 @@ fn main() {
     sample("xx", "xy", 1, 120);
 }
 """
+LARGER = """
+    print(dst);
+}
+fn main() {
+    sample("abcdefghijk0 abcdefghijk123", "xy", 18, 120);
+    sample("zyxwvutsrqponmlkjihgfedcba", "hi", 16, 97);
+}
+"""
+# Retain the original short-input and same-storage experiments, including
+# their manual alternatives, and check why lint declines them.
+VETOES = {
+    "short-copy": ("offset-append", "indexed-append", "push-loop"),
+    "short-fill": ("multiple-fills", "fill-loop", "bulk-push"),
+    "short-conversion": ("indexed-conversion", "convert-push"),
+    "early-hit": ("first-byte-search",),
+    "possible-overlap": ("resize-tail-copy",),
+}
+
 CASES = {
     "loop-query-guard": (
         "var k = 0; for i in n { if rfind(s,t)>=0 { k += i; } } print(k);",
@@ -149,8 +167,8 @@ CASES = {
                       "if values.len > n { values.pop_n(values.len - n); } print(values);"),
     "resize-tail-copy": ("""let base = values.len;
         values.resize(base + n,0);
-        values[base..base+n].copy_from(values[..n]);
-        print(values);""", "values.append(values[..n]); print(values);"),
+        values[base..base+n].copy_from(s[..n]);
+        print(values);""", "values.append(s[..n]); print(values);"),
     "indexed-append": ("for i in s.len { dst.push(s[i]); }", "dst.append(s);"),
     "push-loop": ("for x in s { dst.push(x); }", "dst.append(s);"),
     "fill-loop": ("for i in n { dst.push(1); }", "dst.resize(n,1);"),
@@ -171,14 +189,19 @@ CASES = {
 }
 
 
-def execute(root, src, opt, expect):
+def execute(root, source, opt, expect, reason=None):
     path = root / "case.goose"
     wasm = root / "case.wasm"
     elf = root / "case.elf"
-    path.write_text(PRE + src + POST)
+    path.write_text(source)
     before, err = run([TOOL, "lint", "--advice", "--json", path], (0, 1))
     found = [row["rule"] for row in json.loads(before)]
-    assert not err and found == ([expect] if expect else []), (expect, found, err)
+    assert not err and found == ([expect] if expect and not reason else []), (expect, found, err)
+    if reason:
+        why, err = run([TOOL, "lint", "--advice", "--explain-skipped", "--json", path])
+        row, = json.loads(why)
+        assert not err and row["rule"] == expect and "fix" not in row, (row, err)
+        assert row["evidence"]["skipped"] == reason, row
     run([GOOSEW, path, "--target", "wasm-direct", "--wasm-bundled-host",
          "--wasm-names", opt, "-o", wasm])
     run([WTIME, wasm, "--backend", "x64", "-o", elf])
@@ -191,16 +214,58 @@ def execute(root, src, opt, expect):
     return run([elf]), stats
 
 
+def scenarios():
+    vetoes = {rule: reason for reason, rules in VETOES.items() for rule in rules}
+    assert vetoes.keys() <= CASES.keys()
+    for rule, (original, alternative) in CASES.items():
+        yield rule, original, alternative, LARGER if rule in vetoes else POST, None
+        if rule in vetoes:
+            if rule == "resize-tail-copy":
+                original = original.replace("copy_from(s[", "copy_from(values[")
+                alternative = alternative.replace("append(s[", "append(values[")
+            yield rule, original, alternative, POST, vetoes[rule]
+
+
+def check_growth(root, opt):
+    # At five entries in eight slots, dict_room grows the table even
+    # when the subsequent probe hits. These manual changes can alter
+    # observable behavior despite leaving the same key/value pairs.
+    for rule, original, alternative, sizes in [
+        ("dictionary-seen", "if d.contains(k){continue;} d.insert(k,3);",
+         "if !d.insert(k,3){continue;}", (8, 16)),
+        ("dictionary-insert-missing", "if !d.contains(k){d.insert(k,3);}",
+         "d.get_or_insert(k,3);", (8, 16)),
+        ("dictionary-replace", "if d.contains(k){d.insert(k,3);}",
+         "let slot=d.get(k); if slot{slot=3;}", (16, 8)),
+    ]:
+        program = """import std;
+import dictionary;
+fn main(){
+    var d = dictionary<i64,i64>{};
+    for j in 5 {d.insert(j,3);}
+    for i in 8 {let k=i%5; ACTION}
+    for j in 5 {let x=d.get(j);if x {assert(x==3);} else {assert(false);}}
+    print(d.count," ",d.slots.len);
+}
+"""
+        a, _ = execute(root, program.replace("ACTION", original), opt, rule)
+        b, _ = execute(root, program.replace("ACTION", alternative), opt, None)
+        assert not a[1] and not b[1]
+        assert [x[0].strip() for x in (a, b)] == [f"5 {n}".encode() for n in sizes], (rule, a, b)
+        print(opt, rule, "slot counts differ as expected", sizes, flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         root = Path(directory).resolve()
         print("WAT counts are whole-module loop, memory.copy, memory.fill, i32.store, lines")
         for opt in ("-O0", "-O2"):
-            for rule, (original, alternative) in CASES.items():
-                a, stats_a = execute(root, original, opt, rule)
-                b, stats_b = execute(root, alternative, opt, None)
+            for rule, original, alternative, post, reason in scenarios():
+                a, stats_a = execute(root, PRE + original + post, opt, rule, reason)
+                b, stats_b = execute(root, PRE + alternative + post, opt, None)
                 assert a == b and a[0] and not a[1], (rule, a, b)
-                print(opt, rule, stats_a, stats_b, "matched", flush=True)
+                print(opt, rule, reason or "advice", stats_a, stats_b, "matched", flush=True)
+            check_growth(root, opt)
 
 
 if __name__ == "__main__":

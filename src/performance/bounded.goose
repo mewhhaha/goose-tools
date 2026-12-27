@@ -19,61 +19,179 @@ fn perf_limited(p: const Program&, ty: i64) -> bool {
         t.count <= 2147483647;
 }
 
+fn perf_small_count(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let n = p.nodes[id];
+    if n.kind != N_INTEGER ||
+        n.type_id != TYPE_I64 ||
+        n.integer < 0 ||
+        n.integer > 2147483647 ||
+        (n.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != F_CHECKED { return -1; }
+    return n.integer;
+}
+
+fn perf_dynamic_limit(p: const Program&, ty: i64) -> bool {
+    if ty < 0 { return false; }
+    let t = p.types[ty];
+    return t.kind == TY_ARRAY &&
+        t.array_kind == A_LIMITED &&
+        t.count < 0 &&
+        t.size == 6 * p.pointer_bytes &&
+        !t.length_explicit &&
+        t.storage == 0 &&
+        !t.holds_linear &&
+        t.element >= TYPE_I8 &&
+        t.element <= TYPE_U64;
+}
+
+// [..N] has zero live elements. On the direct backend the constructor
+// has already checked N * stride and reserved those bytes before the
+// next statement. A runtime expression for N is not a literal bound.
+fn perf_reserved(p: const Program&, decl: i64, target: i64) -> i64 {
+    let dst = p.nodes[target];
+    let d = p.nodes[decl];
+    if d.right < 0 ||
+        d.symbol != dst.symbol ||
+        d.type_id != dst.type_id ||
+        (!perf_dynamic_limit(p, dst.type_id) && !perf_plain_buffer(p, target)) { return -1; }
+    let a = p.nodes[d.right];
+    if a.kind != N_ARRAY ||
+        a.first >= 0 ||
+        a.right >= 0 ||
+        a.next >= 0 ||
+        a.type_id != dst.type_id ||
+        a.third < 0 ||
+        (a.flags & (F_REUSABLE | F_LINEAR_MOVE)) != 0 {
+        return -1;
+    }
+    return perf_small_count(p, a.third);
+}
+
 fn perf_room(
     p: const Program&,
-    prev: i64,
+    step: PerfStep,
     target: i64,
     count: i64
 ) -> PerfEvidence {
+    let prev = step.previous;
     let dst = p.nodes[target];
     let none = PerfEvidence {};
-    if prev < 0 ||
-        dst.kind != N_NAME ||
-        dst.symbol < 0 ||
-        dst.type_id < 0 ||
-        p.symbols[dst.symbol].flags != S_MUTABLE ||
-        p.symbols[dst.symbol].type_id != dst.type_id { return none; }
-    let declared = p.symbols[dst.symbol].node;
-    if declared < 0 ||
-        p.nodes[declared].kind != N_VARIABLE ||
-        (p.nodes[declared].flags & (F_VAR | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE | F_MULTI)) != F_VAR {
+    let kind = perf_receiver(p, target);
+    if prev < 0 || kind < 0 || !perf_place(p, target) || !perf_same_place(p, target, target) {
         return none;
     }
+    // A preceding operation on a stable place can prove space on
+    // either a local or a direct array reference. Use the actual field
+    // declaration, not just its name or the outer record's type.
+    let member = dst.kind == N_MEMBER;
+    let base = if member { perf_unwrap(p, dst.left) } else { target };
+    if base < 0 || p.nodes[base].kind != N_NAME || p.nodes[base].symbol < 0 { return none; }
+    let variable = p.nodes[base];
+    let s = p.symbols[variable.symbol];
+    if s.node < 0 || s.type_id != variable.type_id || s.type_id < 0 { return none; }
+    if member {
+        if dst.symbol < 0 || dst.type_id != kind { return none; }
+        let field = p.nodes[dst.symbol];
+        if field.kind != N_FIELD ||
+            field.type_id != kind ||
+            (field.flags & (F_REFERENCE | F_PAD | F_REUSABLE)) != 0 { return none; }
+    }
+    let decl = p.nodes[s.node];
+    if s.flags == S_PARAMETER {
+        if decl.kind != N_PARAM ||
+            p.types[s.type_id].kind != TY_REF ||
+            (p.types[s.type_id].flags & (TF_CONST | TF_OPTIONAL | TF_LINEAR)) != 0 { return none; }
+    } else if s.flags != S_MUTABLE ||
+        decl.kind != N_VARIABLE ||
+        (decl.flags & (F_VAR | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE | F_MULTI)) != F_VAR {
+        return none;
+    }
+    let declared = if member || s.flags == S_PARAMETER { -1 } else { s.node };
     let before = p.nodes[prev];
-    let t = p.types[dst.type_id];
+    let t = p.types[kind];
     var e = PerfEvidence {
         token: before.token,
         receiver: target,
         iterations: count,
         element_bytes: p.types[t.element].size
     };
-    if perf_limited(p, dst.type_id) && t.count >= count {
-        if declared == prev && before.right >= 0 {
-            let init = p.nodes[before.right];
-            if init.kind != N_ARRAY ||
-                init.first >= 0 ||
-                init.right >= 0 ||
-                init.third >= 0 { return none; }
-        } else if !perf_builtin(p, prev, 29) ||
-            !perf_same_place(p, target, before.first) { return none; }
-        e.fact = "empty limited array";
-        e.room = t.count;
-        return e;
-    }
-    if perf_plain_buffer(p, target) &&
-        perf_builtin(p, prev, 27) &&
-        perf_same_place(p, target, before.first) {
-        let amount = perf_second(p, prev);
-        if amount >= 0 &&
-            p.nodes[amount].kind == N_INTEGER &&
-            p.nodes[amount].type_id == TYPE_I64 &&
-            p.nodes[amount].integer >= count {
-            e.fact = "released buffer space";
-            e.room = p.nodes[amount].integer;
+    let limited = perf_limited(p, kind);
+    if declared == prev && before.right >= 0 {
+        let init = p.nodes[before.right];
+        if init.kind != N_ARRAY || init.first >= 0 || init.right >= 0 { return none; }
+        if limited && init.third < 0 && t.count >= count {
+            e.fact = "empty limited array";
+            e.room = t.count;
             return e;
         }
+        let room = perf_reserved(p, declared, target);
+        if room < count { return none; }
+        e.fact = "empty array with reserved capacity";
+        e.token = p.nodes[init.third].token;
+        e.room = room;
+        return e;
     }
-    return none;
+    if before.kind != N_CALL || !perf_same_place(p, target, before.first) { return none; }
+    let grow = perf_plain_buffer(p, target);
+    let prior = step.prior;
+    let adjacent = prior >= 0 && p.nodes[prior].next == prev;
+    if perf_builtin(p, prev, 29) {
+        if limited && t.count >= count {
+            e.fact = "empty limited array";
+            e.room = t.count;
+            return e;
+        }
+        // Clearing alone proves nothing about growable capacity. A
+        // completed resize immediately before the clear establishes
+        // the earlier extent. Neither operation drops the reservation.
+        if !grow ||
+            !adjacent ||
+            !perf_builtin(p, prior, 28) ||
+            !perf_same_place(p, target, p.nodes[prior].first) { return none; }
+        let room = perf_small_count(p, perf_second(p, prior));
+        if room < count { return none; }
+        e.fact = "previous live length before clear";
+        e.token = p.nodes[prior].token;
+        e.room = room;
+        return e;
+    }
+    // A nonempty limited array needs an upper bound on the used slots.
+    // Keep the resize and all its effects, including a possible failure.
+    if perf_builtin(p, prev, 28) {
+        let size = perf_second(p, prev);
+        if size < 0 || p.nodes[size].next >= 0 && !perf_scalar(p, p.nodes[size].next) { return none; }
+        let used = perf_small_count(p, size);
+        let cap = if limited { t.count } else if adjacent && prior == declared {
+            perf_reserved(p, declared, target)
+        } else { -1 };
+        if used < 0 || cap - used < count { return none; }
+        e.room = cap - used;
+        e.fact = "reserved capacity minus established length";
+        e.extend = used > 0;
+        return e;
+    }
+    if !grow { return none; }
+    // One following literal push consumes one of the slots. Never
+    // carry free space past an argument that could touch this buffer.
+    var released = prev;
+    var spent = 0;
+    if perf_builtin(p, prev, 24) && adjacent {
+        let item = perf_second(p, prev);
+        if item < 0 || p.nodes[item].kind != N_INTEGER || p.nodes[item].next >= 0 { return none; }
+        released = prior;
+        spent = 1;
+    }
+    if !perf_builtin(p, released, 27) ||
+        !perf_same_place(p, target, p.nodes[released].first) { return none; }
+    let slots = perf_small_count(p, perf_second(p, released));
+    if slots - spent < count { return none; }
+    e.token = p.nodes[released].token;
+    e.fact = if spent == 0 { "released buffer space" } else {
+        "released buffer space minus one push"
+    };
+    e.room = slots - spent;
+    e.extend = true;
+    return e;
 }
 
 // The public fix keeps both gaps inside the braces, including CRLF.
@@ -86,28 +204,55 @@ fn perf_simple_push(
     end: i64
 ) -> bool {
     let start = loop_node.token;
+    let push = call.token;
     if start < 0 ||
         open != start + 4 ||
-        end != open + 8 ||
+        push < open + 3 ||
+        end != push + 5 ||
         end >= p.tokens.len ||
         p.tokens[start].kind != T_FOR ||
         p.tokens[start + 1].kind != T_IDENT ||
         p.tokens[start + 2].kind != T_IN ||
         p.tokens[open].kind != T_LCURLY ||
-        p.nodes[call.first].token != open + 1 ||
-        p.tokens[open + 1].kind != T_IDENT ||
-        p.tokens[open + 2].kind != T_DOT ||
-        call.token != open + 3 ||
-        !token_is(p, call.token, "push") ||
-        p.tokens[open + 4].kind != T_LPAREN ||
-        p.tokens[open + 6].kind != T_RPAREN ||
-        p.tokens[open + 7].kind != T_SEMI ||
+        p.tokens[push - 1].kind != T_DOT ||
+        !token_is(p, push, "push") ||
+        p.tokens[push + 1].kind != T_LPAREN ||
+        p.tokens[push + 3].kind != T_RPAREN ||
+        p.tokens[end - 1].kind != T_SEMI ||
         p.tokens[end].kind != T_RCURLY ||
-        (end + 1 < p.tokens.len && p.tokens[end + 1].kind == T_SEMI) { return false; }
-    return perf_flat_tokens(p, start, open) &&
-        perf_layout_gap(p, open) &&
-        perf_flat_tokens(p, open + 1, end - 1) &&
-        perf_layout_gap(p, end - 1);
+        (end + 1 < p.tokens.len && p.tokens[end + 1].kind == T_SEMI) ||
+        !perf_flat_tokens(p, start, open) ||
+        !perf_layout_gap(p, open) ||
+        !perf_flat_tokens(p, open + 1, end - 1) ||
+        !perf_layout_gap(p, end - 1) {
+        return false;
+    }
+    let dst = perf_label(p, call.first, p.tokens[open].source);
+    return dst.len > 0 && dst == p.text[p.tokens[open + 1].start..p.tokens[push - 2].end];
+}
+
+fn perf_fixed_source(p: const Program&, seq: Node, elem: i64) -> bool {
+    if seq.kind != N_NAME || seq.symbol < 0 || seq.type_id < 0 { return false; }
+    let s = p.symbols[seq.symbol];
+    let ty = p.types[seq.type_id];
+    if s.type_id != seq.type_id ||
+        s.node < 0 ||
+        ty.kind != TY_ARRAY ||
+        ty.array_kind != A_FIXED ||
+        ty.storage != 0 ||
+        ty.holds_linear ||
+        ty.element != elem { return false; }
+    if s.flags == S_PARAMETER { return true; }
+    let d = p.nodes[s.node];
+    if (s.flags & ~S_MUTABLE) != 0 ||
+        d.kind != N_VARIABLE ||
+        d.symbol != seq.symbol ||
+        d.first >= 0 ||
+        d.right < 0 ||
+        (d.flags & (F_REFERENCE | F_LINEAR_MOVE |
+            F_REUSABLE | F_MULTI | F_SYNTHETIC)) != 0 { return false; }
+    let init = p.nodes[d.right];
+    return init.kind == N_ARRAY || init.kind == N_FILL;
 }
 
 fn perf_bounded(
@@ -130,10 +275,11 @@ fn perf_bounded(
     let op = p.nodes[body.first];
     let arg = perf_second(p, body.first);
     if op.next >= 0 || arg < 0 || p.nodes[arg].next >= 0 { return false; }
-    let dst = p.nodes[op.first];
-    if dst.type_id < 0 ||
-        (!perf_limited(p, dst.type_id) && !perf_grow(p, dst.type_id)) { return false; }
-    let elem = p.types[dst.type_id].element;
+    let ty = perf_receiver(p, op.first);
+    if ty < 0 || (!perf_limited(p, ty) && !perf_dynamic_limit(p, ty) && !perf_grow(p, ty)) {
+        return false;
+    }
+    let elem = p.types[ty].element;
     let value = p.nodes[arg];
     let seq = p.nodes[n.left];
     let count = perf_iterations(p, n.left);
@@ -141,22 +287,22 @@ fn perf_bounded(
         count > 2147483647 ||
         seq.token != n.token + 3 ||
         value.type_id != elem ||
-        value.token != body.token + 5 ||
+        value.token != op.token + 2 ||
         !perf_simple_push(
             p,
             n,
             body.token,
             op,
-            body.token + 8
+            op.token + 5
         ) { return false; }
     var e = perf_room(
         p,
-        step.previous,
+        step,
         op.first,
         count
     );
     if e.token < 0 { return false; }
-    let end = body.token + 8;
+    let end = op.token + 5;
     if seq.kind == N_INTEGER &&
         seq.type_id == TYPE_I64 &&
         p.tokens[seq.token].kind == T_INTLIT &&
@@ -175,15 +321,7 @@ fn perf_bounded(
             end,
             step.id
         );
-    } else if seq.kind == N_NAME &&
-        seq.symbol >= 0 &&
-        seq.type_id >= 0 &&
-        p.symbols[seq.symbol].flags == S_PARAMETER &&
-        p.symbols[seq.symbol].type_id == seq.type_id &&
-        p.types[seq.type_id].kind == TY_ARRAY &&
-        p.types[seq.type_id].array_kind == A_FIXED &&
-        p.types[seq.type_id].storage == 0 &&
-        p.types[seq.type_id].element == elem &&
+    } else if perf_fixed_source(p, seq, elem) &&
         elem >= TYPE_I8 &&
         elem <= TYPE_U64 &&
         perf_binding(p, arg, p.nodes[n.first].symbol) &&
@@ -195,7 +333,7 @@ fn perf_bounded(
             rows,
             n.token,
             "bounded-append",
-            "The entire fixed integer input fits in this separate local buffer. One append uses a bulk copy and one length update instead of one push per element.",
+            "The entire fixed integer input fits in the separate destination buffer. One append uses a bulk copy and one length update instead of one push per element.",
             false,
             body.token,
             end,
@@ -213,7 +351,9 @@ fn perf_bulk_replacement(
 ) {
     let n = p.nodes[row.expression];
     let open = row.reuse;
-    let dst = token_text(p, open + 1);
+    let op = p.nodes[p.nodes[n.right].first];
+    let end = op.token + 5;
+    let dst = perf_label(p, op.first, p.tokens[open].source);
     let seq = token_text(p, p.nodes[n.left].token);
     let fill = row.rule == "bounded-fill";
     out.append(dst);
@@ -222,16 +362,16 @@ fn perf_bulk_replacement(
     if contains(gap, '\n') {
         out.append(gap);
     }
-    if fill && perf_grow(p, p.nodes[row.evidence.receiver].type_id) {
+    if fill && row.evidence.extend {
         out.append(dst);
         out.append(".len + ");
     }
     out.append(seq);
     if fill {
         out.append(", ");
-        out.append(token_text(p, open + 5));
+        out.append(token_text(p, op.token + 2));
     }
-    let closing_gap = p.text[p.tokens[open + 7].end..p.tokens[open + 8].start];
+    let closing_gap = p.text[p.tokens[end - 1].end..p.tokens[end].start];
     if contains(closing_gap, '\n') {
         out.append(closing_gap);
     }

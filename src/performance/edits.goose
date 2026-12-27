@@ -58,17 +58,21 @@ fn perf_replacement(
         out.append(p.text[p.tokens[row.reuse].start..p.tokens[row.reuse + 3].end]);
         return;
     }
-    if row.rule == "resize-zero" {
+    if row.rule == "resize-zero" && row.evidence.operations != 2 {
         out.append("clear()");
         return;
     }
-    if row.rule == "guarded-pop" {
-        format(
-            out,
-            "pop_n(",
-            name,
-            ")"
-        );
+    if row.rule == "guarded-pop" || row.rule == "resize-zero" {
+        if row.rule == "guarded-pop" {
+            format(out, "pop_n(", row.expression, ");");
+        } else {
+            out.append(p.text[p.tokens[row.expression].start..p.tokens[row.expression + 3].end]);
+        }
+        // Preserve CRLF, LF and all observable line numbers even when
+        // several statements collapse to one. Gaps are whitespace only.
+        for c in p.text[row.d.start + p.sources[row.d.source].text_start..p.tokens[row.reuse].end] {
+            if c == '\n' || c == '\r' { out.push(c); }
+        }
         return;
     }
     if row.rule == "bounded-truncate" {
@@ -106,14 +110,21 @@ fn perf_replacement(
         format(
             out,
             sub,
+            if positive { ".len == 0 || (" } else { ".len != 0 && (" },
+            sub,
             if positive { ".len <= " } else { ".len > " },
             name,
             if positive { ".len && " } else { ".len || " },
             name,
+            if positive { "[0] == " } else { "[0] != " },
+            sub,
+            if positive { "[0] && " } else { "[0] || " },
+            name,
             "[..",
             sub,
             if positive { ".len] == " } else { ".len] != " },
-            sub
+            sub,
+            ")"
         );
         return;
     }

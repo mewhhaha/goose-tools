@@ -1,0 +1,405 @@
+// Wide loads can stall behind a narrower, partially overlapping store.
+// Work backwards to the owner, inspecting every branch and loop back
+// edge and descending into helpers with the actual argument mapping.
+import performance.probes;
+
+struct PerfRead {
+    region: PerfRegion,
+    width: i64,
+    carried: i64 = -1,
+    seed: i64 = -1,
+}
+
+struct PerfAudit {
+    fuel: i64 = 16384,
+    paths: i64 = 0,
+    ended: bool = false,
+    blocker: i64 = -1,
+    reason: const u8[:] = "unknown-effect",
+    read_start: i64 = -1,
+    read_end: i64 = -1,
+    store_start: i64 = -1,
+    store_end: i64 = -1,
+    carried: bool = false,
+}
+
+fn perf_literal_arm(p: const Program&, n: Node) -> i64 {
+    if n.kind != N_IF || n.left < 0 { return -1; }
+    let test = p.nodes[n.left];
+    if test.kind != N_BOOL || (test.flags & F_CHECKED) == 0 { return -1; }
+    return if test.integer == 0 { 0 } else { 1 };
+}
+
+fn perf_dead_arm(p: const Program&, x: const PerfContext&, site: i64) -> bool {
+    var at = site;
+    for depth in 48 {
+        let up = x.links[at].parent;
+        if up < 0 { break; }
+        let parent = p.nodes[up];
+        if parent.kind == N_IF {
+            let arm = perf_literal_arm(p, parent);
+            if arm == 0 && at == parent.right || arm == 1 && at == parent.third { return true; }
+        }
+        at = up;
+    }
+    return false;
+}
+
+recursive fn perf_call_clear(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    read: PerfRead,
+    id: i64,
+    depth: i64,
+    audit: PerfAudit&
+) -> bool {
+    let n = p.nodes[id];
+    if n.symbol < 0 || n.third >= 0 { return false; }
+    // Only the exact call already validated by perf_query. Arguments
+    // have been walked independently, even on a known read-only call.
+    if x.links[id].query { return true; }
+    let s = p.symbols[n.symbol];
+    if (s.flags & S_BUILTIN) != 0 {
+        if s.index == 21 || s.index == 22 || s.index == 3 { return true; }
+        if s.index == 0 {
+            var a = n.first;
+            while a >= 0 {
+                let t = p.nodes[a].type_id;
+                if t < TYPE_BOOL || t > TYPE_STRING { return false; }
+                a = p.nodes[a].next;
+            }
+            return true;
+        }
+        if n.first < 0 || s.index < 24 || s.index > 29 { return false; }
+        let dst = perf_region(p, x, path, n.first, audit.fuel);
+        if perf_separate(p, read.region, dst) { return true; }
+        // A byte search only needs the known contents of its first
+        // four bytes. A wide load also needs to avoid short scalar
+        // stores. Only skip the exact initializer proved for a search.
+        if id == read.seed || perf_bulk_seed_size(p, x, id, 16, audit.fuel) { return true; }
+        audit.reason = "possible-overlap";
+        audit.blocker = n.token;
+        return false;
+    }
+    if (s.flags & (S_EXTERN | S_FUNCTION)) != S_FUNCTION ||
+        s.node < 0 ||
+        path.count >= path.calls.len { return false; }
+    let f = p.nodes[s.node];
+    if f.kind != N_FUNCTION ||
+        f.right < 0 ||
+        (f.flags & (F_CHECKED | F_RECURSIVE | F_CORO | F_TRUSTED | F_CHECKFREE | F_CAPTURE)) != F_CHECKED {
+        return false;
+    }
+    var inner = path;
+    inner.calls[inner.count] = id;
+    inner.count++;
+    return perf_store_clear(p, x, inner, read, f.right, depth - 1, audit);
+}
+
+fn perf_target_clear(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    read: PerfRead,
+    id: i64,
+    audit: PerfAudit&
+) -> bool {
+    if id < 0 { return false; }
+    let target = p.nodes[id];
+    // Ordinary scalar locals have their own slots. A reference, a loop
+    // reference binding or a field is not such a local.
+    if target.kind == N_NAME &&
+        target.symbol >= 0 &&
+        target.type_id >= TYPE_BOOL &&
+        target.type_id <= TYPE_F64 {
+        let s = p.symbols[target.symbol];
+        if s.node >= 0 &&
+            s.type_id == target.type_id &&
+            p.nodes[s.node].kind == N_VARIABLE &&
+            (p.nodes[s.node].flags & F_REFERENCE) == 0 { return true; }
+    }
+    let dst = perf_region(p, x, path, id, audit.fuel);
+    if perf_separate(p, read.region, dst) { return true; }
+    let byte = target.type_id == TYPE_U8 ||
+        target.type_id >= 0 &&
+        p.types[target.type_id].kind == TY_REF &&
+        p.types[target.type_id].element == TYPE_U8;
+    if byte &&
+        !perf_byte_hazard(p, read.region, read.width, dst, read.carried) { return true; }
+    // These are enclosing intervals, never a claim that every address
+    // in the interval is touched, or that a stall is inevitable.
+    let src = read.region;
+    if byte &&
+        src.root >= 0 &&
+        dst.root == src.root &&
+        src.field == dst.field &&
+        src.axis != -2 &&
+        dst.axis != -2 {
+        audit.read_start = src.low;
+        audit.read_end = src.high + read.width;
+        audit.store_start = dst.low;
+        audit.store_end = dst.high + 1;
+        audit.carried = read.carried >= 0;
+    }
+    audit.reason = if dst.root < 0 { "unknown-storage" } else { "possible-overlap" };
+    return false;
+}
+
+recursive fn perf_store_clear(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    read: PerfRead,
+    id: i64,
+    depth: i64,
+    audit: PerfAudit&
+) -> bool {
+    if id < 0 { return true; }
+    if depth <= 0 || audit.fuel <= 0 { return false; }
+    audit.fuel--;
+    let n = p.nodes[id];
+    if (n.flags & (F_DISPATCH | F_LINEAR_MOVE | F_RETURN_MOVE | F_REUSABLE)) != 0 { return false; }
+    let k = n.kind;
+    if k == N_INTEGER ||
+        k == N_BOOL ||
+        k == N_NAME ||
+        k == N_FLOAT ||
+        k == N_NULL ||
+        k == N_STRING ||
+        k == N_CONTINUE ||
+        k == N_EMPTY { return true; }
+    if k == N_BLOCK ||
+        k == N_VARIABLE ||
+        k == N_CALL ||
+        k == N_RETURN ||
+        k == N_ARRAY ||
+        k == N_FILL ||
+        k == N_TUPLE ||
+        k == N_RECORD {
+        // [value; count] and [..capacity] can run code in any of
+        // three positions. The value is in the ordinary element list.
+        if (k == N_ARRAY || k == N_FILL) &&
+            (!perf_store_clear(p, x, path, read, n.right, depth - 1, audit) ||
+                !perf_store_clear(p, x, path, read, n.third, depth - 1, audit)) { return false; }
+        var a = if k == N_VARIABLE { n.right } else { n.first };
+        while a >= 0 {
+            if !perf_store_clear(p, x, path, read, a, depth - 1, audit) { return false; }
+            a = p.nodes[a].next;
+        }
+        if k == N_CALL {
+            let ok = perf_call_clear(p, x, path, read, id, depth, audit);
+            if !ok && audit.blocker < 0 { audit.blocker = n.token; }
+            return ok;
+        }
+        return k != N_BLOCK || perf_store_clear(p, x, path, read, n.right, depth - 1, audit);
+    }
+    if k == N_BINDING || k == N_DEFER {
+        return perf_store_clear(p, x, path, read, n.right, depth - 1, audit);
+    }
+    if k == N_ASSIGN {
+        if !perf_target_clear(p, x, path, read, n.left, audit) {
+            audit.blocker = n.token;
+            return false;
+        }
+    } else if k == N_UNARY ||
+        k == N_MEMBER ||
+        k == N_CAST ||
+        k == N_EXPR_STMT ||
+        k == N_BREAK {
+        return perf_store_clear(p, x, path, read, n.left, depth - 1, audit);
+    } else if k != N_BINARY &&
+        k != N_INDEX &&
+        k != N_SLICE &&
+        k != N_RANGE &&
+        k != N_IF &&
+        k != N_FOR &&
+        k != N_WHILE &&
+        k != N_LOOP {
+        return false;
+    }
+    if !perf_store_clear(p, x, path, read, n.left, depth - 1, audit) { return false; }
+    let arm = perf_literal_arm(p, n);
+    if arm != 0 && !perf_store_clear(p, x, path, read, n.right, depth - 1, audit) { return false; }
+    return (k != N_IF && k != N_SLICE) ||
+        arm == 1 ||
+        perf_store_clear(p, x, path, read, n.third, depth - 1, audit);
+}
+
+// Walk to the containing function, accounting for sibling effects. Scan
+// the whole body on a back edge, including statements after the use.
+// A guard, a print or a declaration between a store and a load is no fence.
+fn perf_prefix_clear(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    read: PerfRead,
+    site: i64,
+    audit: PerfAudit&
+) -> bool {
+    var at = site;
+    if p.nodes[at].kind == N_CALL {
+        var arg = p.nodes[at].first;
+        while arg >= 0 {
+            if !perf_store_clear(p, x, path, read, arg, 32, audit) { return false; }
+            arg = p.nodes[arg].next;
+        }
+    }
+    while at >= 0 && audit.fuel > 0 {
+        audit.fuel--;
+        let edge = x.links[at];
+        if edge.parent < 0 { return false; }
+        let parent = p.nodes[edge.parent];
+        let k = parent.kind;
+        if k == N_FUNCTION { return true; }
+        if k == N_BLOCK {
+            var prev = edge.previous;
+            while prev >= 0 {
+                let stmt = p.nodes[prev];
+                if stmt.kind == N_VARIABLE && stmt.symbol == read.region.root {
+                    if perf_initial_bytes(p, stmt, read.region.field, audit.fuel) { return true; }
+                    audit.reason = "initializer-stores";
+                    audit.blocker = stmt.token;
+                    return false;
+                }
+                if !perf_store_clear(p, x, path, read, prev, 40, audit) { return false; }
+                prev = x.links[prev].previous;
+            }
+        } else if k == N_FOR || k == N_WHILE || k == N_LOOP {
+            if at != parent.left || k != N_FOR {
+                var prior = read;
+                prior.carried = edge.parent;
+                if !perf_store_clear(p, x, path, prior, edge.parent, 40, audit) { return false; }
+            }
+        } else if k == N_IF {
+            if at != parent.left && !perf_store_clear(p, x, path, read, parent.left, 32, audit) {
+                return false;
+            }
+        } else if k == N_VARIABLE ||
+            k == N_CALL ||
+            k == N_RETURN ||
+            k == N_TUPLE ||
+            k == N_ARRAY ||
+            k == N_FILL {
+            if k == N_ARRAY || k == N_FILL {
+                if at != parent.right && !perf_store_clear(
+                    p,
+                    x,
+                    path,
+                    read,
+                    parent.right,
+                    32,
+                    audit
+                ) { return false; }
+                if at != parent.third && !perf_store_clear(
+                    p,
+                    x,
+                    path,
+                    read,
+                    parent.third,
+                    32,
+                    audit
+                ) { return false; }
+            }
+            var arg = if k == N_VARIABLE { parent.right } else { parent.first };
+            while arg >= 0 {
+                if arg != at && !perf_store_clear(p, x, path, read, arg, 32, audit) {
+                    return false;
+                }
+                arg = p.nodes[arg].next;
+            }
+        } else if k == N_BINARY || k == N_ASSIGN || k == N_INDEX {
+            let other = if at == parent.left { parent.right } else { parent.left };
+            if !perf_store_clear(p, x, path, read, other, 32, audit) { return false; }
+        } else if k != N_CAST && k != N_UNARY && k != N_EXPR_STMT && k != N_MEMBER {
+            return false;
+        }
+        at = edge.parent;
+    }
+    return false;
+}
+
+recursive fn perf_read_paths(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    row: LintRow,
+    audit: PerfAudit&
+) -> bool {
+    if audit.fuel <= 0 { return false; }
+    let region = perf_region(p, x, path, row.evidence.input, audit.fuel);
+    if region.root == -1 {
+        audit.reason = "unknown-storage";
+        return false;
+    }
+    if perf_base_parameter(p, region) {
+        let owner = p.symbols[region.root].owner;
+        var edge = perf_incoming(p, x, owner);
+        if edge < 0 || path.count >= path.calls.len {
+            audit.reason = "open-caller";
+            return false;
+        }
+        var followed = false;
+        while edge >= 0 {
+            let call = x.callers[edge].id;
+            if !perf_dead_arm(p, x, call) {
+                let outer = perf_prepend(path, call);
+                if !perf_read_paths(p, x, outer, row, audit) { return false; }
+                followed = true;
+            }
+            edge = x.callers[edge].next;
+        }
+        return followed;
+    }
+    let probe = row.evidence.query >= 0;
+    let width = if probe { row.evidence.threshold } else { row.evidence.operations };
+    var seed = -1;
+    if probe &&
+        !perf_excludes_byte(p, x, path, region, row.evidence.input, width, audit.fuel, seed) {
+        audit.reason = "early-hit";
+        if region.literal >= 0 {
+            audit.blocker = p.nodes[region.literal].token;
+        }
+        return false;
+    }
+    if region.root >= 0 {
+        let read = PerfRead { region: region, width: width, seed: seed };
+        var current = path;
+        var site = if probe { row.evidence.query } else { row.site };
+        loop {
+            if !perf_prefix_clear(p, x, current, read, site, audit) { return false; }
+            if current.count == 0 { break; }
+            current.count--;
+            site = current.calls[current.count];
+        }
+    }
+    audit.paths++;
+    return audit.fuel > 0;
+}
+
+fn perf_store_evidence(audit: PerfAudit, e: PerfEvidence&) {
+    e.blocker = audit.blocker;
+    if audit.read_start < 0 { return; }
+    e.read_start = audit.read_start;
+    e.read_end = audit.read_end;
+    e.store_start = audit.store_start;
+    e.store_end = audit.store_end;
+    e.back_edge = audit.carried;
+    e.ownership = if audit.carried {
+        "possible overlap in the same storage across loop iterations"
+    } else {
+        "possible overlap in the same storage"
+    };
+}
+
+fn perf_read_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+    var audit = PerfAudit {};
+    if perf_read_paths(p, x, PerfPath {}, row, audit) && audit.paths > 0 {
+        row.evidence.paths = audit.paths;
+        return true;
+    }
+    perf_store_evidence(audit, row.evidence);
+    row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
+    row.detail = "No edit. A wide load can stall behind a smaller overlapping store. Storage, write order and disjointness could not all be established on every path.";
+    return false;
+}

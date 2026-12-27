@@ -48,5 +48,5 @@ fn steps(
 }
 
 fn main() {
-    steps("xyx", 3, 1);
+    steps("xyx", 32, 1);
 }

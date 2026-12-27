@@ -26,21 +26,11 @@ fn answer(
 }
 
 fn main() {
-    answer("", "", 0);
-    answer("", "x", 0);
-    answer("a", "ab", 'a');
-    answer("xx", "", 'y');
-    answer("ababa", "aba", 'b');
-    answer("abc", "b", 'c');
-    answer("abc", "abc", 'a');
-    answer("cba", "ba", 'z');
-    answer("abc", "abcde", 'z');
-    answer("abc", "cab", 'c');
-    answer("abc\0", "\0", 0);
-    answer("a\0bzz", "a\0b", 0);
-    answer(
-        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzx",
-        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzy",
-        'y'
-    );
+    answer("ababa", "aba", 'q');
+    answer("abcde", "b", 'e');
+    answer("abcde", "abc", 'e');
+    answer("cbaad", "ad", 'z');
+    answer("abcx\0", "\0", 0);
+    answer("a\0bzz", "a\0b", 'x');
+    answer("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzx", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzy", 'y');
 }

@@ -1,0 +1,1337 @@
+"""Exercise ownership and cost vetoes through the installed command."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from test_lint import lint
+from test_performance import edit, span
+
+
+def word_cases():
+    word = "fn word(b:const u8[:])->i64{if b.len<4{return 0;}return b[0]+(b[1] as i64)*256+(b[2] as i64)*65536+(b[3] as i64)*16777216;}\n"
+    buf = "var a:u8[>..]=[];a.resize(128,0);"
+    other = "var b:u8[>..]=[];b.resize(128,0);"
+    for label, should, body in [
+        ("alias-rebind", 0, "var v=b[..];v=a[..];v[0]=1; print(word(a));"),
+        ("alias-assign", 0, "var v=b[..];v.=a[..];v[0]=1; print(word(a));"),
+        ("alias-borrow", 0, "let v=b[..];let r=&v;r=a[..];v[0]=1; print(word(a));"),
+        ("alias-chain", 0, "let v=b[..];let r=&a[0];r=v[1]; print(word(a));"),
+        ("alias-loop", 0, "for &c in a {c=9;} print(word(a));"),
+        ("alias-default", 1, "var v=b[..];v[0]=1; print(word(a));"),
+        ("alias-copy", 0, "let c:u8[4]=[0;4];a[..4].move_from(c); print(word(a));"),
+        ("alias-defers", 0, "{defer {a[0]=1;}} print(word(a));"),
+        ("alias-nest", 0, "let c=if a.len==0{0}else{ a[1]=1; 0 };print(c); print(word(a));"),
+        ("direct", 0, "a[3]=9;print(word(a));"),
+        ("first-disjoint", 1, "a[4]=9;print(word(a));"),
+        ("gap", 0, "a[1]=7;let k=1;print(k);print(word(a));"),
+        ("alias", 0, "let v=a[2..];v[1]=5;print(word(a));"),
+        ("alias-nested", 0, "let v=a[1..];let m=v[1..];m[1]=7;print(word(a));"),
+        ("alias-shift", 1, "let v=a[2..];v[2]=5;print(word(a));"),
+        ("alias-other", 1, "let v=b[2..];v[1]=5;print(word(a));"),
+        ("read-alias", 0, "a[2]=1;let v=a[2..];print(word(v));"),
+        ("two-alias", 0, "let v=a[2..];let w=a[3..];w[1]=2;print(word(v));"),
+        ("two-alias-before", 1, "let v=a[2..];let w=a[1..];w[0]=2;print(word(v));"),
+        ("two-alias-after", 1, "let v=a[2..];let w=a[3..];w[3]=2;print(word(v));"),
+        ("ref", 0, "let x=&a[2];x=1;print(word(a));"),
+        ("ref-safe", 1, "let x=&a[8];x=1;print(word(a));"),
+        ("ref-owner", 0, "let x=&a;x[2]=9;print(word(a));"),
+        ("ref-owner-safe", 1, "let x=&a;x[7]=9;print(word(a));"),
+        ("rebind", 0, "var x=b[..];x=a[..];x[2]=1;print(word(a));"),
+        ("shadow", 1, "let x=a[..];if a.len>9 {let x=b[..];x[0]=9;}print(word(x));"),
+        ("branch", 0, "if b.len>1 {a[0]=9;}print(word(a));"),
+        ("cold", 1, "if false {a[0]=9;}print(word(a));"),
+        ("callback", 0, "for i in 12 {a[i]=1;print(word(a[i..]));}"),
+        ("carried", 0, "for i in 12 {print(word(a[i..]));a[i+4]=3;}"),
+        ("read-first", 1, "for i in 12 {print(word(a[i..]));a[i]=3;}"),
+        ("write-first", 1, "for i in 12 {a[i]=3;print(word(a[i+1..]));}"),
+        ("read-ahead", 1, "for i in 12 {a[i]=3;print(word(a[16..]));}"),
+        ("read-behind", 0, "for i in 12 {a[i]=3;print(word(a[..]));}"),
+        ("loop-write", 0, "for i in 12 {a[i]=3;}print(word(a[4..]));"),
+        ("loop-separate", 1, "for i in 12 {a[i]=3;}print(word(a[12..]));"),
+        ("post-loop", 0, "for i in 12 {print(word(a));a[0]=3;}"),
+        ("phi", 0, "let v=if a.len>0{a[..]}else{b[..]};v[3]=2;print(word(a));"),
+        ("from-end", 0, "a[^127..][0]=2;print(word(a));"),
+        ("second-read", 0, "a[1]=7;print(word(b));print(word(a));"),
+        ("post-only", 1, "print(word(a));a[0]=3;"),
+        ("append", 0, "var c:u8[>..]=[];c.append(a[..4]);print(word(c));"),
+        ("partial", 0, "var c:u8[>..]=[];c.push(10);c.resize(128,0);print(word(c));"),
+        ("unknown", 0, "a[b[0]]=9;print(word(a));"),
+        ("table", 0, "var v:u8[:][1]=[a[..]];v[0][1]=3;print(word(a));"),
+        ("table2", 0, "let v:const u8[:][1]=[a[..]];a[0]=42;print(word(v[0]));"),
+        ("table3", 0, "let v=[a[..]];v[0][1]=3;print(word(a));"),
+        ("table4", 0, "var v:u8[:][>..]=[];v.push(a[..]);v[0][1]=3;print(word(a));"),
+        ("fixed", 1, "let c:u8[8]=[3;8];print(word(c));"),
+        ("fixed2", 0, "let c:u8[2]=[3,4];print(word(c));"),
+        ("dynamic", 0, "let q=a[0];let c:u8[8]=[3,q,5,6,7,8,9,10];print(word(c));"),
+        ("dynfill", 0, "let q=a[0];let c:u8[8]=[q;8];print(word(c));"),
+        ("fillBig", 0, "let q=a[0];let c:u8[1024]=[q;1024];print(word(c));"),
+        ("stable", 1, "let v=a[..];print(word(a),word(v));"),
+    ]:
+        yield label, should, word + "fn main(){" + buf + other + body + "}\n"
+    for label, should, helper, call in [
+        ("indirect-write", 0, "fn put(b:u8[:],idx:i64){b[idx]=3;}","put(a,3);print(word(a));"),
+        ("indirect-other", 1, "fn put(b:u8[:],idx:i64){b[idx]=3;}","put(b,3);print(word(a));"),
+        ("indirect-disjoint", 1, "fn put(b:u8[:],idx:i64){b[idx]=3;}","put(a,4);print(word(a));"),
+        ("deep", 0, "fn put(b:u8[:],idx:i64){b[idx]=3;}fn go(b:u8[:]){put(b[2..],1);}","go(a);print(word(a));"),
+        ("mut-ref", 0, "fn put(b:u8&){b=3;}","put(a[2]);print(word(a));"),
+        ("returned-view", 0, "fn view(b:u8[:])->u8[:]{return b[2..];}","let v=view(a);v[0]=3;print(word(a));"),
+        ("two-params", 0, "fn go(a:u8[:], b:const u8[:]) {a[0]=1;print(word(b));}","go(a,a);"),
+        ("two-params-safe", 1, "fn go(a:u8[:],b:const u8[:]){a[0]=1;print(word(b));}","go(a,b);"),
+        ("two-params-fields", 1, "struct P {a:u8[8],b:u8[8]} fn go(p:P&){p.a[0]=9;print(word(p.b));}","var p=P{a:[0;8],b:[0;8]};go(p);"),
+        ("same-field", 0, "struct P {a:u8[8],b:u8[8]} fn go(p:P&){p.a[0]=9;print(word(p.a));}","var p=P{a:[0;8],b:[0;8]};go(p);"),
+        ("field-views", 0, "struct P {a:u8[:],b:const u8[:]} fn go(p:P&){p.a[0]=9;print(word(p.b));}","var p=P{a:a[..],b:a[..]};go(p);"),
+        ("chain-write", 0, "fn go(s:const u8[:]){print(word(s[2..]));}fn next(s:const u8[:]){go(s[1..]);}","a[6]=9;next(a);"),
+        ("chain-safe", 1, "fn go(s:const u8[:]){print(word(s[2..]));}fn next(s:const u8[:]){go(s[1..]);}","a[7]=9;next(a);"),
+        ("parameter-escape", 0, "fn indirect(f:fn(const u8[:])->i64,x:u8[:]){x[0]=1;print(f(x));}","indirect(word,a);print(word(b));"),
+        ("fill-write", 0, "fn put(s:u8[:])->u8{s[1]=7;return 0;}","let c:u8[8]=[put(a);8];print(c.len,word(a));"),
+        ("fill-other", 1, "fn put(s:u8[:])->u8{s[1]=7;return 0;}","let c:u8[8]=[put(b);8];print(c.len,word(a));"),
+        ("capacity-write", 0, "fn put(s:u8[:])->i64{s[1]=7;return 8;}","var c:u8[>..]=[..put(a)];print(c.len,word(a));"),
+        ("capacity-other", 1, "fn put(s:u8[:])->i64{s[1]=7;return 8;}","var c:u8[>..]=[..put(b)];print(c.len,word(a));"),
+        ("record-write", 0, "struct Box{v:u8} fn put(s:u8[:])->u8{s[1]=7;return 0;}","let c=Box{v:put(a)};print(c.v,word(a));"),
+        ("record-other", 1, "struct Box{v:u8} fn put(s:u8[:])->u8{s[1]=7;return 0;}","let c=Box{v:put(b)};print(c.v,word(a));"),
+        ("sibling", 0, "fn put(s:u8[:])->i64{s[1]=7;return 0;}","print(put(a),word(a));"),
+        ("recurse", 0, "recursive fn go(a:u8[:],n:i64){if n>0{go(a,n-1);}else{print(word(a));}}","go(a,2);"),
+    ]:
+        yield label, should, word + helper + "\nfn main(){" + buf + other + call + "}\n"
+
+
+def enclosing_values():
+    """Expected result of a hand-written resize, separately from CLI policy."""
+    base = """struct Hold{v:const u8[:]}
+fn take(s:const u8[:],t:i64){print(s,t);}
+fn inverse(t:i64,s:const u8[:]){print(s,t);}
+fn pass(h:Hold,n:i64){print(h.v,n);}
+fn read(r:u8&,n:i64){print(r,n);}
+fn value(r:u8,n:i64){print(r,n);}
+fn view(a:u8[>..]&)->const u8[:]{return a[..];}
+fn grow(out:u8[>..]&,n:i64)->i64{for i in n{out.push(42);} return out.len;}
+fn main(){var a:u8[>..]=[];a.resize(32,0);var b:u8[>..]=[];b.resize(32,1); BODY print(a.len);}
+"""
+    for label, body, compiler_accepts, offer in [
+        ("other", "take(b[..],grow(a,24));", True, True),
+        ("same", "take(a[..],grow(a,24));", False, False),
+        ("later", "inverse(grow(a,24),a[..]);", True, True),
+        ("held", "pass(Hold{a[..]},grow(a,24));", False, False),
+        ("ref", "read(a[0],grow(a,24));", False, False),
+        ("ref2", "read(b[0],grow(a,24));", True, True),
+        ("val", "value(a[0],grow(a,24));", True, True),
+        ("twice", "value(a[0],grow(a,24)+grow(a,3));", True, True),
+        ("lhs", "a[0]=grow(a,24) as! u8;", False, False),
+        ("append", "a.push(grow(a,24) as! u8);", True, False),
+        ("first", "print(a[..],grow(a,24));", False, False),
+        ("nested", "take(view(a),grow(a,24));", False, False),
+        ("return", "let t=if a.len>0{grow(a,24)}else{0};print(t);", True, True),
+        ("condition", "if grow(a,24)>0{print(a.len);}", True, True),
+        ("defer", "defer {take(a[..],0);} print(grow(a,24));", True, True),
+        ("two-live", "for i in 2 { take(a[1..],grow(a,24)); }", False, False),
+        ("borrow-loop", "for v in a { print(v,grow(a,24)); }", True, False),
+        ("intern", "let idx=0;print(grow(a,24),a[idx]);", True, True),
+        ("rhsloop", "for j in grow(a,24){print(j);}", True, True),
+        ("expr", "print(a.len+grow(a,24));", True, True),
+    ]:
+        yield label, base.replace("BODY",body), compiler_accepts, offer
+
+    # Compare last-use cases to the compiler too. A successful manual
+    # change alone is insufficient to offer advice for an escaping view.
+    base = """struct Hold{view:const u8[:]}
+fn fill(out:u8[>..]&,n:i64){for i in n{out.push(42);}}
+fn consume(x:const u8[:]){print(x.len);}
+fn step(out:u8[>..]&)->i64 {fill(out,24);return 123;}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
+BODY print(a.len);}"""
+    for label, body, compiler_accepts, offer in [
+        ("last", "let v=a[1..3];print(v);fill(a,24);", True, True),
+        ("last-len", "let v=a[1..3];print(v.len);fill(a,24);", True, True),
+        ("last-scalar", "let v=a[1..3];let x=v[0];fill(a,24);print(x);", True, True),
+        ("later-read", "let v=a[..];print(v);fill(a,24);print(v);", False, False),
+        ("through", "let v=a[..];let w=v;fill(a,24);print(w);", False, False),
+        ("nested", "let v=a[..];print(v);if a.len>1{fill(a,24);}", True, True),
+        ("never", "let v=a[..];fill(a,24);", True, True),
+        ("carried", "let v=a[..];for i in 2 {print(v);fill(a,24);}", False, False),
+        ("carried-new", "for i in 2 {let v=a[..];print(v);fill(a,24);}", True, True),
+        ("alias-later", "let v=a[..];print(v);let w=a[..];fill(a,24);print(w);", False, False),
+        ("defer", "let v=a[..];defer {print(v);}fill(a,24);", False, False),
+        ("defer-same", "let v=a[..];defer {print(v.len);}fill(a,24);", False, False),
+        ("closure", "let v=a[..];fn p(){print(v);}fill(a,24);p();", False, False),
+        ("held", "let v=a[..];let h=Hold{v};fill(a,24);print(h.view.len);", False, False),
+        ("subref", "let v=a[..];let q=&v[0];fill(a,24);print(q);", False, False),
+        ("element", "let q=&a[0];print(q);fill(a,24);", True, False),
+        ("same-statement", "let v=a[..];print(v,step(a));", False, False),
+        ("different", "let v=b[..];print(v);fill(a,24);print(v);", True, True),
+        ("future", "let v=a[..];fill(a,24);if a.len>1{print(v);}", False, False),
+        ("length-chain", "let v=a[..];let x=v.len;fill(a,24);print(x);", True, True),
+        ("passed", "let v=a[..];consume(v);fill(a,24);", True, False),
+        ("prior-in-other", "let v=a[..];if a.len>1{print(v);}fill(a,24);", True, True),
+        ("within-branch", "let v=a[..];if a.len>1{print(v);fill(a,24);}", True, False),
+        ("through-local", "let v=a[..];let w=v;print(w);fill(a,24);", True, False),
+    ]:
+        yield "use-"+label, base.replace("BODY", body), compiler_accepts, offer
+
+    # Resolve each actual argument together with its destination. A
+    # permutation across two calls need not alias within either call.
+    base = """fn fill(out:u8[>..]&,data:const u8[:],n:i64){WORK}
+fn relay(a:u8[>..]&,b:const u8[:]){fill(a,b,24);}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
+BODY print(a.len,b.len);}"""
+    op = "for i in n{out.push(42);}"
+    for source, prefix, aliases in [
+        ("a", "", True), ("b", "", False), ("b[..]", "", False),
+        ("x", "let x=a[..];", True), ("y", "let y=b[..];", False),
+        ('"text"', "", False), ("local[..]", "let local:u8[8]=[3;8];", False),
+    ]:
+        for use, body in [
+            ("unused", op), ("last-use", "print(data);"+op),
+            ("later", op+"print(data);"), ("relay", op+"print(data);"),
+            ("deferred", "defer {print(data);}"+op),
+        ]:
+            call = f"relay(a,{source});" if use == "relay" else f"fill(a,{source},24);"
+            allowed = not aliases or use in ("unused", "last-use")
+            # Passing a named loan to a helper is still a local barrier.
+            offer = allowed and source != "x"
+            yield f"actual-{source}-{use}", base.replace("WORK", body).replace("BODY", prefix+call), allowed, offer
+
+    for suffix in ("", "relay(b,b);"):
+        src = base.replace("WORK", op+"print(data);").replace("BODY", "relay(a,b);relay(b,a);"+suffix)
+        yield "permutation-"+suffix, src, not suffix, not suffix
+
+    base = """fn fill(out:u8[>..]&,data:const u8[:],n:i64){
+for v in data{for i in n{out.push(42);}print(v);}}
+fn relay(b:u8[>..]&,view:const u8[:]){fill(b,view,24);}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
+BODY print(a.len,b.len);}"""
+    for arg, offer in [("a", False), ("a[1..]", False), ("b", True), ("b[..]", True)]:
+        src = base.replace("BODY", f"relay(a,{arg});")
+        # The enclosing loop retains data even without an explicit view.
+        yield "loop-"+arg, src, offer, offer
+
+    # Compare both a reference to a caller's local and an element of an
+    # array. Keep an element loan visible through implicit address taking.
+    for ty in ("u8&", "const u8&", "i64&"):
+        elem = ty.replace("const ", "")[:-1]
+        base = f"""struct S{{x:{elem}}}
+fn fill(out:{elem}[>..]&,x:{ty},n:i64){{{op}print(x);}}
+fn relay(out:{elem}[>..]&,x:{ty}){{fill(out,x,24);}}
+fn main(){{var a:{elem}[>..]=[];a.resize(64,0);var b:{elem}[>..]=[];b.resize(64,0);
+BODY print(a.len,b.len);}}"""
+        for label, body, ok in [
+            ("same", "relay(a,a[0]);", False),
+            ("other", "relay(a,b[0]);", True),
+            ("local", f"var q:{elem}=0;relay(a,q);", True),
+            ("field", "var v=S{0};relay(a,v.x);", True),
+            ("slice", "let v=a[..];relay(a,v[0]);", False),
+            ("reference", "let v=&a[0];relay(a,v);", False),
+            ("copy", "let v=a[0];relay(a,v);", True),
+            ("iteration", "for &v in a{relay(a,v);}", False),
+        ]:
+            yield f"cell-{ty}-{label}", base.replace("BODY", body), ok, ok
+
+    # A let-bound record can still have mutable fields. Its exported
+    # provenance alone says nothing about an earlier point after a write.
+    base = """struct Hold{v:const u8[:]}
+struct Pair{x:const u8[:],y:const u8[:]}
+struct Span{lo:i64,hi:i64}
+fn fill(out:u8[>..]&,n:i64){for i in n{out.push(42);}}
+fn save(h:Hold&,s:const u8[:]){h.v=s;}
+fn keep(s:const u8[:])->Hold{return Hold{s};}
+fn paint(a:u8[>..]&,e:Span[>..]&){fill(a,24);print(e.len);}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
+var c:u8[>..]=[];c.resize(64,3); BODY print(a.len,b.len);}"""
+    for label, body, ok in [
+        ("descriptor", "var es:Span[>..]=[];paint(a,es);", True),
+        ("separate", "let h=Hold{b[..]};fill(a,24);print(h.v);", True),
+        ("same", "let h=Hold{a[..]};fill(a,24);print(h.v);", False),
+        ("returned", "let h=keep(b[..]);fill(a,24);print(h.v);", True),
+        ("returned-alias", "let h=keep(a[..]);fill(a,24);print(h.v);", False),
+        ("two", "let h=Pair{b[..],c[..]};fill(a,24);print(h.x,h.y);", True),
+        ("left", "let h=Pair{a[..],c[..]};fill(a,24);print(h.x,h.y);", False),
+        ("right", "let h=Pair{b[..],a[..]};fill(a,24);print(h.x,h.y);", False),
+        ("array", "let h:const u8[:][2]=[b[..],c[..]];fill(a,24);print(h[1]);", True),
+        ("element", "let h:const u8[:][2]=[b[..],a[..]];fill(a,24);print(h[1]);", False),
+        ("copied", "var h=Hold{a[..]};let q=h;h.v=c[..];fill(a,24);print(q.v);", False),
+    ]:
+        yield "aggregate-"+label, base.replace("BODY", body), ok, ok
+    for mutation in ("h.v=a[..];", "save(h,a[..]);", "let r=&h;r.v=a[..];"):
+        for late in ('h.v="str";', 'save(h,"str");', 'h.v=b[..];'):
+            body = 'let h=Hold{"init"};'+mutation+'fill(a,24);print(h.v);'+late
+            yield "overwrite-"+mutation+late, base.replace("BODY", body), False, False
+
+
+class Costs(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "main.goose"
+
+    def run_lint(self, source, status, *args):
+        self.path.write_bytes(source.encode())
+        rc, output, err = lint("--performance-only", "--json", *args, self.path)
+        self.assertEqual((rc, err), (status, ""), (output, source))
+        self.assertEqual(self.path.read_bytes(), source.encode())
+        return json.loads(output)
+
+    def verify(self, source, rule, accepted, reason=None, manual=False):
+        status = int(accepted and not manual)
+        flags = ["--advice"] if manual else []
+        actual = self.run_lint(source, status, *flags)
+        all_rows = self.run_lint(source, status, "--explain-skipped", *flags)
+        self.assertEqual(actual, [r for r in all_rows if not r["evidence"].get("skipped")])
+        self.assertEqual([r["rule"] for r in all_rows], [rule], (source, all_rows))
+        row = all_rows[0]
+        self.assertEqual(row["severity"], "warning" if status else "advice")
+        self.assertEqual(len(actual), int(bool(accepted)))
+        if not accepted:
+            self.assertTrue(row["evidence"]["skipped"])
+            if reason:
+                self.assertEqual(row["evidence"]["skipped"], reason)
+            self.assertNotIn("fix", row)
+            self.assertEqual(self.run_lint(source, 0, *flags, "--no-fixes"), [])
+        elif manual:
+            self.assertNotIn("fix", row)
+        else:
+            fix = row["fix"]
+            self.assertEqual(fix["range"], row["range"])
+            self.assertEqual(self.run_lint(edit(source.encode(), [fix]).decode(), 0), [])
+        return row
+
+    def test_consecutive_resets(self):
+        pre = "fn main(){var a:u8[>..]=[];a.resize(15,1);a."
+        end = "print(a,src_line());}"
+        for gap in ["", " ", "\n    ", "\r\n\t", "\r\n\n  "]:
+            with self.subTest(gap=gap):
+                source = pre + "clear();" + gap + "a.resize(0);" + end
+                row = self.verify(source, "resize-zero", True)
+                after = pre + "clear();" + gap.rstrip(" \t") + end
+                self.assertEqual(edit(source.encode(), [row["fix"]]), after.encode())
+                self.assertEqual(row["evidence"]["operations"], 2)
+                self.assertIn("after clear", row["evidence"]["fact"])
+                self.path.write_bytes(source.encode())
+                rc, patch, err = lint("--performance-only", "--diff", self.path)
+                self.assertEqual(rc, 1)
+                self.assertIn("warning[resize-zero]", err)
+                hunk = patch.splitlines()[3:]
+                self.assertEqual([line[1:] for line in hunk if line.startswith((" ", "+"))],
+                                 after.splitlines())
+                self.assertEqual(self.path.read_bytes(), source.encode())
+        for calls in ["clear(); /* keep */ a.resize(0);", "clear(); // keep\n a.resize(0);",
+                      "clear(/**/);a.resize(0);", "clear();a.resize(0,1);",
+                      "clear();a.push(1);a.resize(0);", "clear();a./* keep */resize(0);"]:
+            with self.subTest(calls=calls):
+                self.assertEqual(self.run_lint(pre + calls + end, 0), [])
+        other = "fn main(){var a:u8[>..]=[];var b:u8[>..]=[];b.push(2);a.clear();b.resize(0);print(b);}"
+        self.assertEqual(self.run_lint(other, 0), [])
+
+    def test_batch_needs_an_independent_guard_bound(self):
+        actions = "a.pop();a.pop_n(2);a.pop();a.resize(a.len-2);"
+        pre = "fn run(a:u8[>..]&,flag:bool){"
+        calls = "}fn main(){var v:u8[>..]=[];v.resize(AMOUNT,3);run(v,true);EXTRA}"
+        for label, amount, code, extra, ok in [
+            ("normal", 6, "if a.len>=6{CUT}", "", True),
+            ("strict", 6, "if a.len>5{CUT}", "", True),
+            ("while", 13, "while a.len>=6{CUT}", "", True),
+            ("eq", 6, "if a.len==6{CUT}", "", True),
+            ("eq-miss", 7, "if a.len==6{CUT}", "", False),
+            ("stricter", 7, "if a.len>=8{CUT}", "", False),
+            ("rare", 2, "if a.len>=6{CUT}", "", False),
+            ("another-short", 6, "if a.len>=6{CUT}", "v.clear();run(v,false);", False),
+            ("another-large", 6, "if a.len>=6{CUT}", "v.resize(9,1);run(v,false);", True),
+            ("another-equal", 6, "if a.len==6{CUT}", "v.resize(9,1);run(v,false);", False),
+            ("other-test", 8, "if flag&&a.len>=6{CUT}", "", False),
+            ("before", 7, "if a.len<6{return;}CUT", "", True),
+            ("before-short", 3, "if a.len<6{return;}CUT", "", False),
+            ("before-exact", 7, "if a.len!=6{return;}CUT", "", False),
+            ("short-after", 8, "if a.len>2{a.pop_n(3);}if a.len>=6{CUT}", "", False),
+            ("long-after", 9, "if a.len>2{a.pop_n(3);}if a.len>=6{CUT}", "", True),
+            ("extra", 12, "if a.len>2{a.pop_n(3);a.clear();}if a.len>=6{CUT}", "", False),
+        ]:
+            with self.subTest(case=label):
+                source = pre + code.replace("CUT", actions) + calls.replace("AMOUNT", str(amount)).replace("EXTRA", extra)
+                row = self.verify(source, "guarded-pop", ok, "guard-frequency")
+                self.assertEqual(row["evidence"]["operations"], 4)
+                if ok:
+                    self.assertEqual(row["fix"]["newText"], "pop_n(6);")
+                    self.assertGreaterEqual(row["evidence"]["minimum"], row["evidence"]["threshold"])
+
+    def test_rare_batch_in_a_helper(self):
+        source = """fn trim(d:u8[>..]&){if d.len>=4{d.pop();d.pop();d.pop();d.pop();}}
+fn main(){var data:u8[>..]=[];for i in 1024{data.resize(AMOUNT,1);trim(data);}}"""
+        for expr, ok in [("4", True), ("3+i%2", False), ("(i%32)*4/31", False), ("i", False)]:
+            with self.subTest(expr=expr):
+                self.verify(source.replace("AMOUNT", expr), "guarded-pop", ok, "guard-frequency")
+
+    def test_capacity_on_reference_and_field(self):
+        source = (Path(__file__).parent / "performance" / "fields.goose").read_text()
+        rows = self.run_lint(source, 1)
+        self.assertEqual(rows,self.run_lint(source,1,"--advice"))
+        self.assertEqual([r["evidence"]["spaceFor"] for r in rows],
+                         [128,125,128,32,128,125,48,16,128])
+        self.assertEqual([r["evidence"]["receiver"] for r in rows],
+                         ["out"]*4 + ["b.words"]*2 + ["b.plain"]*2 + ["b.words"])
+        self.assertEqual([r["rule"] for r in rows],
+                         ["bounded-"+k for k in ("append","fill","fill","append",
+                                                  "append","fill","append","fill","append")])
+        for r in rows:
+            self.assertTrue(r["fix"]["newText"].startswith(r["evidence"]["receiver"]+"."))
+        self.assertEqual(self.run_lint(edit(source.encode(),[r["fix"] for r in rows]).decode(),0),[])
+
+    def test_field_and_formal_barriers(self):
+        head = """root struct Bag{data:u8[..32]=[],other:u8[..32]=[],grow:u8[>..]=[]}
+fn run(b:Bag&){BODY print(b.data,b.other,b.grow);}
+fn main(){var x=Bag{};run(x);}"""
+        for body in [
+            "b.data.clear();for i in 16{b.other.push(4);}",
+            "b.data.clear();for i in 33{b.data.push(1);}",
+            "b.data.resize(17,1);for i in 16{b.data.push(3);}",
+            "b.data.clear();for i in 16{b./*why*/data.push(4);}",
+            "b.data.clear();for i in 16{(b.data).push(4);}",
+            "b.data.clear();for i in 16{b.data.push(i as! u8);}",
+            "b.grow.resize(16,3);b.grow.pop_n(16);b.grow.push(0);for i in 16{b.grow.push(5);}",
+            "b.grow.clear();for i in 16{b.grow.push(2);}",
+            "b.grow.resize(16,3);b.grow.pop_n(16);let v=b.grow[..];for i in 16{b.grow.push(5);}print(v);",
+        ]:
+            with self.subTest(case=body):
+                src = head.replace("BODY",body)
+                self.assertEqual(self.run_lint(src,0),[])
+                self.assertTrue(all("fix" not in r for r in self.run_lint(src,0,"--advice")))
+        src = """fn fill(out:u8[..32]&){out.clear();for i in 16{out.push(7);}}
+fn main(){var a:u8[..32]=[];fill(a);print(a);}"""
+        self.verify(src,"bounded-fill",True)
+        crlf = head.replace("BODY","b.data.clear();\r\nfor i in 16{\r\n  b.data.push(7);\r\n}\r\n")
+        row = self.verify(crlf,"bounded-fill",True)
+        self.assertEqual(row["fix"]["newText"],"b.data.resize(\r\n  16, 7\r\n);")
+
+    def test_reserved_storage(self):
+        source = (Path(__file__).parent / "performance" / "reserved.goose").read_text()
+        expected = [("a", "append", 40), ("b", "fill", 32),
+                    ("c", "append", 32), ("d", "fill", 49),
+                    ("e", "append", 32), ("f", "append", 32),
+                    ("g", "fill", 32), ("h", "append", 35)]
+        rows = self.run_lint(source, 1)
+        self.assertEqual(self.run_lint(source, 1, "--advice", "--explain-skipped"), rows)
+        self.assertEqual(self.run_lint(source, 1, "--no-fixes"),
+                         [{k: v for k, v in r.items() if k != "fix"} for r in rows])
+        facts = [r["evidence"] for r in rows]
+        self.assertEqual([(e["receiver"], r["rule"].split("-")[-1], e["spaceFor"])
+                          for r, e in zip(rows, facts)], expected)
+        self.assertEqual([e["iterations"] for e in facts], [32, 32, 32, 48, 32, 32, 32, 32])
+        self.assertTrue(all(e["spaceFor"] >= e["iterations"] for e in facts))
+        self.assertTrue(all(e["checkedPaths"] == 1 for e in facts))
+        self.assertEqual([r["fix"]["newText"].replace("\n", "").replace(" ", "") for r in rows],
+                         ["a.append(input);", "b.resize(32,314);", "c.append(input);",
+                          "d.resize(d.len+48,5);", "e.append(input);", "f.append(input);",
+                          "g.resize(g.len+32,11);", "h.append(input);"])
+        rewritten = edit(source.encode(), [r["fix"] for r in rows]).decode()
+        self.assertEqual(self.run_lint(rewritten, 0), [])
+
+    def test_literal_only_program(self):
+        # No other optimization or import should be needed to trigger
+        # the initial candidate scan. In particular --advice is optional.
+        for kind in ("..", ">.."):
+            for loop, rule in [
+                ("for i in 16{a.push(3);}", "bounded-fill"),
+                ("for x in data{a.push(x);}", "bounded-append"),
+            ]:
+                with self.subTest(kind=kind, rule=rule):
+                    source = ("fn run(data:u8[16]){var a:u8["+kind+"]=[..16];"
+                              +loop+"print(a.len,a);}fn main(){run([1;16]);}")
+                    row = self.verify(source, rule, True)
+                    self.assertEqual(row["evidence"]["spaceFor"], 16)
+                    self.assertEqual(self.run_lint(source, 1, "--advice"), [row])
+                    self.assertEqual(self.run_lint(source, 1, "--no-fixes"),
+                                     [{k: v for k, v in row.items() if k != "fix"}])
+                    self.assertEqual(source[slice(*span(source.encode(), row["evidence"]["range"]))], "16")
+
+    def test_reservation_barriers(self):
+        for init in (
+            "var a:u8[..]=[..15];", "var a:u8[>..]=[..15];",
+            "var a:u8[..]=[..n];", "var a:u8[>..]=[..n];",
+            "var a:u8[..]=[..19];a.resize(4,1);", "var a:u8[..19]=[];a.resize(4,1);",
+            "var a:u8[..20]=[];a.resize(n,1);", "var a:u8[>..]=[..19];a.resize(4,1);",
+            "var a:u8[>..]=[];a.resize(15,1);a.clear();",
+            "var a:u8[>..]=[];a.resize(n,1);a.clear();",
+            "var a:u8[>..]=[];a.resize(24,1);a.pop_n(16);a.push(9);",
+            "var a:u8[>..]=[];a.resize(24,1);a.pop_n(18);a.push(bump(a));",
+            "var a:u8[>..]=[];a.resize(24,1);a.pop_n(18);a.push(1);a.push(2);",
+            "var a:u8[>..]=[];var b:u8[>..]=[];b.resize(24,1);a.clear();",
+            "var a:u8[>..]=[..64];a.resize(2,1);print(a.len);",
+        ):
+            with self.subTest(case=init):
+                source = ("fn bump(a:u8[>..]&)->u8{a.push(5);return 1;}fn test(n:i64){"
+                          +init+"for i in 16{a.push(2);}print(a.len);}fn main(){test(24);}")
+                self.assertEqual(self.run_lint(source, 0), [])
+                self.assertTrue(all("fix" not in r for r in self.run_lint(source, 0, "--advice")))
+
+    def test_short_fill(self):
+        for count in (8, 9, 10, 15, 16, 17):
+            for init in ("var a:u16[..32]=[];", "var a:u16[..]=[..32];",
+                         "var a:u16[>..]=[];a.resize(24,1);a.clear();",
+                         "var a:u16[>..]=[];a.resize(24,1);a.pop_n(18);a.push(7);"):
+                with self.subTest(count=count, init=init):
+                    src = "fn main(){"+init+f"for x in {count}{{a.push(71);}}print(a);}}"
+                    row = self.verify(src, "bounded-fill", count >= 16, "short-fill")
+                    fact = row["evidence"]
+                    self.assertEqual((fact["minimum"], fact["threshold"]), (count, 16))
+                    if count < 16:
+                        self.assertEqual(self.run_lint(src, 0, "--advice"), [])
+
+    def test_tiny_loops_in_helpers(self):
+        for rule, ty, action, threshold, reason in [
+            ("fill-loop", "u8", "for j in n{dst.push(71);}", 16, "short-fill"),
+            ("bulk-push", "u8", "push_n(dst,q,n);", 16, "short-fill"),
+            ("push-loop", "u8", "for v in src{dst.push(v);}", 8, "short-copy"),
+            ("indexed-append", "u8", "for j in src.len{dst.push(src[j]);}", 8, "short-copy"),
+            ("offset-append", "u8", "for j in n{dst.push(src[off+j]);}", 8, "short-copy"),
+            ("convert-push", "u16", "for v in src{dst.push(v);}", 16, "short-conversion"),
+            ("indexed-conversion", "u16", "for j in src.len{dst.push(src[j]);}", 16, "short-conversion"),
+        ]:
+            for n in (2, threshold - 1, threshold, 64):
+                with self.subTest(rule=rule, n=n):
+                    source = f"""import std;
+fn go(dst:{ty}[>..]&,src:const u8[:],n:i64,q:u8,off:i64){{{action}}}
+fn relay(a:{ty}[>..]&,s:const u8[:],count:i64){{go(a,s,count,71,0);}}
+fn main(){{var a:{ty}[>..]=[];var b:u8[>..]=[];b.resize(64,5);
+relay(a,b[..{n}],{n});print(a);}}"""
+                    row = self.verify(source, rule, n>=threshold, reason, manual=True)
+                    e = row["evidence"]
+                    self.assertEqual((e["minimum"], e["threshold"]), (n, threshold))
+        for n in (2, 15, 16, 24):
+            with self.subTest(rule="multiple-fills", n=n):
+                source = """root struct Pair{a:u8[>..]=[],b:u8[>..]=[]}
+fn go(p:Pair&,n:i64){for j in n{p.a.push(71);p.b.push(73);}}
+fn main(){var p=Pair{};go(p,COUNT);print(p.a,p.b);}""".replace("COUNT",str(n))
+                self.verify(source,"multiple-fills",n>=16,"short-fill", manual=True)
+
+    def test_mixed_helper_costs(self):
+        for calls, bounds, allow in [
+            ("go(a,2);go(a,7);", (2,7), False),
+            ("go(a,2);go(a,33);", (2,33), True),
+            ("go(a,16);go(a,32);", (16,32), True),
+        ]:
+            source = """fn go(a:u8[>..]&,n:i64){for j in n{a.push(71);}}
+fn main(){var a:u8[>..]=[];BODY print(a);}""".replace("BODY",calls)
+            with self.subTest(calls=calls):
+                row = self.verify(source,"fill-loop",allow,"short-fill",manual=True)
+                evidence = row["evidence"]
+                self.assertEqual((evidence["minimum"],evidence["maximum"]), bounds)
+                if bounds==(2,33):
+                    self.assertIn("short runs",row["message"])
+                    self.assertNotIn("Consider",row["message"])
+
+    def test_advice_names_the_measured_risk(self):
+        for rule, body, marker in [
+            ("byte-pushes", "a.push(121);a.push(122);", "-O0"),
+            ("literal-byte-loop", "for c in [10,11,12]{a.push(c as u8);}", "-O0"),
+            ("packed-bytes", "for i in 4{a.push((n>>(8*i)) as! u8);}", "-O0"),
+            ("resize-push", "a.resize(a.len+1,2);", "longer"),
+            ("literal-appends", 'a.append("x");a.append("yz");', "failure order"),
+        ]:
+            with self.subTest(rule=rule):
+                source = ("fn run(a:u8[>..]&,n:i64){" + body + "}"
+                          "fn main(){var a:u8[>..]=[];run(a,17);print(a);}")
+                row = self.verify(source, rule, True, manual=True)
+                self.assertIn(marker, row["message"])
+                self.assertNotIn("Consider", row["message"])
+        for rule, action, risk in [
+            ("dictionary-seen", "if d.contains(k){continue;}d.insert(k,3);", "grow"),
+            ("dictionary-insert-missing", "if !d.contains(k){d.insert(k,3);}", "grow"),
+            ("dictionary-replace", "if d.contains(k){d.insert(k,3);}", "growth"),
+            ("dictionary-remove", "if d.contains(k){d.remove(k);print(k);}", "miss"),
+        ]:
+            with self.subTest(rule=rule):
+                source = ("import std;import dictionary;fn main(){var d=dictionary<i64,i64>{};"
+                          "for j in 5{d.insert(j,3);}for i in 8{let k=i%5;" + action + "}"
+                          "print(d.count,d.slots.len);}")
+                row = self.verify(source, rule, True, manual=True)
+                self.assertIn(risk, row["message"])
+                self.assertIn("hit", row["message"])
+                self.assertNotIn("Consider", row["message"])
+
+    def test_enclosing_values(self):
+        for label, src, _, offer in enclosing_values():
+            with self.subTest(case=label):
+                row = self.verify(src, "fill-loop", offer, "possible-loan", manual=True)
+                if label.startswith("use-last"):
+                    self.assertEqual(row["evidence"]["ownership"], "prior views no longer live at growth")
+
+    def test_cross_file_blocker_positions(self):
+        module = self.path.with_name("decoding.goose")
+        module.write_text("""fn word(b:const u8[:])->u64{
+ if b.len<8{return 0;}
+ return b[0]+((b[1] as u64)<<8)+((b[2] as u64)<<16)+((b[3] as u64)<<24)
+     +((b[4] as u64)<<32)+((b[5] as u64)<<40)+((b[6] as u64)<<48)+((b[7] as u64)<<56);
+}
+""")
+        for reason, line, token in [
+            ("division-chain", "print(word(buf)%251);", "%"),
+            ("possible-overlap", "let v=buf[2..];v[1]=7;print(word(buf));", "=7"),
+        ]:
+            with self.subTest(case=reason):
+                source = "import decoding;\r\nfn main(){\r\nvar buf:u8[>..]=[];buf.resize(64,1);\r\n"
+                prefix = "/* π 🪿 */ " + line.split(token)[0]
+                source += "/* π 🪿 */ " + line + "\r\n}\r\n"
+                self.assertEqual(self.run_lint(source, 0), [])
+                flags = ["--explain-skipped"]
+                row, = self.run_lint(source, 0, *flags)
+                self.assertEqual(row["path"], str(module))
+                self.assertEqual(row["evidence"]["skipped"], reason)
+                where = row["evidence"]["blocker"]
+                self.assertEqual(where["path"], str(self.path))
+                col = len(prefix.encode())
+                self.assertEqual(where["range"], {"start":{"line":3,"character":col},
+                                                   "end":{"line":3,"character":col+1}})
+                self.assertEqual(self.run_lint(source, 0, *flags, "--no-fixes"), [row])
+                rc, text, err = lint("--performance-only", *flags, self.path)
+                self.assertEqual((rc,err), (0,""))
+                self.assertIn(f"blocked at {self.path}:4:{col+1}", text)
+                rc, data, err = lint("--performance-only", "--sarif", *flags, self.path)
+                self.assertEqual((rc,err), (0,""))
+                finding, = json.loads(data)["runs"][0]["results"]
+                proof, blocker = finding["relatedLocations"]
+                self.assertEqual((proof["id"],blocker["id"]), (1,2))
+                self.assertEqual(blocker["message"]["text"], reason)
+                place = blocker["physicalLocation"]
+                self.assertEqual(place["artifactLocation"]["uri"], self.path.as_uri())
+                column = 1+len(prefix.encode("utf-16-le"))//2
+                self.assertEqual(place["region"], {"startLine":4,"startColumn":column,
+                                                   "endLine":4,"endColumn":column+1})
+
+    def test_load_followed_by_division(self):
+        for label, body, offer, reason in [
+            ("print", "print(word(b));", True, ""),
+            ("cheap-use", "let x=word(b);print(x+1);", True, ""),
+            ("mask", "print(word(b)%256);", True, ""),
+            ("shift", "print(word(b)/8);", True, ""),
+            ("narrow", "print((word(b) as! u32)%251);", False, "division-chain"),
+            ("narrow-mask", "print((word(b) as! u32)%256);", True, ""),
+            ("narrow-shift", "print((word(b) as! u16)/16);", True, ""),
+            ("signed-shift", "print((word(b) as! i32)/16);", False, "division-chain"),
+            ("narrow-rhs", "print(211/((word(b) as! u32)|1));", False, "division-chain"),
+            ("narrow-div", "print((word(b) as! u16)/(b[0]+1));", False, "division-chain"),
+            ("narrow-update", "var v:u32=1;v/=((word(b) as! u32)|1);print(v);", False, "division-chain"),
+            ("lookup-div", "let v:u64[8]=[11;8];print(v[(word(b)&7) as! i64]%251);", False, "division-chain"),
+            ("lookup-mask", "let v:u64[8]=[11;8];print(v[(word(b)&7) as! i64]%256);", True, ""),
+            ("lookup-dead", "let v:u64[8]=[11;8];let n=v[(word(b)&7) as! i64];print(0);", False, "unused-result"),
+            ("lookup-call", "let v:u64[8]=[11;8];print(consume(v[(word(b)&7) as! i64]));", False, "division-chain"),
+            ("lookup-two", "let v:u64[8]=[11;8];let k=v[(word(b)&7) as! i64];print(v[(k&7) as! i64]%11);", False, "division-chain"),
+            ("lookup-two-mask", "let v:u64[8]=[11;8];let k=v[(word(b)&7) as! i64];print(v[(k&7) as! i64]&11);", True, ""),
+            ("lookup-field", "var v:Point[8]=[Point{1,2};8];print(v[(word(b)&7) as! i64].x%251);", False, "division-chain"),
+            ("lookup-field-mask", "var v:Point[8]=[Point{1,2};8];print(v[(word(b)&7) as! i64].x&255);", True, ""),
+            ("literal", "print(word(b)%251);", False, "division-chain"),
+            ("quotient", "print(word(b)/17);", False, "division-chain"),
+            ("denominator", "print(251/word(b));", False, "division-chain"),
+            ("remainder", "print(251%word(b));", False, "division-chain"),
+            ("cast-signed", "print((word(b) as! i64)/8);", False, "division-chain"),
+            ("let", "let a=word(b);let c=a;print(c%11);", False, "division-chain"),
+            ("arithmetic", "let a=word(b);print(((a^17)+1)%251);", False, "division-chain"),
+            ("helper", "print(consume(word(b)));", False, "division-chain"),
+            ("callee", "print(consume(relay(b)));", False, "division-chain"),
+            ("caller", "print(relay(b)/251);", False, "division-chain"),
+            ("partial", "print(relay(b));print(word(b)%251);", False, "division-chain"),
+            ("next-use", "let c=word(b);print(c);print(c/3);", False, "division-chain"),
+            ("mask-call", "print(light(word(b)));", True, ""),
+            ("unrelated", "let c=word(b);print(consume(101),c);", True, ""),
+            ("dead", "let c=word(b);print(7);", False, "unused-result"),
+            ("compound", "var n:u64=3;n%=word(b);print(n);", False, "division-chain"),
+            ("compound2", "var n:u64=3;n/=word(b);print(n);", False, "division-chain"),
+            ("branch", "let c=if b.len>0{word(b)}else{0};print(c%11);", False, "division-chain"),
+            ("assigned", "var v:u64=3;v=word(b);print(v%251);", False, "division-chain"),
+            ("assigned-live", "var v:u64=3;v=word(b);print(v&255);", True, ""),
+            ("assigned-dead", "var v:u64=3;v=word(b);print(0);", False, "unused-result"),
+            ("assigned-overwrite", "var v:u64=3;v=word(b);v=0;print(v);", False, "unknown-consumer"),
+            ("assigned-addr", "var v:u64=3;let alias=&v;v=word(b);print(alias%251);", False, "unknown-consumer"),
+            ("two-stores", "var v:u64=0;var z:u64=1;v=word(b);z=v^1;print(z%251);", False, "division-chain"),
+            ("compound-mask", "var v:u64=3;v^=word(b);print(v%256);", True, ""),
+            ("compound-use", "var v:u64=3;v^=word(b);print(v%251);", False, "division-chain"),
+            ("compound-later", "var v:u64=3;v=word(b);v%=251;print(v);", False, "division-chain"),
+            ("back-edge", "var v:u64=3;for i in 12{print(v/251);v=word(b);}", False, "division-chain"),
+            ("back-mask", "var v:u64=3;for i in 12{print(v&255);v=word(b);}", True, ""),
+            ("field", "var v=Point{0,1};v.x=word(b);print(v.x%251);", False, "division-chain"),
+            ("other-field", "var v=Point{0,1};v.x=word(b);print(v.y%251,v.x);", True, ""),
+            ("field-dead", "var v=Point{0,1};v.x=word(b);print(v.y);", False, "unused-result"),
+            ("field-escape", "var v=Point{0,1};v.x=word(b);let p=&v;print(p.x%251);", False, "unknown-consumer"),
+            ("field-owner", "var v=Point{0,1};write(b,v);print(v.x%251);", False, "division-chain"),
+            ("field-owner-print", "var v=Point{0,1};write(b,v);print(v.x);", True, ""),
+            ("field-caller", "var v=Point{0,1};forward(b,v);print(v.x/7);", False, "division-chain"),
+            ("field-caller-print", "var v=Point{0,1};forward(b,v);print(v.x);", True, ""),
+            ("field-sibling", "var v=Point{0,1};var o=Point{1,1};write(b,v);print(o.x%251,v.x);", True, ""),
+            ("field-two", "var v=Point{0,1};var o=Point{1,1};write(b,v);write(b,o);print(o.x%251,v.x);", False, "division-chain"),
+            ("array", "var v:u64[8]=[1;8];v[5]=word(b);print(v[5]%251);", False, "division-chain"),
+            ("array-print", "var v:u64[8]=[1;8];v[5]=word(b);print(v[5]);", True, ""),
+            ("array-index", "var v:u64[8]=[1;8];for i in 12{v[i%8]=word(b);print(v[i%8]%251);}", False, "division-chain"),
+            ("array-view", "var v:u64[8]=[1;8];v[5]=word(b);let view=v[..];print(view[5]%251);", False, "unknown-consumer"),
+            ("lhs-index", "var v:u64[8]=[1;8];let k=word(b);v[(k%7) as! i64]=k;print(v);", False, "division-chain"),
+            ("prior-read", "var v:u64=3;print(v);v=word(b);", False, "unused-result"),
+            ("prior-loop-once", "var v:u64=3;for i in 1{print(v);v=word(b);}", False, "unused-result"),
+            ("prior-loop-local", "for i in 12{var v:u64=3;print(v);v=word(b);}", False, "unused-result"),
+            ("prior-field", "var v=Point{0,1};print(v.x);v.x=word(b);", False, "unused-result"),
+            ("prior-caller", "var v=Point{0,1};print(v.x);forward(b,v);", False, "unused-result"),
+            ("prior-array", "var v:u64[8]=[1;8];print(v[5]);v[5]=word(b);", False, "unused-result"),
+            ("other-cell", "var v:u64[8]=[1;8];v[5]=word(b);print(v[6]);", False, "unused-result"),
+            ("other-cell-divides", "var v:u64[8]=[1;8];v[5]=word(b);print(v[6]%11,v[5]);", True, ""),
+            ("other-cell-replaced", "var v:u64[8]=[1;8];v[5]=word(b);v[6]=1;print(v[5]);", True, ""),
+            ("dynamic-cell", "var v:u64[8]=[1;8];for i in 8{v[i]=word(b);print(v[i]);}", True, ""),
+            ("unknown-cell", "var v:u64[8]=[1;8];for i in 8{v[i]=word(b);print(v[7-i]);}", False, "unused-result"),
+            ("sibling-branch", "var v:u64=3;if b.len>0{v=word(b);}else{print(v);}", False, "unused-result"),
+            ("same-call", "print(pass(word(b)));print(pass(21)%11);", True, ""),
+            ("nested-call", "print(twice(word(b)));print(twice(21)%11);", True, ""),
+            ("different-call", "print(pass(21));print(pass(word(b))%11);", False, "division-chain"),
+            ("nested-divide", "print(twice(21));print(twice(word(b))%11);", False, "division-chain"),
+            ("caller-slot", "var v=Point{0,1};record(word(b),v);print(v.x%251);", False, "division-chain"),
+            ("caller-slot-prior", "var v=Point{0,1};print(v.x);record(word(b),v);", False, "unused-result"),
+            ("caller-slot-other", "var v=Point{0,1};var o=Point{1,1};record(word(b),v);record(4,o);print(v.x,o.x%251);", True, ""),
+            ("caller-slot-unread", "var v=Point{0,1};var o=Point{1,1};record(word(b),v);record(4,o);print(o.x);", False, "unused-result"),
+            ("different-branch", "if false{print(word(b)%11);}print(word(b));", True, ""),
+        ]:
+            with self.subTest(case=label):
+                source = """fn word(b:const u8[:])->u64{
+ if b.len<8{return 0;}
+ return b[0]+((b[1] as u64)<<8)+((b[2] as u64)<<16)+((b[3] as u64)<<24)
+     +((b[4] as u64)<<32)+((b[5] as u64)<<40)+((b[6] as u64)<<48)+((b[7] as u64)<<56);
+}
+fn relay(s:const u8[:])->u64{return word(s);}
+fn consume(v:u64)->u64{return v%251;}
+fn light(v:u64)->u64{return v%256;}
+struct Point{x:u64,y:u64}
+fn pass(v:u64)->u64{return v;}
+fn twice(v:u64)->u64{return pass(v)+1;}
+fn record(v:u64,p:Point&){p.x=v;}
+fn write(b:const u8[:],p:Point&){p.x=word(b);}
+fn forward(b:const u8[:],p:Point&){write(b,p);}
+fn main(){let b="12345678";BODY}""".replace("BODY",body)
+                self.verify(source, "wide-byte-load", offer, reason)
+
+        for width in (2, 4):
+            ty = "u"+str(width*8)
+            expr = "b[0]"+"".join(f"+((b[{i}] as {ty})<<{8*i})" for i in range(1,width))
+            source = f"""fn word(b:const u8[:])->{ty}{{if b.len<{width}{{return 0;}}return {expr};}}
+fn main(){{print((word("1234") as u64)%251);}}"""
+            self.verify(source, "wide-byte-load", False, "division-chain")
+
+    def test_storage_and_order(self):
+        for label, accepted, program in word_cases():
+            with self.subTest(case=label):
+                row = self.verify(program, "wide-byte-load", accepted)
+                if accepted:
+                    self.assertGreaterEqual(row["evidence"]["checkedPaths"], 1)
+
+    def test_overlapping_byte_ranges(self):
+        programs = {label: src for label, _, src in word_cases()}
+        for name, read, store, carried in [
+            ("alias", (0,4), (3,4), False),
+            ("alias-nested", (0,4), (3,4), False),
+            ("read-alias", (2,6), (2,3), False),
+            ("two-alias", (2,6), (4,5), False),
+            ("ref", (0,4), (2,3), False),
+            ("callback", (0,15), (0,12), False),
+            ("carried", (0,15), (4,16), True),
+        ]:
+            with self.subTest(case=name):
+                row = self.verify(programs[name], "wide-byte-load", False, "possible-overlap")
+                e = row["evidence"]
+                self.assertEqual(e["readBytes"], {"start":read[0], "end":read[1]})
+                self.assertEqual(e["storeBounds"], {"start":store[0], "end":store[1]})
+                self.assertEqual(e.get("backEdge", False), carried)
+                self.assertIn("same storage", e["ownership"])
+        for name in ("alias-rebind","alias-loop","alias-copy"):
+            with self.subTest(no_offset=name):
+                row = self.verify(programs[name], "wide-byte-load", False)
+                for k in ("readBytes", "storeBounds", "backEdge"):
+                    self.assertNotIn(k, row["evidence"])
+
+    def test_read_only_case_has_a_real_diagnostic(self):
+        source = next(s for k, _, s in word_cases() if k == "alias")
+        source = "/* π 🪿 */ " + source.replace("\n", " ")
+        row = self.verify(source, "wide-byte-load", False, "possible-overlap")
+        start, end = span(source.encode(), row["range"])
+        self.assertTrue(source.encode()[start:end].startswith(b"b[0]+"))
+        self.assertEqual(lint("--performance-only", "--diff", self.path), (0, "", ""))
+        options = ["--performance-only", "--explain-skipped"]
+        rc, patch, detail = lint("--diff", *options, self.path)
+        self.assertEqual((rc, patch), (0, ""))
+        self.assertIn("skipped (possible-overlap)", detail)
+        self.assertIn("reads bytes [0, 4), store within [3, 4)", detail)
+        self.assertIn("No edit", detail)
+        code, raw, err = lint("--sarif", *options, self.path)
+        self.assertEqual((code, err), (0, ""))
+        finding, = json.loads(raw)["runs"][0]["results"]
+        self.assertEqual((finding["ruleId"], finding["level"]), ("wide-byte-load", "note"))
+        evidence = finding["properties"]["evidence"]
+        self.assertEqual(evidence["skipped"], "possible-overlap")
+        self.assertEqual(evidence["readBytes"], {"start":0, "end":4})
+        self.assertEqual(evidence["storeBounds"], {"start":3, "end":4})
+        self.assertNotIn("fixes", finding)
+        region = finding["locations"][0]["physicalLocation"]["region"]
+        column = len(source.encode()[:start].decode().encode("utf-16-le")) // 2 + 1
+        self.assertEqual(region["startColumn"], column)
+        self.assertEqual([row], self.run_lint(source, 0, *options[1:], "--no-fixes"))
+
+    def test_lifetime_holders_across_calls(self):
+        start = """fn fill(out:u8[>..]&,n:i64){for i in n {out.push(42);}}
+fn relay(b:u8[>..]&){fill(b,24);}
+fn main(){
+ var a:u8[>..]=[];a.resize(64,0);
+ var b:u8[>..]=[];b.resize(64,0);
+"""
+        for name, body, allow in [
+            ("same", "let v=a[1..3]; fill(a,28); print(v);", False),
+            ("different", "let v=b[1..3]; fill(a,28); print(v);", True),
+            ("nested", "let v=a[2..]; let w=v[2..]; relay(a); print(w);", False),
+            ("mixed", "let v=a[..]; relay(b); relay(a); print(v);", False),
+            ("expired", "if a.len>0{let v=a[..];print(v);} relay(a);", True),
+            ("later", "relay(a); let v=a[..]; print(v);", True),
+            ("element", "let p=&a[0]; relay(a); print(p);", False),
+            ("held", "let h=Hold{a[..]}; relay(a); print(h.view.len);", False),
+            ("backedge", "for c in a {fill(a,1);print(c);}", False),
+            ("forward", "let v=b[..];relay(a);fill(a,24);print(v);", True),
+        ]:
+            with self.subTest(case=name):
+                row = self.verify("struct Hold{view:const u8[:]}\n"+start+body+"print(a.len);}",
+                                  "fill-loop", allow, manual=True)
+                if name == "forward":
+                    self.assertEqual(row["evidence"]["checkedPaths"], 2)
+
+    def test_source_destination_separation(self):
+        for name, calls, allow in [
+            ("aliased", "copy_into(a,a);", False),
+            ("distinct", "copy_into(a,b);", True),
+            ("mixed", "copy_into(a,b);copy_into(b,b);", False),
+            ("subview", "let v=a[3..];copy_into(a,v);", False),
+            ("subview-other", "let v=b[3..];copy_into(a,v);", True),
+            ("forwarded", "relay(a,b);relay(b,a);", True),
+            ("forwarded-alias", "relay(a,b);relay(b,b);", False),
+            ("opaque", "let s=if a.len>0{a[..]}else{b[..]};copy_into(b,s);", False),
+        ]:
+            source = """fn copy_into(out:u8[>..]&,src:const u8[:]){for x in src{out.push(x);}}
+fn relay(a:u8[>..]&,b:const u8[:]){copy_into(a,b);}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,1);
+""" + calls + "print(a.len,b.len);}"
+            with self.subTest(case=name):
+                row = self.verify(source, "push-loop", allow, manual=True)
+                if allow:
+                    self.assertEqual(row["evidence"]["ownership"], "separate source and destination")
+
+    def test_affine_store_ranges(self):
+        for label, sequence, write, ok, reason, bounds in [
+            ("below", "12", "w[i]", True, None, None),
+            ("one-hit", "13", "w[i]", False, "possible-overlap", (4,17)),
+            ("all-hit", "4", "w[i+12]", False, "overlapping-store", (16,20)),
+            ("alias-above", "8", "w[i+44]", True, None, None),
+            ("last-byte", "4..20", "a[i+43]", False, "possible-overlap", (47,63)),
+            ("past-end", "4..20", "a[i+44]", True, None, None),
+            ("derived", "8", "a[k]", True, None, None),
+            ("nonliteral-bound", "n", "a[i]", False, "possible-overlap", None),
+            ("nonliteral-start", "n..12", "a[i]", False, "possible-overlap", None),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn run(a:u8[:],n:i64){
+ let x:const u8[:]=a[16..48];
+ let w=a[4..];
+ for i in TRIPS{
+  let k=i+48;
+  let m=hash(x);
+  WHERE=7;
+  let z=hash(x);
+  print(m,z,a);
+ }
+}
+fn main(){var bytes:u8[64]=[5;64];run(bytes,5);}""".replace("TRIPS",sequence).replace("WHERE",write)
+                row = self.verify(source, "duplicate-hash", ok, reason)
+                facts = row["evidence"]
+                if ok:
+                    self.assertEqual(facts["disjointStores"],1)
+                    self.assertIn(write+"=7;", edit(source.encode(),[row["fix"]]).decode())
+                else:
+                    point = facts["blocker"]
+                    self.assertEqual(point["path"],str(self.path))
+                    self.assertEqual(source[slice(*span(source.encode(),point["range"]))],"=")
+                    if bounds is None:
+                        self.assertNotIn("readBytes",facts)
+                        self.assertNotIn("storeBounds",facts)
+                    else:
+                        self.assertEqual(facts["readBytes"],{"start":16,"end":48})
+                        self.assertEqual(facts["storeBounds"],{"start":bounds[0],"end":bounds[1]})
+                        rc, text, err = lint("--performance-only","--explain-skipped",self.path)
+                        self.assertEqual((rc,err),(0,""))
+                        self.assertIn("reads bytes [16, 48)", text)
+                        self.assertIn(f"store within [{bounds[0]}, {bounds[1]})", text)
+                        rc, text, err = lint("--performance-only","--sarif","--explain-skipped",self.path)
+                        self.assertEqual((rc,err),(0,""))
+                        item, = json.loads(text)["runs"][0]["results"]
+                        for key in ("readBytes","storeBounds"):
+                            self.assertEqual(item["properties"]["evidence"][key],facts[key])
+
+    def test_intervening_stores(self):
+        for label, store, allowed in [
+            ("below", "z[1]=7;", 1), ("above", "z[27]=7;", 1),
+            ("first", "z[2]=7;", 0), ("last", "z[26]=7;", 0),
+            ("both", "z[1]=7;z[27]=9;", 2),
+            ("hidden", "z[1]=7;z[5]=9;z[27]=9;", 0),
+            ("slice", "w[26]=7;", 1), ("slice-overlap", "w[25]=7;", 0),
+            ("parameter", "s[0]=7;", 0), ("local", "buf[1]=7;", 1),
+            ("unknown", "z[n]=7;", 0), ("helper", "z[1]=change(z);", 0),
+            ("from-back", "z[^1..][0]=7;", 0), ("compound", "z[7]+=1;", 0),
+            ("rebind", "v=z[1..];v[4]=7;", 0),
+            ("eight", "z[0]=1;"*7, 7), ("beyond-window", "z[0]=1;"*8, 0),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn change(z:u8[:])->u8 {z[3]=9;return 0;}
+fn go(z:u8[:],s:u8[:],n:i64){
+ var buf:u8[8]=[0;8];let x:const u8[:]=z[2..27];let w=z[1..];var v=z[..];
+ let a=hash(x); STORE let b=hash(x);print(a,b,buf);
+}
+fn main(){var a:u8[40]=[0;40];var b:u8[40]=[1;40];go(a,b,6);}""".replace("STORE", store)
+                rows = self.run_lint(source, int(bool(allowed)))
+                self.assertEqual(self.run_lint(source, int(bool(allowed)), "--advice"), rows)
+                if allowed:
+                    row, = rows
+                    self.assertEqual(row["rule"], "duplicate-hash")
+                    self.assertEqual(row["evidence"]["disjointStores"], allowed)
+                    self.assertEqual(row["fix"]["newText"], "a")
+                    fixed = edit(source.encode(), [row["fix"]]).decode()
+                    self.assertIn(store, fixed)
+                    self.assertEqual(self.run_lint(fixed, 0), [])
+                else:
+                    self.assertEqual(rows, [])
+                    if label in ("first", "last", "hidden", "slice-overlap", "parameter"):
+                        why = "possible-overlap" if label == "parameter" else "overlapping-store"
+                        self.verify(source, "duplicate-hash", False, why)
+                    else:
+                        self.assertEqual(self.run_lint(source, 0, "--explain-skipped"), [])
+
+    def test_every_input_must_be_disjoint(self):
+        for reverse in (False, True):
+            for i in range(10):
+                with self.subTest(index=i, reverse=reverse):
+                    source = """import std;
+fn go(z:u8[:]) {
+ let x:const u8[:]=z[1..5];let y:const u8[:]=z[6..10];
+ let a=compare(x,y);z[IDX]=9;let b=compare(ORDER);print(a,b);
+}
+fn main(){var a:u8[10]=[3;10];go(a);}""".replace("IDX", str(i)).replace("ORDER","y,x" if reverse else "x,y")
+                    rule = "reverse-comparison" if reverse else "duplicate-comparison"
+                    if 1 <= i < 5 or 6 <= i < 10:
+                        row = self.verify(source, rule, False, "overlapping-store")
+                        self.assertEqual(row["evidence"]["readBytes"]["start"], 1 if i < 5 else 6)
+                    else:
+                        self.verify(source, rule, True)
+
+    def test_store_cost_thresholds(self):
+        for call, lower in (("hash(x)", 25), ("sum(x)", 4), ("position(x,q)", 4)):
+            for width in (1, lower-1, lower, lower+1):
+                with self.subTest(call=call, width=width):
+                    source = """import std;
+fn trial(z:u8[:],q:u8){
+ let x:const u8[:]=z[..WIDTH];let a=CALL;z[29]=q;let b=CALL;print(a,b);
+}
+fn main(){var data:u8[32]=[1;32];trial(data,9);}""".replace("CALL",call).replace("WIDTH",str(width))
+                    row, = self.run_lint(source, int(width>=lower), "--explain-skipped")
+                    self.assertEqual(row["evidence"]["threshold"], lower)
+                    self.assertEqual(row["evidence"]["minimum"], width)
+                    if width < lower:
+                        self.assertEqual(row["evidence"]["skipped"], "short-input")
+                        self.assertNotIn("fix", row)
+                        self.assertEqual(self.run_lint(source, 0), [])
+                    else:
+                        self.assertEqual(row["fix"]["newText"], "a")
+
+    def test_explicit_views_of_array_owners(self):
+        for kind, before, during, after in [
+            ("fixed", "fn main(){var a:u8[64]=[5;64];", "a", "}"),
+            ("limited", "fn main(){var a:u8[..64]=[];a.resize(64,5);", "a", "}"),
+            ("growable", "fn main(){var a:u8[>..]=[];a.resize(64,5);", "a", "}"),
+            ("borrowed", "fn test(a:u8[>..]&){", "a",
+             "}fn main(){var a:u8[>..]=[];a.resize(64,5);test(a);}"),
+            ("field", "struct P{a:u8[64],q:u8[64]} fn test(p:P&){", "p.a",
+             "}fn main(){var p=P{a:[5;64],q:[2;64]};test(p);}"),
+        ]:
+            for index in (2, 3, 32, 33):
+                with self.subTest(owner=kind, byte=index):
+                    body = f"""let view:const u8[:]={during}[1..33];
+let x=view[2..];let m=hash(x);{during}[{index}]=7;let n=hash(x);print(m,n);"""
+                    source = "import std;"+before+body+after
+                    if index in (2,33):
+                        row = self.verify(source, "duplicate-hash", True)
+                        self.assertEqual(row["evidence"]["minimum"], 30)
+                        self.assertEqual(row["evidence"]["disjointStores"], 1)
+                    else:
+                        self.verify(source, "duplicate-hash", False, "overlapping-store")
+
+    def test_indirect_fields_are_not_byte_offsets(self):
+        # Even different fields can store two views of the same memory.
+        for key, definition, fields in [
+            ("views", "struct P{a:u8[:],q:u8[:]}", "a:buf[..],q:buf[2..]"),
+            ("other", "root struct P{a:u8[64]=[3;64],q:u8[64]=[3;64]}", ""),
+            ("fresh", "struct P{a:u8[64],q:u8[64]}", "a:[3;64],q:[3;64]"),
+        ]:
+            for target in ("p.a", "p.q"):
+                with self.subTest(key=key,target=target):
+                    source = f"""import std;
+{definition}
+fn check(p:P&){{let x:const u8[:]=p.a[2..34];let m=hash(x);
+{target}[5]=11;let n=hash(x);print(m,n);}}
+fn main(){{var buf:u8[64]=[7;64];var p=P{{{fields}}};check(p);print(buf[0]);}}"""
+                    if key == "fresh" and target == "p.q":
+                        self.verify(source, "duplicate-hash", True)
+                    else:
+                        rows = self.run_lint(source, 0, "--explain-skipped")
+                        if key == "views":
+                            self.assertEqual(rows, [])
+                        else:
+                            why = "overlapping-store" if key == "fresh" else "possible-overlap"
+                            self.verify(source,"duplicate-hash", False, why)
+
+    def test_fixed_array_search_prefix(self):
+        for label, init, prep, start, offer in [
+            ("repeat", "[5;8]", "", 0, True),
+            ("same", "[9;8]", "", 0, False),
+            ("early", "[1,2,3,9,5,6,7,8]", "", 0, False),
+            ("later", "[1,2,3,4,9,6,7,8]", "", 0, True),
+            ("offset", "[1,2,3,4,9,6,7,8]", "", 1, False),
+            ("skipped", "[9,1,2,3,4,9,7,8]", "", 1, True),
+            ("prior", "[5;8]", "a[0]=9;", 0, False),
+            ("other", "[5;8]", "a[4]=9;", 0, True),
+            ("alias", "[5;8]", "let v=a[2..];v[0]=9;", 0, False),
+            ("computed", "[1,2,3,4,5,6,7,n]", "", 0, False),
+            ("short", "[5;8]", "", 5, False),
+        ]:
+            with self.subTest(case=label):
+                source = f"""import std;
+fn trial(s:const u8[:],q:u8)->bool{{return position(s,q)==0;}}
+fn run(n:u8){{var a:u8[8]={init};{prep}print(trial(a[{start}..],9));}}
+fn main(){{run(1);run(9);}}"""
+                self.verify(source, "first-byte-test", offer)
+
+    def test_slice_identity(self):
+        for label, left, right, gap, ok in [
+            ("full", "a[..]", "a", "", True),
+            ("len", "a[0..a.len]", "a[..]", "", True),
+            ("end", "a[3..]", "a[3..a.len]", "", True),
+            ("nested-end", "v[1..]", "a[3..8]", "", True),
+            ("nested", "v[1..5]", "a[3..7]", "", True),
+            ("declaration", "v", "a[2..8]", "let w=a[2..8];", True),
+            ("offset", "v[1..5]", "a[2..6]", "", False),
+            ("extent", "v[1..5]", "a[3..8]", "", False),
+            ("root", "v[..]", "b[2..8]", "", False),
+            ("computed", "v[1..5]", "a[n..7]", "", False),
+            ("other-length", "a[..b.len]", "a", "", False),
+            ("from-end", "a[^4..]", "a[6..]", "", False),
+            ("call", "v[1..5]", "a[3..7]", "print(n);", False),
+            ("alias-write", "v[1..5]", "a[3..7]", "z[3]=9;", False),
+            ("unknown-write", "v[1..5]", "a[3..7]", "change(z);", False),
+        ]:
+            src = """import std;
+fn change(s:u8[:]){s[3]=8;}
+fn probe(a:const u8[:],b:const u8[:],n:i64,z:u8[:]){
+    let v=a[2..8];let x=LEFT;let y=RIGHT;
+    let h=hash(x); GAP let k=hash(y);print(h,k);
+}
+fn main(){var buf:u8[>..]=[];buf.resize(10,1);probe(buf,buf,3,buf);}
+""".replace("LEFT", left).replace("RIGHT", right).replace("GAP", gap)
+            with self.subTest(case=label):
+                if ok:
+                    row = self.verify(src, "duplicate-hash", True)
+                    self.assertEqual(row["evidence"]["ownership"], "identical checked byte ranges")
+                    self.assertEqual(row["fix"]["newText"], "h")
+                else:
+                    if label == "alias-write":
+                        self.verify(src, "duplicate-hash", False, "possible-overlap")
+                    else:
+                        self.assertEqual(self.run_lint(src, 0, "--explain-skipped"), [])
+
+    def test_plausible_scans(self):
+        for label, calls, ok in [
+            ("fit", 'relay("ab","ab");relay("12345678","12345678");', True),
+            ("bad-path", 'relay("ab","ab");relay("1","1234");', False),
+            ("empty", 'relay("data","");', False),
+            ("longer", 'relay("data","items");', False),
+            ("oversize", 'relay("12345678901234567","12345678901234567");', False),
+            ("one", 'relay("long","a");', True),
+        ]:
+            program = """import std;
+fn query(s:const u8[:],t:const u8[:])->bool{return find(s,t)==0;}
+fn relay(a:const u8[:],b:const u8[:]){print(query(a,b));}
+fn main(){""" + calls + "}"
+            with self.subTest(case=label):
+                row = self.verify(program, "prefix-test", ok, "needle-size")
+                if label == "fit":
+                    self.assertEqual(row["evidence"]["checkedPaths"], 2)
+                    self.assertEqual(row["evidence"]["needleBytesMin"], 2)
+                    self.assertEqual(row["evidence"]["needleBytesMax"], 8)
+                    self.assertEqual(row["evidence"]["minimum"], 0)
+
+    def test_only_live_read_chains_count(self):
+        for label, body, offer in [
+            ("unused", "return if b {1}else{0};", False),
+            ("direct", "return if a&&b {1}else{0};", True),
+            ("alias", "let c=a;return if b {1}else{0};", False),
+            ("alias2", "let c=a;let d=c;return if b {1}else{0};", False),
+            ("alias-used", "let c=a;let d=c;return if b&&d {1}else{0};", True),
+            ("expr", "let c=!a;return if b {1}else{0};", False),
+            ("expr-used", "let c=!a;return if b||c {1}else{0};", True),
+            ("expr-unused", "let c=a||false;return if b {1}else{0};", False),
+            ("transitive", "let c=!a;let d=!c;return if d&&b {1}else{0};", True),
+            ("tail-live", "return if b {if a {1}else{0}}else{0};", True),
+            ("tail-dead", "let c=if b {a}else{false};return if b {1}else{0};", False),
+            ("mutable", "var c=a;c=true;return if b&&c {1}else{0};", False),
+            ("dead-arm", "if false {print(a);}return if b {1}else{0};", False),
+            ("dead-right", "if false&&a {print(0);}return if b {1}else{0};", False),
+            ("dead-loop", "for j in 0 {print(a);}return if b {1}else{0};", False),
+            ("dead-while", "while false {print(a);}return if b {1}else{0};", False),
+            ("dead-test", "if true {} else if a {print(42);}return if b {1}else{0};", False),
+            ("return-before", "return if b {1}else{0};print(a);", False),
+            ("earlier", "let c=a;print(c);return if b {1}else{0};", True),
+            ("shadow", "let c=a;let d=c;return if b {let d=true;if d {1}else{0}}else{0};", False),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn trial(s:const u8[:],q:u8)->i64 {let a=position(s,q)>=0;let b=contains(s,q);BODY}
+fn main(){print(trial("abcd",122));}""".replace("BODY", body)
+                self.verify(source, "reuse-byte-test", offer, "unused-result")
+
+    def test_return_and_argument_demand(self):
+        # The same helper is called multiple times. A use of the
+        # result at one site must not keep an unrelated argument alive.
+        for label, body, offer in [
+            ("drop", "drop(a);print(b);", False),
+            ("forward-drop", "forward(a);print(b);", False),
+            ("unused-arg", "print(left(a,b));", False),
+            ("read-args", "print(left(a,b),left(b,a));", True),
+            ("used", "print(copy_value(a),copy_value(b));", True),
+            ("discard", "let x=copy_value(a);print(copy_value(b));", False),
+            ("later", "let x=copy_value(a);print(copy_value(b),x);", True),
+            ("inner-discard", "discard_copy(a);print(b);", False),
+            ("overwrite", "var v:u64=0;v=a;v=b;print(v);", False),
+            ("read-store", "var v:u64=0;v=a;print(v,b);", True),
+            ("compound", "var v:u64=0;v+=a;v+=b;print(v);", True),
+            ("store-dead", "var v:u64=0;v+=a;print(b);", False),
+            ("store-before", "var v:u64=0;print(v,b);v+=a;", False),
+            ("never", "if false{print(a);}print(b);", False),
+            ("loop-total", "var v:u64=0;for i in 2{v+=a;}print(v,b);", True),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn left(a:u64,b:u64)->u64{return a;}
+fn drop(q:u64){}
+fn forward(v:u64){drop(v);}
+fn copy_value(x:u64)->u64{return x;}
+fn discard_copy(x:u64){let z=copy_value(x);}
+fn trial(s:const u8[:]){let a=hash(s);let b=hash(s);BODY}
+fn main(){trial("abcdefgh");}""".replace("BODY", body)
+                self.verify(source, "duplicate-hash", offer, "unused-result")
+        for caller, offer in [
+            ('print(run("abc"));', True),
+            ('let t=run("abc");', False),
+            ('let t=run("abc");let v=t;print("unused");', False),
+            ('let t=run("abc");let v=t;print(v);', True),
+            ('let t=run("abc");if false {print(run("def"));}', False),
+        ]:
+            with self.subTest(caller=caller):
+                source = """import std;
+fn run(s:const u8[:])->u64{let a=hash(s);let b=hash(s);return a^b;}
+fn main(){BODY}""".replace("BODY", caller)
+                self.verify(source, "duplicate-hash", offer, "unused-result")
+
+    def test_query_result_uses(self):
+        for rule, body in [
+            ("reuse-byte-test", "let a=position(s,q)>=0;let b=contains(s,q);"),
+            ("reuse-prefix-test", "let a=starts_with(s,t);let b=find(s,t)==0;"),
+            ("duplicate-hash", "let a=hash(s);let b=hash(s);"),
+        ]:
+            for uses in ("q", "a", "b", "a,b"):
+                with self.subTest(rule=rule, uses=uses):
+                    source = """import std;
+fn run(s:const u8[:],t:const u8[:],q:u8){BODY print(USES);}
+fn main(){run("zzzzy","z",97);}""".replace("BODY", body).replace("USES", uses)
+                    rows = self.run_lint(source, int(uses=="a,b"), "--explain-skipped")
+                    row, = [r for r in rows if r["rule"] == rule]
+                    if uses == "a,b":
+                        self.assertIn("fix", row)
+                    else:
+                        self.assertEqual(row["evidence"]["skipped"], "unused-result")
+                        self.assertNotIn("fix", row)
+                        self.assertEqual(self.run_lint(source, 0), [])
+
+    def test_materialized_source_does_not_alias_append_target(self):
+        for rule, action in [
+            ("append-copy", "out.append(copy(s));"),
+            ("append-filter", "out.append(filter(s){it>0});"),
+            ("append-map", "out.append(map(s){it^1});"),
+            ("append-concat", "out.append(concat(s,t));"),
+            ("append-concat", "let join=concat(s,t);out.append(join);"),
+            ("contiguous-appends", "out.append(s[..n]);out.append(s[n..]);"),
+        ]:
+            for label, calls, allow in [
+                ("other", "go(a,b,b,3);", True),
+                ("first", "go(a,a,b,3);", False),
+                ("mixed", "go(a,b,b,3);go(a,a,b,3);", False),
+                ("second", "go(a,b,a,3);", rule != "append-concat"),
+            ]:
+                with self.subTest(case=label, rule=rule, action=action):
+                    ty = "u8[>..]&" if rule == "append-copy" else "const u8[:]"
+                    source = """import std;
+fn go(out:u8[>..]&,s:TYPE,t:const u8[:],n:i64){ACTION}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,1);
+CALLS print(a.len,b.len);}""".replace("TYPE", ty).replace("ACTION", action).replace("CALLS", calls)
+                    row = self.verify(source, rule, allow, "possible-overlap", manual=True)
+                    if rule == "append-concat" and allow:
+                        self.assertEqual(row["evidence"]["ownership"], "both inputs separate from destination")
+
+    def test_resize_then_copy_requires_separate_input(self):
+        for owner in ("a", "b"):
+            with self.subTest(owner=owner):
+                original = """fn main(){
+ var a:u8[>..]=[];a.resize(64,1);
+ var b:u8[>..]=[];b.resize(64,1);
+ let src=&SRC;
+ a.clear();
+ a.resize(8,0);
+ for i in 8 {a[i]=src[i];}
+ print(a,b.len);
+}""".replace("SRC",owner)
+                self.verify(original, "resize-copy", owner == "b", "possible-overlap", manual=True)
+
+    def test_resize_advice_checks_loans_and_self_copy(self):
+        for label, owner, allow in (("dst", "a", False), ("other", "b", True)):
+            with self.subTest(case=label):
+                source = """import std;
+fn go(out:u8[>..]&,n:i64,q:u8){push_n(out,q,n);}
+fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,1);
+let v=OWNER[..];go(a,33,7);print(v,a.len,b.len);}""".replace("OWNER", owner)
+                self.verify(source, "bulk-push", allow, "possible-loan", manual=True)
+        for label, owner, allow in (("dst", "out", False), ("other", "s", True)):
+            with self.subTest(case=label):
+                source = """import std;
+fn go(out:u8[>..]&,s:const u8[:],n:i64,k:i64){
+ let off=out.len;out.resize(off+n,0);out[off..off+n].copy_from(OWNER[k..k+n]);
+}
+fn main(){var a:u8[>..]=[];a.resize(64,0);go(a,"12345",3,1);print(a.len);}""".replace("OWNER", owner)
+                self.verify(source, "resize-tail-copy", allow, "possible-overlap", manual=True)
+
+    def test_inverted_prefix_reuse_needs_a_scan(self):
+        for label, s, t, allow in [
+            ("fits", "xyz", "xx", True),
+            ("empty", "abc", "", False),
+            ("longer", "aaaaaaaaaa", "aaaaaaaaaaa", False),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn run(s:const u8[:],t:const u8[:]) {
+ let a=find(s,t)!=0;let b=starts_with(s,t);print(a,b);
+}
+fn main(){run("S","T");}""".replace('"S"', json.dumps(s)).replace('"T"', json.dumps(t))
+                rows = self.run_lint(source, int(allow), "--explain-skipped")
+                row, = [r for r in rows if r["rule"] == "reuse-prefix-test"]
+                if allow:
+                    self.assertEqual(row["fix"]["newText"], "!a")
+                else:
+                    self.assertNotIn("fix", row)
+                    self.assertEqual(row["evidence"]["skipped"], "needle-size")
+                    self.assertEqual(self.run_lint(source, 0), [])
+
+    def test_sibling_argument_effects(self):
+        for label, arg, allow in [
+            ("unchanged", "1", True),
+            ("haystack", "reset(s)", False),
+            ("needle", "reset(t)", False),
+            ("conditional", "if s.len>0{reset(t)}else{0}", False),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn reset(b:u8[>..]&) ->i64 { b.clear();return 5; }
+fn run(n:i64,s:const u8[:],t:const u8[:])->bool{ return find(s,t)==0; }
+fn main(){var s:u8[>..]=[];s.resize(64,97);var t:u8[>..]=[];t.resize(4,97);
+ print(run(ARG,s,t));}""".replace("ARG", arg)
+                self.verify(source, "prefix-test", allow, "needle-size")
+
+    def test_late_search_exits(self):
+        for label, calls, allow in [
+            ("equal", 'probe("xy","ab");', True),
+            ("different-widths", 'probe("xy","a");probe("abcabc","abc");', True),
+            ("empty", 'probe("xy","");', False),
+            ("oversized", 'probe("aa","aaa");', False),
+            ("one-short", 'probe("xy","a");probe("ab","aaa");', False),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn probe(s:const u8[:],t:const u8[:]){
+ let a=rfind(s,t);let b=ends_with(s,t);print(a,b);
+}
+fn main(){BODY}""".replace("BODY", calls)
+                self.verify(source, "reuse-suffix", allow, "needle-size")
+        for label, body in [
+            ("forward", "let a=position(s,q)>=0;let b=contains(s,q);"),
+            ("reverse", "let a=contains(s,q);let b=position(s,q)<0;"),
+            ("opposite", "let a=position(s,q)<0;let b=position(s,q)>=0;"),
+        ]:
+            for setup, allow in [
+                ('run("ab",99);', False),
+                ('run("bbbbc",99);', True),
+                ('run("bbbc",99);', False),
+                ('run("bbbbc",99);run("cbcd",99);', False),
+                ('var x:u8[>..]=[];x.resize(64,97);for i in 8{x[0]=(97+i%2) as! u8;run(x,97);}', False),
+            ]:
+                with self.subTest(case=label, setup=setup):
+                    source = """import std;
+fn run(s:const u8[:],q:u8){BODY print(a,b);}
+fn main(){SETUP}""".replace("BODY", body).replace("SETUP", setup)
+                    self.verify(source, "reuse-byte-test", allow, "early-hit")
+
+    def test_short_seed_for_a_byte_probe_only(self):
+        src = """import std;
+fn probe(s:const u8[:],q:u8)->i64 {
+    let a=position(s,q);let b=contains(s,q);return if b {a} else {-2};
+}
+fn main(){var x:u8[>..]=[];x.resize(N,97);BODY}"""
+        for width, action, ok in [
+            (3, "print(probe(x,98));", False),
+            (4, "print(probe(x,98));", True),
+            (4, "print(probe(x,97));", False),
+            (4, "x.clear();x.resize(4,98);print(probe(x,98));", False),
+            (5, "x[4]=98;print(probe(x,98));", True),
+            (5, "let v=x[1..];v[2]=98;print(probe(x,98));", False),
+            (6, "let v=x[1..];v[3]=98;print(probe(x,98));", True),
+            (6, "let v=x[1..];v[3]=98;print(probe(v,98));", False),
+        ]:
+            with self.subTest(width=width, action=action):
+                self.verify(src.replace("N", str(width)).replace("BODY", action), "reuse-membership", ok)
+        load = """fn word(b:const u8[:])->i64{
+ if b.len<2{return 0;}
+ return b[0]+(b[1] as i64)*256;
+}
+fn main(){var a:u8[>..]=[];a.resize(N,97);print(word(a));}"""
+        for width in (4, 8, 15, 16):
+            with self.subTest(width=width):
+                self.verify(load.replace("N", str(width)), "wide-byte-load", width >= 16)
+
+    def test_byte_search_evidence(self):
+        setup = """import std;
+fn probe(s:const u8[:],q:u8)->i64 {
+    let a=position(s,q);let b=contains(s,q);return if b {a} else {-2};
+}
+fn put(a:u8[:],i:i64){a[i]=1;}
+fn main(){var a:u8[>..]=[];a.resize(64,97);
+"""
+        for label, body, ok in [
+            ("literal", 'print(probe("ABCDX",88));', True),
+            ("nul", 'print(probe("AB\\0CD",0));', False),
+            ("too-short", 'print(probe("abc",88));', False),
+            ("hit", 'print(probe(a,97));', False),
+            ("miss", 'print(probe(a,98));', True),
+            ("direct", 'a[3]=98;print(probe(a,98));', False),
+            ("four", 'a[4]=98;print(probe(a,98));', True),
+            ("alias", 'let v=a[2..];v[1]=98;print(probe(a,98));', False),
+            ("helper", 'put(a,3);print(probe(a,1));', False),
+            ("helper-safe", 'put(a,4);print(probe(a,1));', True),
+            ("mixed", 'print(probe(a,1),probe("first",102));', False),
+            ("later", 'print(probe(a,1));put(a,2);', True),
+        ]:
+            with self.subTest(case=label):
+                row = self.verify(setup + body + "}", "reuse-membership", ok)
+                if ok:
+                    self.assertEqual(row["evidence"]["minimum"], 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

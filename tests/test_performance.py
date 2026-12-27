@@ -14,6 +14,15 @@ RULES = (["duplicate-scan"] * 3 +
          "repeat-trim loop-scan push-loop fill-loop copy-length concat-length append-concat split-first "
          "split-count word-count split-iteration word-iteration front-insertion front-removal prefix-search".split())
 
+# Expected default edits per source file, also used by the executable checks.
+EDITS = {
+    "aliases": 4, "bounded": 5, "buffers": 1, "builders": 1, "costs": 4, "counted": 3,
+    "disjoint": 3, "fields": 9, "intervals": 3, "owners": 4, "reserved": 8, "resets": 2,
+    "cursor": 1, "heads": 7, "hoist": 8, "probes": 1, "queries": 8, "relations": 4,
+    "right": 4, "searches": 12, "shifts": 7, "shrink": 5, "storage": 1, "tails": 1,
+    "words": 6,
+}
+
 
 def span(source, location):
     starts = [0] + [m.end() for m in re.finditer(b"\n", source)]
@@ -67,11 +76,11 @@ class Performance(unittest.TestCase):
         forms = 0
         for path in sorted(COSTS.parent.glob("*.goose")):
             with self.subTest(path=path.name):
-                status = int(path.stem in ("costs", "queries", "relations", "searches", "buffers",
-                                           "builders", "shrink", "storage", "probes", "bounded", "hoist", "cursor", "tails", "shifts", "heads", "words", "counted", "right"))
+                status = int(path.stem in EDITS)
                 rows = self.rows(path, status, "--advice")
                 defaults = [r for r in rows if r["severity"] == "warning"]
                 self.assertEqual(self.rows(path, status), defaults)
+                self.assertEqual(sum("fix" in r for r in defaults), EDITS.get(path.stem, 0))
                 if path.stem.endswith("controls"):
                     self.assertEqual(rows, [])
                     continue
@@ -97,7 +106,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 92))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 112))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -147,14 +156,14 @@ class Performance(unittest.TestCase):
                                                     "fact": "membership check on the same key"}))
         copies = list(evidence("tails", 1, "resize-tail-copy"))
         self.assertEqual([(t, prev, f["receiver"], f["input"]) for t, prev, f in copies],
-                         [("copy_from", False, "b.data", "b.data"), ("copy_from", False, "b.data", "src")])
+                         [("copy_from", False, "b.data", "src")])
         inner, = evidence("costs", 1, "repeat-trim")
         self.assertEqual(inner, ("trim", False, {"input": "s", "fact": "inner trim covers this boundary"}))
 
     def test_timing_inputs_match_the_cli(self):
         # Exercise the actual commands and byte ranges even on machines without
         # a compiler on PATH. The optional script times binaries separately.
-        from performance.measure import PAIRS
+        from performance.measure import CONTROLS, PAIRS
 
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
@@ -166,6 +175,11 @@ class Performance(unittest.TestCase):
                 rule = label.partition("/")[0]
                 self.assertEqual(source.count(old), 1)
                 self.entry.write_text(source)
+                if label in CONTROLS:
+                    self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+                    self.entry.write_text(source.replace(old, new))
+                    self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+                    continue
                 row, = self.rows(self.entry, int(rule in warnings), "--advice")
                 self.assertEqual(row["rule"], rule)
                 expected = source.replace(old, new).encode()
@@ -255,7 +269,8 @@ class Performance(unittest.TestCase):
             for at in range(width + 1):
                 with self.subTest(width=width, lane=at):
                     store = f"data[i+{at}]=1; "
-                    check(word + main.replace("BODY", store + read), int(at == width))
+                    # At width the previous iteration still overlaps.
+                    check(word + main.replace("BODY", store + read))
             for body, expected in [
                 (write + "print(word(data[i..]));", 0),
                 (write + "let x=word(data[i..]); total ^= x;", 0),
@@ -274,9 +289,11 @@ class Performance(unittest.TestCase):
             # A caller found after visiting the reader must still veto it.
             late = "fn update(data:u8[>..]&){data[0]=1; print(word(data[..]));}"
             check(word + late + main.replace("BODY", "update(data); " + read))
-            # The veto belongs to a symbol, not every function spelled with b.
-            check(word + word.replace("word", "safe") +
-                  main.replace("BODY", write + read + read.replace("word", "safe")), 1)
+            # Renaming the reader does not change the underlying storage.
+            pair = word + word.replace("word", "safe")
+            second = read.replace("word", "safe")
+            check(pair + main.replace("BODY", write + read + second))
+            check(pair + main.replace("BODY", write + read + second.replace("data", "other")), 1)
             local = "fn main(){var b:u8[16]=[1;16]; b[AT]=1; let x=" + expr + "; print(x);}"
             check(local.replace("AT", str(width - 1)))
             check(local.replace("AT", str(width)), 1)
@@ -485,22 +502,23 @@ class Performance(unittest.TestCase):
             'while (a.len > 1 || a.len < 0) && x { buf.resize(0); }\n'
             'if !(a.len > 1 && x) { return; } buf.resize(0);\n'
             '}\nfn main(){var a:u8[..1] = []; var b:u8[>..] = []; f(a,"one two",true,1,b);}')
-        rows = self.rows(self.entry, 1, "--performance-only", "--advice")
+        rows = self.rows(self.entry, 0, "--performance-only", "--advice", "--explain-skipped")
         self.assertEqual([(r["rule"], r["range"]["start"]["line"]) for r in rows],
                          [("word-count", 2), ("resize-zero", 4), ("word-count", 5), ("resize-zero", 5)])
-        self.entry.write_bytes(edit(self.entry.read_bytes(), [r["fix"] for r in rows if "fix" in r]))
+        self.assertTrue(all("fix" not in r for r in rows))
         self.assertEqual(self.rows(self.entry, 0, "--performance-only"), [])
 
     def test_limited_copy_bounds(self):
         for kind, size, start, offered in [
             ("u8", 1, 1, False), ("u8", 10, 9, False), ("u8", 32, 32, False),
-            ("u8", 32, 33, False), ("u8", 32, 17, False), ("u8", 32, 16, True),
-            ("i64", 32, 31, False), ("i64", 32, 30, True),
+            ("u8", 32, 33, False), ("u8", 32, 17, False), ("u8", 32, 16, False),
+            ("i64", 32, 31, False), ("i64", 32, 30, False),
+            ("u8", 80, 16, True), ("i64", 94, 30, True),
         ]:
             with self.subTest(kind=kind, size=size, start=start):
                 ty = f"{kind}[..{size}]"
                 self.entry.write_text(f'fn shift(a:{ty}&){{for i in {start}..a.len {{a[i-1]=a[i];}}}}'
-                                      f'fn main(){{var a:{ty} = [];shift(a);}}')
+                                      f'fn main(){{var a:{ty} = [];a.resize({size}, 1);shift(a);}}')
                 rows = self.rows(self.entry, int(offered), "--advice", "--performance-only")
                 self.assertEqual([r["rule"] for r in rows], ["shift-left"] * offered)
                 if offered:
@@ -621,7 +639,7 @@ class Performance(unittest.TestCase):
         ]:
             with self.subTest(phrase=phrase):
                 self.entry.write_text("import std; import dictionary; fn f(n:i64) { "
-                                      "var d=dictionary<i64,i64>{}; d.insert(1,2); "
+                                      "var d=dictionary<i64,i64>{}; d.insert(n,2); "
                                       + phrase + " print(d.count);} fn main(){f(1); f(0);}")
                 row, = self.rows(self.entry, 1, "--advice")
                 self.assertEqual((row["rule"], row["fix"]["newText"]), ("remove-once", change))
@@ -645,7 +663,7 @@ class Performance(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.entry.write_text("import std; import dictionary; fn ready()->bool {print(7);return true;} "
                                       "fn next()->i64 {print(0);return 1;} fn f(n:i64,m:i64) { "
-                                      "var d=dictionary<i64,i64>{};var b=dictionary<i64,i64>{}; d.insert(1,2); "
+                                      "var d=dictionary<i64,i64>{};var b=dictionary<i64,i64>{}; d.insert(n,2); "
                                       + phrase + " print(d.count);} fn main(){f(1,2);}")
                 self.assertEqual(self.rows(self.entry, 0), [])
                 self.assertTrue(all("fix" not in r for r in self.rows(self.entry, 0, "--advice")))
@@ -675,7 +693,7 @@ class Performance(unittest.TestCase):
         ])
         for step in ("+=", "-="):
             self.entry.write_text("import std; import dictionary; fn main(){ "
-                                  "var d=dictionary<i64,i64>{};d.insert(1,8); var k=1; "
+                                  "var d=dictionary<i64,i64>{};for i in 12 {d.insert(i,2*i);} var k=6; "
                                   "while d.contains(k){ /* keep */ d.remove(k); k" + step + "1; }print(k);}")
             row, = self.rows(self.entry, 1, "--advice")
             self.assertEqual(row["rule"], "remove-loop")
@@ -775,7 +793,7 @@ class Performance(unittest.TestCase):
     def test_encoding_loops(self):
         self.catalogue("encoding_loops", [("packed-bytes", "push")] * 3 +
                        [("indexed-conversion", "push")] * 4)
-        self.entry.write_text("fn main(){var out: u16[>..] = []; let s = \"abc\"; "
+        self.entry.write_text("fn main(){var out: u16[>..] = []; let s = \"an ordinary string\"; "
                               "for i in s.len { out.push(s[i] as u16); } print(out); }")
         rows = self.rows(self.entry, 1, "--advice")
         self.assertEqual([r["rule"] for r in rows], ["indexed-conversion", "redundant-cast"])
@@ -816,25 +834,29 @@ class Performance(unittest.TestCase):
         self.entry.write_text("fn build(n:i64,pixels:u8[>..]&) {\n"
                               "  /* π */ for i in 1440000 { pixels.push(255); }\n"
                               "  for i in n { pixels.push(9); }\n"
-                              "  for i in 2..6 { pixels.push(2); }\n"
+                              "  for i in 2..18 { pixels.push(2); }\n"
                               "  pixels.push(1);pixels.push(2);pixels.push(3);\n"
-                              "}\nfn main(){var b:u8[>..] = []; build(5,b);}")
+                              "}\nfn main(){var b:u8[>..] = []; build(33,b);}")
         rows = self.rows(self.entry, 0, "--advice")
         self.assertEqual([r["rule"] for r in rows], ["fill-loop"] * 3 + ["byte-pushes"])
         facts = [r["evidence"] for r in rows]
         self.assertEqual(facts[0], {"fact": "loop", "receiver": "pixels", "elementBytes": 1,
-                                    "iterations": 1440000,
+                                    "iterations": 1440000, "checkedPaths": 1,
+                                    "metric": "fill elements", "minimum": 1440000, "threshold": 16,
+                                    "ownership": "no conflicting loan found",
                                     "range": {"start": {"line": 1, "character": 11},
                                               "end": {"line": 1, "character": 14}}})
         self.assertNotIn("iterations", facts[1])
-        self.assertEqual(facts[2]["iterations"], 4)
+        self.assertEqual(facts[1]["minimum"], 33)
+        self.assertEqual(facts[2]["iterations"], 16)
         self.assertEqual(facts[3]["operations"], 3)
         self.assertFalse(any("fix" in r for r in rows))
         status, out, err = lint("--advice", self.entry)
         self.assertEqual((status, err), (0, ""))
-        self.assertIn("loop at 2:12, receiver pixels, 1440000 iterations if completed, 1 byte per element", out)
+        self.assertIn("loop at 2:12, receiver pixels, 1440000 iterations if completed", out)
         shrink = COSTS.with_name("shrink.goose")
-        tails = [r["evidence"] for r in self.rows(shrink, 1) if r["rule"] == "guarded-pop"]
+        tails = [r["evidence"] for r in self.rows(shrink, 1, "--explain-skipped")
+                 if r["rule"] == "guarded-pop" and r["evidence"]["receiver"] == "b.data"]
         self.assertEqual([e["fact"] for e in tails],
                          ["length test"] * 2 + ["preceding push", "early return on a short buffer"] +
                          ["successful indexed read"] * 4 + ["successful indexed read before an independent store"] +
@@ -846,10 +868,13 @@ class Performance(unittest.TestCase):
             self.assertEqual(data[a:b], name)
 
     def test_guarded_shrinks(self):
-        def pops(*counts):
-            return [("guarded-pop", f"resize(b.data.len - {n})", f"pop_n({n})") for n in counts]
-        self.catalogue("shrink", pops(1, 2, 1, 3) + [("resize-zero", "resize(0)", "clear()")] +
-                       pops(1, 3, 1, 1, 1, 3, 1))
+        path = COSTS.with_name("shrink.goose")
+        rows = self.rows(path, 1)
+        self.assertEqual([r["rule"] for r in rows], ["guarded-pop"] * 4 + ["resize-zero"])
+        self.assertEqual([r["fix"]["newText"] for r in rows],
+                         [f"pop_n({k});\n\n\n" for k in (10, 10, 4, 6)] + ["clear()"])
+        self.entry.write_bytes(edit(path.read_bytes(), [r["fix"] for r in rows]))
+        self.assertEqual(self.rows(self.entry, 0), [])
         # Include both truth directions, a final fresh test after a call
         # and a loop where the test is re-evaluated at the top.
         cases = [
@@ -867,10 +892,10 @@ class Performance(unittest.TestCase):
                 body = sequence.replace("X", f"a.resize(a.len - {count});")
                 self.entry.write_text("fn ready(a:i64[>..]&) -> bool {a.clear();return true;} "
                                       "fn main(){var a:i64[>..] = [];a.resize(4,0); " + body + "}")
-                row, = self.rows(self.entry, 1, "--advice")
-                self.assertEqual((row["rule"], row["fix"]["newText"]), ("guarded-pop", f"pop_n({count})"))
-                self.entry.write_bytes(edit(self.entry.read_bytes(), [row["fix"]]))
-                self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
+                self.assertEqual(self.rows(self.entry, 0), [])
+                row, = self.rows(self.entry, 0, "--explain-skipped")
+                self.assertEqual((row["rule"], row["evidence"]["skipped"]), ("guarded-pop", "short-run"))
+                self.assertNotIn("fix", row)
 
     def test_tail_read_may_cross_one_proven_step(self):
         def check(body, rules):
@@ -878,13 +903,10 @@ class Performance(unittest.TestCase):
                                   "fn side(a:u8[>..]&)->i64 {a.clear();return 1;} "
                                   "fn run(a:u8[>..]&,v:u8,b:u8[>..]&){" + body +
                                   "} fn main(){var a:u8[>..]=[10,20,30];var b:u8[>..]=[1];run(a,10,b);}")
-            rows = self.rows(self.entry, int(bool(rules)))
-            self.assertEqual([r['rule'] for r in rows], rules, body)
-            for row in rows:
-                self.assertIn('fix', row)
-            if rows:
-                self.entry.write_bytes(edit(self.entry.read_bytes(), [r['fix'] for r in rows]))
-                self.assertEqual(self.rows(self.entry, 0), [])
+            self.assertEqual(self.rows(self.entry, 0), [])
+            rows = self.rows(self.entry, 0, "--explain-skipped")
+            self.assertEqual([r["rule"] for r in rows], rules, body)
+            self.assertTrue(all("fix" not in r for r in rows))
 
         cut = "a.resize(a.len-1);"
         first = "let x=a[a.len-1];"
@@ -908,7 +930,7 @@ class Performance(unittest.TestCase):
     def test_counted_pop(self):
         path = COSTS.with_name('counted.goose')
         rows = self.rows(path, 1, '--advice')
-        self.assertEqual([r['rule'] for r in rows], ['counted-pop'] * 3 + ['guarded-pop'] * 2)
+        self.assertEqual([r['rule'] for r in rows], ['counted-pop'] * 3)
         self.assertEqual(rows[0]['evidence']['iterations'], 4)
         self.assertEqual(rows[0]['evidence']['receiver'], 'b.data')
         self.assertEqual(rows[0]['fix']['newText'].split()[0], 'b.data.pop_n(')
@@ -984,22 +1006,22 @@ class Performance(unittest.TestCase):
         self.assertEqual([r["rule"] for r in rows], ["bounded-fill", "bounded-append"] * 2 + ["bounded-fill"])
         facts = [r["evidence"] for r in rows]
         self.assertEqual([f["fact"] for f in facts], ["empty limited array"] * 3 + ["released buffer space"] * 2)
-        self.assertEqual([f["spaceFor"] for f in facts], [16, 16, 100, 20, 8])
-        self.assertEqual([f["iterations"] for f in facts], [16, 16, 64, 16, 8])
+        self.assertEqual([f["spaceFor"] for f in facts], [16, 16, 100, 20, 16])
+        self.assertEqual([f["iterations"] for f in facts], [16, 16, 64, 16, 16])
         self.assertEqual([f["elementBytes"] for f in facts], [1, 1, 8, 1, 1])
         self.assertEqual([before[slice(*span(before, f["range"]))] for f in facts],
                          [b"a", b"clear", b"b", b"pop_n", b"pop_n"])
         self.assertEqual([r["range"] for r in rows], [r["fix"]["range"] for r in rows])
         self.assertEqual([" ".join(r["fix"]["newText"].split()) for r in rows],
                          ["a.resize( 16, 255 );", "a.append( input );", "b.resize( 64, 2 );",
-                          "c.append( input );", "c.resize( c.len + 8, 0 );"])
+                          "c.append( input );", "c.resize( c.len + 16, 0 );"])
         self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
-        crlf = b"fn main(){var x:u8[..9] = [];\r\nfor i in 9 {\r\n    x.push(3);\r\n}\r\nprint(x,src_line());}"
+        crlf = b"fn main(){var x:u8[..19] = [];\r\nfor i in 19 {\r\n    x.push(3);\r\n}\r\nprint(x,src_line());}"
         self.entry.write_bytes(crlf)
         row, = self.rows(self.entry, 1)
         self.assertEqual(edit(crlf, [row["fix"]]),
-                         crlf.replace(b"for i in 9 {", b"x.resize(").replace(b"x.push(3);\r\n}", b"9, 3\r\n);"))
+                         crlf.replace(b"for i in 19 {", b"x.resize(").replace(b"x.push(3);\r\n}", b"19, 3\r\n);"))
 
     def test_bounded_abstentions(self):
         for before in ("", "a.clear();", "a.pop_n(7);", "a.pop_n(8);a.push(0);",
@@ -1097,8 +1119,8 @@ class Performance(unittest.TestCase):
             self.assertEqual(r["fix"]["newText"], {
                 "position(s, q) == 0": "s.len > 0 && s[0] == q",
                 "position(s, q) != 0": "s.len == 0 || s[0] != q",
-                "find(s, t) == 0": "t.len <= s.len && s[..t.len] == t",
-                "find(s, t) != 0": "t.len > s.len || s[..t.len] != t",
+                "find(s, t) == 0": "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)",
+                "find(s, t) != 0": "t.len != 0 && (t.len > s.len || s[0] != t[0] || s[..t.len] != t)",
             }[text])
         self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
         self.assertEqual(self.rows(self.entry, 0), [])
@@ -1130,8 +1152,8 @@ class Performance(unittest.TestCase):
                         if right == "find" and b in ("== 0", "!= 0"):
                             # This independent test uses only the first position.
                             # No result from the preceding reverse search can help.
-                            text = ("t.len <= s.len && s[..t.len] == t" if b == "== 0"
-                                    else "t.len > s.len || s[..t.len] != t")
+                            text = ("t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)" if b == "== 0"
+                                    else "t.len != 0 && (t.len > s.len || s[0] != t[0] || s[..t.len] != t)")
                             expected.append((i + 1, text))
                         continue
                     negate = a and ((a in hit) != (b in hit))
@@ -1161,7 +1183,7 @@ class Performance(unittest.TestCase):
         # Replacing a call may preserve following comments, never erase one.
         self.entry.write_text('import std; fn f(s:const u8[:],q:u8){ '
                               'let a=position(s, /* keep */ q)==0; print(a); '
-                              'let b=position(s,q) !=\n0; print(b); } fn main(){f("",0);}')
+                              'let b=position(s,q) !=\n0; print(b); } fn main(){f("abcdef",0);}')
         self.assertEqual(self.rows(self.entry, 0), [])
         self.assertEqual([r["rule"] for r in self.rows(self.entry, 0, "--advice")],
                          ["first-byte-search", "first-byte-search"])
@@ -1308,11 +1330,11 @@ class Performance(unittest.TestCase):
         ]:
             with self.subTest(body=body):
                 self.entry.write_text("fn f(a:i64[:], k:i64){" + body + "}"
-                                      "fn main(){var x:i64[>..] = [];x.resize(20,1);f(x[..],1);print(x);}")
+                                      "fn main(){var x:i64[>..] = [];x.resize(128,1);f(x[..],1);print(x);}")
                 rows = self.rows(self.entry, 0, "--advice", "--performance-only")
                 self.assertTrue(all("fix" not in r and r["severity"]=="advice" for r in rows))
         original = (b"fn f(a:u8[:], k:i64){for j in k+1..a.len {\r\n a[j-1]=a[j];\r\n} print(src_line());}"
-                    b"fn main(){var x:u8[>..] = [];x.append(\"data\");f(x[..],1);print(x);}")
+                    b"fn main(){var x:u8[>..] = [];x.resize(128,7);f(x[..],1);print(x);}")
         self.entry.write_bytes(original)
         row, = self.rows(self.entry, 1)
         result = edit(original, [row["fix"]])
@@ -1336,14 +1358,14 @@ class Performance(unittest.TestCase):
         ]:
             with self.subTest(body=body):
                 self.entry.write_text("fn f(a:i64[:], k:i64){" + body + "}"
-                                      "fn main(){var x:i64[>..] = [];x.resize(20,1);f(x[..],1);print(x);}")
+                                      "fn main(){var x:i64[>..] = [];x.resize(128,1);f(x[..],1);print(x);}")
                 self.assertEqual(self.rows(self.entry, 0, "--advice", "--performance-only"), [])
 
     def test_slice_rendering_veto(self):
         # The pinned generic renderer can introduce an unsafe ref cast
         # even when one isn't spelled in the application. Keep the veto.
         program = ("fn left(a:i64[:]){for i in 1..a.len {a[i-1]=a[i];} OBSERVE }"
-                   "fn main(){var v:i64[>..] = []; v.resize(16, 8); left(v[..]);print(v.len);}")
+                   "fn main(){var v:i64[>..] = []; v.resize(96, 8); left(v[..]);print(v.len);}")
         self.entry.write_text(program.replace("OBSERVE", "for value in a { print(value); }"))
         row, = self.rows(self.entry, 1)
         self.assertEqual(row["rule"], "shift-left")
@@ -1377,13 +1399,13 @@ class Performance(unittest.TestCase):
             self.assertIn(f"{high} = {low}; }} else {{ {high} -= 1; }}", text)
         self.entry.write_bytes(edit(path.read_bytes(), [r["fix"] for r in rows]))
         self.assertEqual(self.rows(self.entry, 0), [])
-        src = b"fn main(){var q:u8[16]=[3;16];var i=15;\r\nwhile i>0 { // shift\r\nq[i]=q[i-1];\r\ni-=1;\r\n}print(q,i,src_line());}"
+        src = b"fn main(){var q:u8[64]=[3;64];var i=63;\r\nwhile i>0 { // shift\r\nq[i]=q[i-1];\r\ni-=1;\r\n}print(q,i,src_line());}"
         self.entry.write_bytes(src)
         row, = self.rows(self.entry, 1)
         patched = edit(src, [row["fix"]])
         self.assertIn(b"// shift\r\nq[i]=q[i-1];\r\n", patched)
         self.assertEqual(src.count(b"\r\n"), patched.count(b"\r\n"))
-        for bad in [src.replace(b"i=15", b"i=1"), src.replace(b"i>0", b"i>14"),
+        for bad in [src.replace(b"i=63", b"i=1"), src.replace(b"i>0", b"i>62"),
                     src.replace(b"i-=1", b"i-=/* keep */1"), src.replace(b"i-=1",b"i-=2"),
                     src.replace(b"i-1", b"i-2"), src.replace(b"i>0", b"i>i")]:
             with self.subTest(bad):
@@ -1400,19 +1422,19 @@ class Performance(unittest.TestCase):
             ("var i = 4;", "0"),
             ("var i = 11;", "0"),
             ("let lo = 4; var i = 15;", "lo"),
-            ("var i = q.len - 1;", "4"),
+            ("var i = q.len - 1;", "49"),
             ("let lo = 7; var i = 11;", "lo"),
-            ("var i = q.len - 1;", "11"),
+            ("var i = q.len - 1;", "57"),
             ("var i = 8 * 2;", "0"),
         ]:
             with self.subTest(setup):
-                self.entry.write_bytes(src.replace(b"var i=15;", setup.encode())
+                self.entry.write_bytes(src.replace(b"var i=63;", setup.encode())
                                        .replace(b"i>0", b"i>" + lo.encode()))
                 self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
-        # The twelve-position threshold applies only to byte-sized slots.
-        for eligible in [src.replace(b"i=15", b"i=12"), src.replace(b"i>0", b"i>3"),
-                         src.replace(b"u8[16]", b"i64[16]").replace(b"i=15", b"i=4")]:
+        # The same transfer floor applies across scalar widths.
+        for eligible in [src.replace(b"i=63", b"i=32"), src.replace(b"i>0", b"i>31"),
+                         src.replace(b"u8[64]", b"i64[64]").replace(b"i=63", b"i=40")]:
             with self.subTest(eligible):
                 self.entry.write_bytes(eligible)
                 row, = self.rows(self.entry, 1)
@@ -1439,31 +1461,33 @@ class Performance(unittest.TestCase):
             self.entry.write_bytes(fixed)
             self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
-        for width in (1, 4, 5, 8, 11, 12, 32):
+        for width in (1, 4, 5, 8, 11, 12, 31, 32, 65):
             for grow in (False, True):
                 for signed in (False, True):
                     with self.subTest(width=width, grow=grow, signed=signed):
-                        check(bench["known_shift"](width, grow, signed), width >= 12)
-        for width in (1, 2, 8, 15, 16, 32):
+                        check(bench["known_shift"](width, grow, signed), width >= 32)
+        for width in (1, 2, 8, 15, 16, 32, 63, 64, 65):
             for kind in ("range", "count", "offset"):
                 with self.subTest(width=width, kind=kind):
-                    check(bench["limited_shift"](width, kind), width >= 16, "shift-left")
-        for words in (1, 3, 4, 5, 6, 16):
+                    check(bench["limited_shift"](width, kind), width >= 64, "shift-left")
+        for words in (1, 2, 3, 4, 5, 6, 16):
             with self.subTest(words=words):
-                check(bench["record_shift"](words), words <= 4)
+                check(bench["record_shift"](words), words <= 2)
 
     def test_truncate_proofs(self):
         path = COSTS.with_name("cursor.goose")
         before = path.read_bytes()
         rows = self.rows(path, 1)
         self.assertEqual(self.rows(path, 1, "--advice"), rows)
-        self.assertEqual([r["rule"] for r in rows], ["bounded-truncate"] * 5)
-        self.assertEqual([r["evidence"]["fact"] for r in rows],
+        self.assertEqual([r["rule"] for r in rows], ["bounded-truncate"])
+        details = self.rows(path, 1, "--explain-skipped")
+        self.assertEqual([r["rule"] for r in details], ["bounded-truncate"] * 5)
+        self.assertEqual([r["evidence"]["fact"] for r in details],
                          ["nonnegative cursor with checked increments", "saved nonnegative limit",
                           "positive integer limit"] + ["nonnegative limit on this branch"] * 2)
-        self.assertEqual([before[slice(*span(before, r["evidence"]["range"]))] for r in rows],
+        self.assertEqual([before[slice(*span(before, r["evidence"]["range"]))] for r in details],
                          [b"len", b"len", b"2", b">=", b"<"])
-        for row, limit in zip(rows, ["cursor", "start", "2", "n", "n"]):
+        for row, limit in zip(rows, ["2"]):
             self.assertEqual(row["range"], row["fix"]["range"])
             self.assertIn(f"a.resize({limit});", row["fix"]["newText"])
         self.entry.write_bytes(edit(before, [r["fix"] for r in rows]))
@@ -1506,7 +1530,7 @@ class Performance(unittest.TestCase):
         self.assertEqual(self.rows(self.entry, 0, "--advice"), [])
 
     def test_tail_operations(self):
-        self.catalogue("tails", [("resize-tail-copy", "resize")] * 2 +
+        self.catalogue("tails", [("resize-tail-copy", "resize")] +
                        [("truncate-loop", "pop")] * 2 +
                        [("bounded-truncate", "while b.data.len > 1 {\n        b.data.pop();\n    }",
                          "if b.data.len > 1 {\n        b.data.resize(1);\n    }")])

@@ -1,0 +1,403 @@
+// A push can be legal while a resize on the very same owner is rejected.
+// Inspect existing loans in the candidate's frame and at each incoming
+// call. Append additionally requires distinct source and destination.
+// These are vetoes. A machine edit still has to pass goosew's full trial.
+import performance.stores;
+import performance.holds;
+
+fn perf_growth(rule: const u8[:]) -> bool {
+    return rule == "fill-loop" ||
+        rule == "multiple-fills" ||
+        rule == "bounded-fill" ||
+        rule == "indexed-conversion" ||
+        rule == "convert-push" ||
+        rule == "push-loop" ||
+        rule == "indexed-append" ||
+        rule == "offset-append" ||
+        rule == "bounded-append" ||
+        rule == "contiguous-appends" ||
+        rule == "resize-copy" ||
+        rule == "resize-tail-copy" ||
+        rule == "bulk-push" ||
+        rule == "append-copy" ||
+        rule == "append-concat" ||
+        rule == "append-filter" ||
+        rule == "append-map";
+}
+
+// Build once, only for programs with a bulk-growth candidate. Keep
+// aggregate holders as well as direct slices and element references.
+fn perf_holders(p: const Program&, x: PerfContext&) {
+    x.holders.resize(p.symbols.len, -1);
+    for &s, id in p.symbols {
+        if s.owner < 0 ||
+            s.node < 0 ||
+            s.type_id < 0 ||
+            s.scope < 0 ||
+            p.nodes[s.owner].kind != N_FUNCTION ||
+            (!life_is_ref(p, s.type_id) && !life_holds(p, s.type_id)) { continue; }
+        let fn_sym = p.nodes[s.owner].symbol;
+        if fn_sym < 0 { continue; }
+        let head = x.holders[fn_sym];
+        let index = x.views.len;
+        x.views.push(PerfEdge { id: id as i32, next: head });
+        x.holders[fn_sym] = index as i32;
+    }
+}
+
+fn perf_active(scopes: const Scopes&, scope: i64, inner: i64, fuel: i64&) -> bool {
+    var at = inner;
+    while at >= 0 {
+        if at == scope || at >= scopes.parents.len || fuel <= 0 { return true; }
+        fuel--;
+        at = scopes.parents[at];
+    }
+    return false;
+}
+
+// Follow source and destination together. Separating the sets of
+// reachable roots would conflate f(a, b) with f(b, a), or overlook
+// f(a, a). A formal argument carries its checked field projection.
+fn perf_argument_region(
+    p: const Program&,
+    x: const PerfContext&,
+    call: i64,
+    v: PerfRegion,
+    fuel: i64&
+) -> PerfRegion {
+    let bad = PerfRegion {};
+    if v.root < 0 || x.changed[v.root] { return bad; }
+    let arg = perf_actual(p, call, v.root);
+    if arg < 0 { return bad; }
+    var r = perf_region(p, x, PerfPath {}, arg, fuel);
+    // A reference formal may be bound to a scalar cell in the
+    // caller. Its stored value may change, but its storage cannot
+    // become part of a growable array. For an indexed actual keep
+    // the array owner returned by perf_region, even for one element.
+    let actual = p.nodes[arg];
+    let a = if actual.kind == N_UNARY && actual.integer == T_BITAND && actual.left >= 0 {
+        p.nodes[actual.left]
+    } else { actual };
+    if r.root == -1 &&
+        v.field < 0 &&
+        a.kind == N_NAME &&
+        a.symbol >= 0 &&
+        a.type_id >= TYPE_BOOL &&
+        a.type_id <= TYPE_F64 {
+        let s = p.symbols[a.symbol];
+        if s.node < 0 || s.type_id != a.type_id || (s.flags & ~S_MUTABLE) != 0 { return bad; }
+        let d = p.nodes[s.node];
+        if d.kind == N_VARIABLE &&
+            d.symbol == a.symbol &&
+            d.first < 0 &&
+            (d.flags & (F_REFERENCE | F_LINEAR_MOVE | F_MULTI | F_SYNTHETIC | F_REUSABLE)) == 0 {
+            r.root = a.symbol;
+        }
+    }
+    if v.field >= 0 {
+        if r.field >= 0 || r.root < 0 || r.axis != -1 || r.offset != 0 { return bad; }
+        r.field = v.field;
+    }
+    return r;
+}
+
+recursive fn perf_separate_inputs(
+    p: const Program&,
+    x: const PerfContext&,
+    dst: PerfRegion,
+    src: PerfRegion,
+    depth: i64,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || fuel <= 0 || dst.root < 0 { return false; }
+    if perf_separate(p, dst, src) { return true; }
+    if !perf_base_parameter(p, dst) || !perf_base_parameter(p, src) ||
+        dst.root == src.root { return false; }
+    let owner = p.symbols[dst.root].owner;
+    if owner != p.symbols[src.root].owner { return false; }
+    var edge = perf_incoming(p, x, owner);
+    var followed = false;
+    while edge >= 0 && fuel > 0 {
+        fuel--;
+        let call = x.callers[edge].id;
+        edge = x.callers[edge].next;
+        if perf_dead_arm(p, x, call) { continue; }
+        let receiver = perf_argument_region(p, x, call, dst, fuel);
+        let source = perf_argument_region(p, x, call, src, fuel);
+        if !perf_separate_inputs(p, x, receiver, source, depth - 1, fuel) { return false; }
+        followed = true;
+    }
+    return followed && fuel > 0;
+}
+
+// A reference to the buffer descriptor is not itself a loan of any
+// element. Never infer disjointness just from two different identifiers,
+// or from the final exported provenance of a reassignable variable.
+fn perf_loan(
+    p: const Program&,
+    x: const PerfContext&,
+    symbol: i64,
+    dst: PerfRegion,
+    fuel: i64&
+) -> bool {
+    if symbol == dst.root { return false; }
+    let s = p.symbols[symbol];
+    let ty = p.types[s.type_id];
+    let direct = life_is_ref(p, s.type_id);
+    if ty.kind == TY_REF && ty.element >= 0 && !life_holds(p, ty.element) {
+        // A descriptor of records with no references is just as
+        // independent of a scalar element as a descriptor of integers.
+        let target = p.types[ty.element];
+        if target.kind == TY_STRUCT ||
+            target.kind == TY_ARRAY &&
+            target.array_kind == A_GROW &&
+            target.storage == 0 &&
+            !target.holds_linear { return false; }
+    }
+    if (s.flags & S_PARAMETER) != 0 {
+        if !perf_base_parameter(p, dst) { return false; }
+        // A slice of references can hold a secondary loan, even when
+        // its own descriptor and data are from a different allocation.
+        let cell = ty.kind == TY_REF &&
+            ty.element >= TYPE_BOOL &&
+            ty.element <= TYPE_F64 &&
+            ty.length_storage < 0 &&
+            (ty.flags & (TF_LINEAR | TF_OPTIONAL)) == 0;
+        if s.flags != S_PARAMETER ||
+            !cell &&
+            ty.kind != TY_SLICE ||
+            ty.element < 0 ||
+            life_holds(p, ty.element) { return true; }
+        return !perf_separate_inputs(p, x, dst, PerfRegion { root: symbol }, 13, fuel);
+    }
+    if !direct {
+        return !perf_holder_roots(p, x, symbol, dst, fuel);
+    }
+    if (s.flags & (S_MUTABLE | S_CAPTURE)) != 0 || x.changed[symbol] { return true; }
+    let d = p.nodes[s.node];
+    // A by-value immutable view bound before this local was created
+    // cannot point into its fresh array. A mutable binding could change.
+    if d.kind == N_VARIABLE &&
+        ty.element >= 0 &&
+        !life_holds(p, ty.element) &&
+        !perf_base_parameter(p, dst) &&
+        d.token >= 0 &&
+        d.token < p.nodes[p.symbols[dst.root].node].token { return false; }
+    if d.kind == N_VARIABLE &&
+        d.right >= 0 &&
+        d.symbol == symbol &&
+        d.first < 0 &&
+        p.nodes[d.right].next < 0 {
+        let r = perf_region(p, x, PerfPath {}, d.right, fuel);
+        if r.root != -1 && ty.element >= 0 && !life_holds(p, ty.element) {
+            return !perf_separate_inputs(p, x, dst, r, 13, fuel);
+        }
+    }
+    return true;
+}
+
+fn perf_unloaned(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    site: i64,
+    dst: PerfRegion,
+    fuel: i64&,
+    ended: bool&,
+    blocker: i64&
+) -> bool {
+    let owner = perf_owner(p, scopes, site);
+    if owner < 0 || dst.root < 0 || p.symbols[dst.root].owner != owner { return false; }
+    let f = p.nodes[owner];
+    if f.kind != N_FUNCTION || f.symbol < 0 { return false; }
+    let n = p.nodes[site];
+    var edge = x.holders[f.symbol];
+    while edge >= 0 && fuel > 0 {
+        fuel--;
+        let symbol = x.views[edge].id;
+        let s = p.symbols[symbol];
+        if perf_active(scopes, s.scope, n.scope, fuel) &&
+            perf_loan(p, x, symbol, dst, fuel) {
+            if !perf_ended(p, x, symbol, site, fuel) {
+                blocker = p.nodes[s.node].token;
+                return false;
+            }
+            ended = true;
+        }
+        edge = x.views[edge].next;
+    }
+    // A for-each may retain a view even without a named slice binding.
+    var at = site;
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        let id = x.links[at].parent;
+        if id < 0 { break; }
+        if id == owner { return true; }
+        if perf_prior_loan(p, x, id, at, dst, fuel) {
+            blocker = p.nodes[id].token;
+            return false;
+        }
+        let loop_node = p.nodes[id];
+        if loop_node.kind == N_FOR && at == loop_node.right {
+            let seq = loop_node.left;
+            let ty = perf_receiver(p, seq);
+            if ty >= 0 && (p.types[ty].kind == TY_ARRAY || p.types[ty].kind == TY_SLICE) {
+                let input = perf_region(p, x, PerfPath {}, seq, fuel);
+                if life_holds(p, p.types[ty].element) ||
+                    !perf_separate_inputs(p, x, dst, input, 13, fuel) {
+                    blocker = loop_node.token;
+                    return false;
+                }
+            }
+        }
+        at = id;
+    }
+    return false;
+}
+
+struct PerfGrowth {
+    site: i64,
+    target: i64,
+    source: i64,
+    resize: bool,
+}
+
+recursive fn perf_growth_paths(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    path: PerfPath,
+    op: PerfGrowth,
+    audit: PerfAudit&
+) -> bool {
+    if audit.fuel <= 0 { return false; }
+    let dst = perf_region(p, x, path, op.target, audit.fuel);
+    if dst.root < 0 {
+        audit.reason = "unknown-storage";
+        return false;
+    }
+    let site = if path.count == 0 { op.site } else { path.calls[0] };
+    if op.resize &&
+        !perf_unloaned(p, scopes, x, site, dst, audit.fuel, audit.ended, audit.blocker) {
+        audit.reason = "possible-loan";
+        return false;
+    }
+    let param = perf_base_parameter(p, dst);
+    var distinct = op.source < 0;
+    if !distinct {
+        let src = perf_region(p, x, path, op.source, audit.fuel);
+        distinct = perf_separate(p, dst, src);
+        if !distinct && (!param || dst.root == src.root || !perf_base_parameter(p, src)) {
+            audit.reason = "possible-overlap";
+            audit.blocker = if path.count == 0 { p.nodes[op.source].token } else {
+                p.nodes[site].token
+            };
+            return false;
+        }
+    }
+    if !param || (distinct && !op.resize) {
+        audit.paths++;
+        return audit.fuel > 0;
+    }
+    var edge = perf_incoming(p, x, p.symbols[dst.root].owner);
+    if edge < 0 || path.count >= path.calls.len {
+        audit.reason = "open-caller";
+        return false;
+    }
+    var followed = false;
+    while edge >= 0 && audit.fuel > 0 {
+        audit.fuel--;
+        let call = x.callers[edge].id;
+        if !perf_dead_arm(p, x, call) {
+            let outer = perf_prepend(path, call);
+            if !perf_growth_paths(p, scopes, x, outer, op, audit) { return false; }
+            followed = true;
+        }
+        edge = x.callers[edge].next;
+    }
+    return followed && audit.fuel > 0;
+}
+
+fn perf_growth_safe(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    single_thread: bool,
+    row: LintRow&
+) -> bool {
+    var audit = PerfAudit { reason: "unknown-storage" };
+    let rule = row.rule;
+    var op = PerfGrowth {
+        site: row.site,
+        target: row.evidence.receiver,
+        source: row.evidence.input,
+        resize: rule == "bounded-fill" ||
+            rule == "fill-loop" ||
+            rule == "multiple-fills" ||
+            rule == "indexed-conversion" ||
+            rule == "convert-push" ||
+            rule == "bulk-push"
+    };
+    var pair = -1;
+    var other_input = -1;
+    if rule == "append-concat" && op.site >= 0 {
+        // Both original operands must remain valid as the destination
+        // grows. They need not be separate from one another.
+        let parent = p.nodes[op.site];
+        let call = if parent.kind == N_VARIABLE { parent.right } else { op.site };
+        if perf_call(p, call) {
+            other_input = perf_second(p, call);
+            if other_input >= 0 { op.source = p.nodes[call].first; }
+        }
+    }
+    if rule == "bulk-push" { op.source = -1; }
+    if rule == "contiguous-appends" && op.site >= 0 {
+        let slice = perf_second(p, op.site);
+        if slice >= 0 { op.source = p.nodes[slice].left; }
+    }
+    if rule == "multiple-fills" && op.site >= 0 {
+        let head = p.nodes[p.nodes[p.nodes[op.site].right].first];
+        op.target = head.first;
+        pair = p.nodes[head.next].first;
+        op.source = pair;
+    }
+    var ok = single_thread &&
+        op.site >= 0 &&
+        op.target >= 0 &&
+        (op.source >= 0 || rule == "fill-loop" || rule == "bounded-fill" || rule == "bulk-push") &&
+        perf_growth_paths(p, scopes, x, PerfPath {}, op, audit);
+    if ok && other_input >= 0 {
+        op.source = other_input;
+        ok = perf_growth_paths(p, scopes, x, PerfPath {}, op, audit);
+    }
+    if ok && pair >= 0 {
+        op.source = op.target;
+        op.target = pair;
+        ok = perf_growth_paths(p, scopes, x, PerfPath {}, op, audit);
+    }
+    if ok && audit.paths > 0 {
+        row.evidence.paths = audit.paths;
+        row.evidence.ownership = if pair >= 0 {
+            "distinct destinations, no conflicting loan found"
+        }
+        else if other_input >= 0 {
+            "both inputs separate from destination"
+        }
+        else if audit.ended {
+            "prior views no longer live at growth"
+        }
+        else if op.resize { "no conflicting loan found" }
+        else {
+            "separate source and destination"
+        };
+        return true;
+    }
+    row.evidence.blocker = audit.blocker;
+    row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
+    row.detail = if op.resize {
+        "No recommendation. A resize may invalidate a view even where repeated pushes are legal. The destination or its outstanding loans could not be resolved."
+    } else {
+        "No recommendation. The input may refer to the buffer being grown. A bulk copy needs separate storage."
+    };
+    return false;
+}

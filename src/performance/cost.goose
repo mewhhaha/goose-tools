@@ -1,0 +1,611 @@
+// A matching rewrite can preserve every value and still lose time.
+// Gate the recommendation separately, before making even a preview.
+// These policy margins come from matched Wasm/AOT controls, not proofs
+// about cycles, cache state or the user's workload.
+import performance.ownership;
+import performance.consumers;
+import performance.gaps;
+import performance.search_cost;
+import performance.removal;
+
+fn perf_predecessor(p: const Program&, x: const PerfContext&, site: i64) -> i64 {
+    let edge = x.links[site];
+    if edge.parent < 0 { return -1; }
+    let parent = p.nodes[edge.parent];
+    if parent.kind == N_BLOCK { return edge.previous; }
+    if parent.kind == N_RETURN && (parent.flags & F_IMPLICIT_RETURN) != 0 {
+        return x.links[edge.parent].previous;
+    }
+    return -1;
+}
+
+// A length check proves safety inside a branch. It cannot prove that
+// the branch ever succeeds. Establish a separate bound before evaluating
+// the condition. Earlier batches may each consume their entire count.
+fn perf_before_guard(
+    p: const Program&,
+    x: const PerfContext&,
+    id: i64,
+    root: i64,
+    fuel: i64&
+) -> PerfBounds {
+    var at = id;
+    var spent = 0;
+    while fuel > 0 {
+        fuel--;
+        let previous = perf_predecessor(p, x, at);
+        if previous < 0 { break; }
+        let arm = p.nodes[previous];
+        if arm.kind != N_IF ||
+            arm.third >= 0 ||
+            arm.right < 0 ||
+            !perf_keeps_length(p, x, arm.left, 16, fuel) { break; }
+        let body = p.nodes[arm.right];
+        if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { break; }
+        var item = body.first;
+        var count = 0;
+        while item >= 0 && fuel > 0 {
+            fuel--;
+            let d = perf_discard(p, item);
+            if d.count <= 0 ||
+                d.count > PERF_MAX - count ||
+                !perf_same_place(p, root, p.nodes[item].first) { break; }
+            count += d.count;
+            item = p.nodes[item].next;
+        }
+        if item >= 0 || spent > PERF_MAX - count { break; }
+        spent += count;
+        at = previous;
+    }
+    let b = perf_width(p, x, root, at, 24, fuel);
+    if b.high < b.low || fuel <= 0 { return PerfBounds {}; }
+    return PerfBounds { low: max(0, b.low - spent), high: b.high };
+}
+
+fn perf_guard_cost(p: const Program&, x: const PerfContext&, row: LintRow&, fuel: i64&) -> bool {
+    let n = row.site;
+    if n < 0 { return false; }
+    var branch = perf_predecessor(p, x, n);
+    let enter = branch < 0;
+    if enter {
+        let suite = x.links[n].parent;
+        if suite < 0 || p.nodes[suite].kind != N_BLOCK { return false; }
+        branch = x.links[suite].parent;
+        if branch < 0 || p.nodes[branch].right != suite { return false; }
+    } else if p.nodes[branch].kind != N_IF {
+        // A successful preceding load or store can supply the bound
+        // without adding a condition on whether the batch runs.
+        return true;
+    }
+    let control = p.nodes[branch];
+    if control.kind != N_IF && control.kind != N_WHILE || control.left < 0 { return false; }
+    let test = p.nodes[control.left];
+    let receiver = row.evidence.receiver;
+    if test.kind != N_BINARY || test.integer == T_ANDAND || receiver < 0 { return false; }
+    let required = perf_guard_floor(p, control.left, receiver, enter);
+    if required <= 0 || required < row.expression { return false; }
+    let width = perf_before_guard(p, x, branch, receiver, fuel);
+    row.evidence.metric = "elements before the guard";
+    row.evidence.minimum = if width.high >= width.low { width.low } else { -1 };
+    row.evidence.maximum = if width.high > width.low && width.high < PERF_MAX { width.high } else { -1 };
+    row.evidence.threshold = required;
+    if width.high < width.low || width.low < required || fuel <= 0 { return false; }
+    // A lower bound alone cannot prove equality.
+    if test.integer == T_EQ || test.integer == T_NEQ {
+        return width.low == required && width.high == required;
+    }
+    return true;
+}
+
+fn perf_minimum_work(
+    p: const Program&,
+    x: const PerfContext&,
+    row: LintRow,
+    fuel: i64&
+) -> i64 {
+    let site = row.site;
+    if site < 0 { return -1; }
+    let n = p.nodes[site];
+    let receiver = row.evidence.receiver;
+    if n.left < 0 || receiver < 0 { return -1; }
+    let seq = p.nodes[n.left];
+    if row.rule == "counted-pop" && row.evidence.iterations > 0 {
+        return row.evidence.iterations;
+    }
+    let width = perf_width(p, x, receiver, site, 28, fuel);
+    if width.low > width.high { return -1; }
+    var top = width.low;
+    var limit = -1;
+    if row.rule == "shift-right" {
+        if seq.left < 0 || p.nodes[seq.left].symbol < 0 { return -1; }
+        let counter = p.symbols[p.nodes[seq.left].symbol].node;
+        if counter < 0 || perf_predecessor(p, x, site) != counter { return -1; }
+        let init = p.nodes[counter].right;
+        if init < 0 { return -1; }
+        let initial = perf_amount(p, x, init, counter, 28, fuel);
+        if initial.high < initial.low { return -1; }
+        let v = p.nodes[init];
+        let last = v.kind == N_BINARY &&
+            v.integer == T_MINUS &&
+            perf_builtin(p, v.left, 21) &&
+            perf_number(p, v.right, 1) &&
+            perf_same_place(p, p.nodes[v.left].first, receiver);
+        if !last && initial.high >= width.low { return -1; }
+        top = initial.low;
+        limit = seq.right;
+    } else if row.rule == "shift-left" {
+        limit = if seq.kind == N_RANGE { seq.left } else { seq.right };
+    } else if row.rule == "counted-pop" {
+        if seq.kind != N_RANGE { return top; }
+        limit = seq.left;
+    } else {
+        limit = seq.right;
+    }
+    let stop = perf_amount(p, x, limit, site, 28, fuel);
+    if stop.high < stop.low || fuel <= 0 { return -1; }
+    return if stop.high >= top { 0 } else { top - stop.high };
+}
+
+recursive fn perf_insert_value(p: const Program&, id: i64, fuel: i64&) -> bool {
+    if id < 0 || fuel <= 0 { return false; }
+    let n = p.nodes[id];
+    if n.kind == N_BINARY &&
+        n.type_id >= TYPE_I8 &&
+        n.type_id <= TYPE_U64 &&
+        (n.flags & (F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) == 0 {
+        fuel--;
+        return perf_insert_value(p, n.left, fuel) && perf_insert_value(p, n.right, fuel);
+    }
+    return perf_cursor_read(p, id, fuel);
+}
+
+// A probe is duplicated only on a hit. For the pinned dictionary, insert
+// leaves its integer key present both on a new entry and on replacement.
+// Accept a point insertion or a contiguous run, with no possible side
+// effects in the value expression and no intervening write.
+fn perf_inserted(
+    p: const Program&,
+    dict: i64,
+    at: i64,
+    receiver: i64
+) -> i64 {
+    if at < 0 ||
+        perf_std(p, dict, at) != "insert" ||
+        !perf_same_place(p, receiver, perf_borrowed_place(p, at)) { return -1; }
+    let key = perf_second(p, at);
+    if key < 0 || p.nodes[key].next < 0 { return -1; }
+    let value = p.nodes[key].next;
+    var fuel = 48;
+    if p.nodes[value].next >= 0 || !perf_insert_value(p, value, fuel) { return -1; }
+    return key;
+}
+
+fn perf_probe_hits(
+    p: const Program&,
+    x: const PerfContext&,
+    dict: i64,
+    row: LintRow,
+    fuel: i64&
+) -> i64 {
+    let key = row.evidence.input;
+    let receiver = row.evidence.receiver;
+    if row.site < 0 || key < 0 || receiver < 0 || p.nodes[receiver].kind != N_NAME { return -1; }
+    let repeated = row.rule == "remove-loop";
+    var before = perf_predecessor(p, x, row.site);
+    if before < 0 && !repeated {
+        let outer = x.links[row.site].parent;
+        if outer >= 0 &&
+            p.nodes[outer].kind == N_IF &&
+            p.nodes[outer].third == row.site &&
+            perf_quiet(p, p.nodes[outer].left) {
+            before = perf_predecessor(p, x, outer);
+        }
+    }
+    if before < 0 { return -1; }
+    if !repeated {
+        let single = perf_inserted(p, dict, before, receiver);
+        if single >= 0 && perf_equal_value(p, single, key) { return 1; }
+    }
+    var start = key;
+    if repeated {
+        let cursor = p.nodes[key].symbol;
+        let decl = p.nodes[before];
+        if cursor < 0 ||
+            decl.kind != N_VARIABLE ||
+            decl.symbol != cursor ||
+            decl.first >= 0 ||
+            decl.right < 0 ||
+            (decl.flags & (F_REFERENCE | F_LINEAR_MOVE | F_SYNTHETIC | F_MULTI)) != 0 { return -1; }
+        start = decl.right;
+        before = perf_predecessor(p, x, before);
+    }
+    if before < 0 { return -1; }
+    let init = p.nodes[before];
+    if init.kind != N_FOR ||
+        init.first < 0 ||
+        init.left < 0 ||
+        init.right < 0 ||
+        p.nodes[init.first].next >= 0 ||
+        (init.flags & (F_REFERENCE | F_SYNTHETIC | F_DIVERGES)) != 0 { return -1; }
+    let body = p.nodes[init.right];
+    if body.kind != N_BLOCK ||
+        body.first < 0 ||
+        body.right >= 0 ||
+        p.nodes[body.first].next >= 0 { return -1; }
+    let inserted = perf_inserted(p, dict, body.first, receiver);
+    if !perf_binding(p, inserted, p.nodes[init.first].symbol) { return -1; }
+    let count = perf_amount(p, x, init.left, before, 24, fuel);
+    let at = perf_amount(p, x, start, row.site, 24, fuel);
+    if at.high < at.low || count.high < count.low || at.high >= count.low { return -1; }
+    if !repeated { return 1; }
+    let update = p.nodes[p.nodes[p.nodes[row.site].right].first].next;
+    if update < 0 { return -1; }
+    return if p.nodes[update].integer == T_PLUSEQ { count.low - at.high } else { at.low + 1 };
+}
+
+fn perf_needs_context(rule: const u8[:]) -> bool {
+    return perf_growth(rule) ||
+        perf_sub_probe(rule) ||
+        perf_byte_probe(rule) ||
+        rule == "resize-zero" ||
+        rule == "guarded-pop" ||
+        rule == "wide-byte-load" ||
+        rule == "shift-left" ||
+        rule == "shift-right" ||
+        rule == "bounded-truncate" ||
+        rule == "counted-pop" ||
+        rule == "drain-loop" ||
+        rule == "remove-once" ||
+        rule == "remove-loop";
+}
+
+// Use the same overwrite and escape veto as the word consumer pass.
+// The value witness below additionally checks the order of the reads.
+fn perf_stored_local(p: const Program&, x: const PerfContext&, write: i64, fuel: i64&) -> i64 {
+    let slot = perf_written_slot(p, write);
+    if slot.symbol < 0 || slot.field >= 0 || slot.array { return -1; }
+    var reads: PerfUse[>..] = [];
+    if !perf_slot_reads(p, x, slot, -1, 1, reads, fuel) || reads.len == 0 { return -1; }
+    return slot.symbol;
+}
+
+// A chain of scalar lets is not itself a reason to keep a result live.
+// Follow a by-value argument to the exact formal. If it is returned,
+// resume at that same invocation, not at another caller that might
+// happen to use its result. A condition is itself a local observation.
+// This necessary use test is deliberately weaker than whole-program DCE.
+recursive fn perf_observed(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    path: PerfPath,
+    id: i64,
+    depth: i64,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || fuel <= 0 || id < 0 { return false; }
+    var at = id;
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        let up = x.links[at].parent;
+        if up < 0 { return false; }
+        let n = p.nodes[up];
+        let k = n.kind;
+        if (n.flags & (F_DISPATCH | F_LINEAR_MOVE)) != 0 { return false; }
+        if k == N_RETURN {
+            let owner = perf_owner(p, scopes, up);
+            if n.first != at || p.nodes[at].next >= 0 || owner < 0 { return false; }
+            if path.count > 0 {
+                var outer = path;
+                outer.count--;
+                let site = outer.calls[outer.count];
+                if p.symbols[p.nodes[site].symbol].node != owner { return false; }
+                return perf_observed(p, scopes, x, outer, site, depth - 1, fuel);
+            }
+            var caller = perf_incoming(p, x, owner);
+            while caller >= 0 && fuel > 0 {
+                fuel--;
+                let site = x.callers[caller].id;
+                if x.links[site].live &&
+                    perf_observed(p, scopes, x, path, site, depth - 1, fuel) { return true; }
+                caller = x.callers[caller].next;
+            }
+            return false;
+        }
+        if (k == N_IF && n.left == at) ||
+            k == N_WHILE ||
+            k == N_FOR ||
+            perf_builtin(p, up, 0) ||
+            perf_builtin(p, up, 3) { return true; }
+        if k == N_CALL || k == N_VARIABLE || k == N_ASSIGN {
+            var inner = path;
+            var symbol: i64 = n.symbol;
+            if k == N_CALL {
+                symbol = perf_scalar_formal(p, up, at, fuel);
+                if symbol < 0 || inner.count >= inner.calls.len { return false; }
+                inner.calls[inner.count] = up;
+                inner.count++;
+            } else if k == N_ASSIGN {
+                if n.left == at { return false; }
+                symbol = perf_stored_local(p, x, up, fuel);
+            } else if n.first >= 0 { return false; }
+            if symbol < 0 || k != N_ASSIGN && x.changed[symbol] { return false; }
+            let s = p.symbols[symbol];
+            if (s.flags & ~(S_MUTABLE | S_PARAMETER)) != 0 ||
+                s.type_id < TYPE_BOOL ||
+                s.type_id > TYPE_F64 { return false; }
+            var edge = x.first_read[symbol];
+            while edge >= 0 && fuel > 0 {
+                fuel--;
+                let use = x.reads[edge].id;
+                if x.links[use].live &&
+                    (k != N_ASSIGN || perf_later_read(p, x, up, use, fuel)) &&
+                    perf_observed(p, scopes, x, inner, use, depth - 1, fuel) { return true; }
+                edge = x.reads[edge].next;
+            }
+            return false;
+        }
+        let yields = k == N_BLOCK &&
+            (at == n.right ||
+                (p.nodes[at].flags & F_TAIL) != 0 && p.nodes[at].next < 0);
+        if k != N_IF &&
+            k != N_BINARY &&
+            k != N_UNARY &&
+            k != N_CAST &&
+            k != N_INDEX &&
+            k != N_SLICE &&
+            k != N_RANGE &&
+            k != N_RESULT &&
+            k != N_TUPLE &&
+            k != N_ARRAY &&
+            k != N_FILL &&
+            k != N_RECORD &&
+            k != N_BINDING &&
+            !yields { return false; }
+        at = up;
+    }
+    return false;
+}
+
+fn perf_result_read(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    call: i64
+) -> bool {
+    var fuel = 2048;
+    return perf_observed(p, scopes, x, PerfPath {}, call, 20, fuel) && fuel > 0;
+}
+
+// Keeping the first result live across a store can cost registers.
+// The pinned byte hash takes the longer hash_lanes path above 24 bytes.
+// Other short and early-exit cases use a separate measured floor.
+fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+    let rule = row.rule;
+    if rule != "duplicate-hash" &&
+        rule != "duplicate-comparison" &&
+        rule != "reverse-comparison" &&
+        rule != "duplicate-reduction" &&
+        rule != "duplicate-scan" &&
+        rule != "duplicate-membership" &&
+        rule != "duplicate-boundary" {
+        row.evidence.skipped = "unmeasured-pair";
+        row.detail = "No edit. The store is disjoint, but this combination of different queries can keep the earlier value live longer. Its cost has not been measured.";
+        return false;
+    }
+    var fuel = 4096;
+    let floor = if rule == "duplicate-hash" { 25 } else { 4 };
+    var minimum = PERF_MAX;
+    var at = row.evidence.input;
+    row.evidence.threshold = floor;
+    row.evidence.metric = "bytes per queried slice";
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        let n = p.nodes[at];
+        if n.type_id != TYPE_U8 && n.symbol >= 0 {
+            let view = perf_view(p, at, p.symbols[n.symbol].owner);
+            let width = perf_snapshot_width(p, view);
+            let b = if width >= 0 { perf_exact(width) } else {
+                perf_argument_width(p, x, at, row.evidence.query, fuel)
+            };
+            // A longer needle lets a boundary test or search exit
+            // without touching any bytes.
+            if b.high < b.low ||
+                (at != row.evidence.input &&
+                    (rule == "duplicate-boundary" || rule == "duplicate-scan") &&
+                    b.high > minimum) {
+                minimum = -1;
+                break;
+            }
+            minimum = min(minimum, b.low);
+        }
+        at = n.next;
+    }
+    if fuel <= 0 || minimum == PERF_MAX { minimum = -1; }
+    row.evidence.minimum = minimum;
+    if minimum >= floor { return true; }
+    row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "short-input" };
+    row.detail = "No edit. Keeping the earlier result across a write can cost more than repeating a short query. Sufficient input bytes were not established.";
+    return false;
+}
+
+// A proven capacity rules out a growth failure. It does not pay for
+// setting up a resize or append. Apply the same volume check to a loop
+// inside a helper as to one written directly at the call site.
+fn perf_push_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+    let rule = row.rule;
+    let fill = rule == "bounded-fill" ||
+        rule == "fill-loop" ||
+        rule == "multiple-fills" ||
+        rule == "bulk-push";
+    let convert = rule == "indexed-conversion" || rule == "convert-push";
+    let copy = rule == "bounded-append" ||
+        rule == "push-loop" ||
+        rule == "indexed-append" ||
+        rule == "offset-append";
+    if !fill && !copy && !convert { return true; }
+    var fuel = 4096;
+    let amount = perf_push_count(p, x, row, fuel);
+    let known = fuel > 0 && amount.high >= amount.low;
+    let floor = if copy { 8 } else { 16 };
+    row.evidence.metric = if copy { "copied elements" } else if fill { "fill elements" } else {
+        "converted elements"
+    };
+    row.evidence.threshold = floor;
+    if known {
+        row.evidence.minimum = amount.low;
+        if amount.high > amount.low && amount.high < PERF_MAX {
+            row.evidence.maximum = amount.high;
+        }
+    }
+    if known && amount.low >= floor { return true; }
+    // An opt-in cost observation can still be useful on mixed or
+    // unknown workloads. Do not prescribe a change for them.
+    if row.advice && (!known || amount.high >= floor) {
+        row.detail = if convert {
+            "Every converted element updates the output length. Pre-sizing can add a full initialization pass and has mixed timings even on large inputs. Profile both the conversion and the destination writes."
+        } else if copy {
+            "Each copied element updates the output length. A bulk append can cost more on short runs. Measure the input lengths and check overlap, bounds and failure order before changing the loop."
+        } else {
+            "Each push updates the output length. A resize can cost more on short runs. Measure trip counts and check loans, overflow and failure order before changing the loop."
+        };
+        return true;
+    }
+    row.evidence.skipped = if copy { "short-copy" } else if fill { "short-fill" } else {
+        "short-conversion"
+    };
+    row.detail = if copy {
+        "No recommendation. On short copies, setting up a bulk append can cost more than the individual pushes."
+    } else if fill {
+        "No recommendation. On short fills the resize setup can cost more than the individual pushes, even with proven capacity."
+    } else {
+        "No recommendation. A resize can initialize every slot before conversion overwrites it. Short runs cannot reliably cover that work."
+    };
+    return false;
+}
+
+fn perf_cost(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    dict: i64,
+    single_thread: bool,
+    row: LintRow&
+) -> bool {
+    let rule = row.rule;
+    if row.evidence.also >= 0 &&
+        (!perf_result_read(p, scopes, x, row.evidence.query) ||
+            !perf_result_read(p, scopes, x, row.evidence.also)) {
+        row.evidence.skipped = "unused-result";
+        row.detail = "No edit. Both query results must reach an observed use. Introducing a dependency on an unused result can slow a short search.";
+        return false;
+    }
+    if row.evidence.disjoint > 0 { return perf_gap_cost(p, x, row); }
+    if perf_sub_probe(rule) || perf_byte_probe(rule) {
+        return perf_search_cost(p, x, row);
+    }
+    if perf_growth(rule) {
+        if !perf_growth_safe(p, scopes, x, single_thread, row) { return false; }
+        return perf_push_cost(p, x, row);
+    }
+    if rule == "wide-byte-load" {
+        return perf_load_cost(p, scopes, x, row);
+    }
+    if !perf_needs_context(rule) { return true; }
+    var fuel = 4096;
+    if rule == "guarded-pop" {
+        row.evidence.minimum = row.evidence.operations;
+        row.evidence.threshold = 4;
+        row.evidence.metric = "adjacent removals";
+        if row.evidence.operations >= 4 {
+            if perf_guard_cost(p, x, row, fuel) { return true; }
+            row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "guard-frequency" };
+            row.detail = "No edit. A rarely taken removal branch can run slower after batching. The condition proves the removals fit inside the branch, but the input length did not establish that the branch runs.";
+            return false;
+        }
+        row.evidence.skipped = "short-run";
+        row.detail = "No edit. A shorter instruction sequence for a small number of removals can still take more time on x64.";
+        return false;
+    }
+    if rule == "resize-zero" {
+        let size = perf_width(p, x, row.evidence.receiver, row.site, 24, fuel);
+        if size.high == 0 && size.low == 0 && fuel > 0 {
+            if row.evidence.operations != 2 {
+                row.evidence.fact = "zero length before and after the call";
+            }
+            return true;
+        }
+        row.evidence.skipped = "buffer-history";
+        row.detail = "No edit. Although zero cannot grow the buffer, resetting nonempty storage has mixed measured costs.";
+        return false;
+    }
+    if rule == "remove-once" || rule == "remove-loop" {
+        let hits = perf_probe_hits(p, x, dict, row, fuel);
+        let threshold = if rule == "remove-loop" { 4 } else { 1 };
+        row.evidence.minimum = hits;
+        row.evidence.threshold = threshold;
+        row.evidence.metric = "successful probes";
+        if hits >= threshold && fuel > 0 { return true; }
+        row.evidence.skipped = "hit-rate";
+        row.detail = "No edit. Only successful lookups repeat the probe. Too few hits are established to rule out the slower miss path.";
+        return false;
+    }
+    let forward = rule == "shift-left";
+    let move = forward || rule == "shift-right";
+    let threshold = if forward { 64 } else if move { 32 } else { 4 };
+    let work = perf_minimum_work(p, x, row, fuel);
+    row.evidence.minimum = work;
+    row.evidence.threshold = threshold;
+    row.evidence.metric = if move { "element transfers" } else { "discarded pops" };
+    if move && row.evidence.element_bytes > 16 {
+        row.evidence.skipped = "record-width";
+        row.detail = "No edit. Wide records can favor the individual copies even on long runs.";
+        return false;
+    }
+    if work >= threshold && fuel > 0 { return true; }
+    row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "trip-count" };
+    row.detail = if move {
+        "No edit. The lower bound on useful transfers does not cover the setup cost of a bulk move on short tails."
+    } else {
+        "No edit. Too few discarded pops are established to cover the cost of changing the length in bulk."
+    };
+    return false;
+}
+
+fn perf_screen(
+    p: const Program&,
+    scopes: const Scopes&,
+    walked: const bool[:],
+    dict: i64,
+    single_thread: bool,
+    rows: LintRow[>..]&,
+    explain: bool
+) {
+    var x = PerfContext {};
+    var kept = 0;
+    for i in rows.len {
+        var row = rows[i];
+        if row.rule.len > 0 && (row.evidence.also >= 0 || perf_needs_context(row.rule)) {
+            if x.links.len == 0 {
+                perf_context(p, scopes, walked, x);
+                for &candidate in rows {
+                    let e = candidate.evidence;
+                    if e.query >= 0 { x.links[e.query].query = true; }
+                    if e.also >= 0 { x.links[e.also].query = true; }
+                }
+            }
+            // Store separation is a semantic prerequisite. A possible
+            // alias never becomes a recommendation, even in a preview.
+            let separated = row.evidence.also < 0 || perf_same_bytes(p, x, row);
+            if perf_growth(row.rule) && x.holders.len == 0 { perf_holders(p, x); }
+            if !separated || !perf_cost(p, scopes, x, dict, single_thread, row) {
+                if !explain || row.evidence.skipped.len == 0 { continue; }
+                row.reuse = -1;
+                row.advice = true;
+            }
+        }
+        rows[kept] = row;
+        kept++;
+    }
+    while rows.len > kept { rows.pop(); }
+}

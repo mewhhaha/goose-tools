@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -81,7 +83,7 @@ fn main(){
 
 def known_shift(width, grow, signed, count=2097152):
     """Single fixed upper index, two storage kinds and two limit forms."""
-    init = "var a:u8[>..] = []; a.resize(33,7);" if grow else "var a:u8[33] = [7; 33];"
+    init = "var a:u8[>..] = []; a.resize(66,7);" if grow else "var a:u8[66] = [7; 66];"
     body = "while i > low { a[i] = a[i-1]; i -= 1; }"
     if signed:
         edit = ("while i > low { a[i] = a[i-1]; if low >= 0 { "
@@ -165,10 +167,8 @@ fn main() {{
 
 def indexed_conversion(size, count):
     return ("""
-fn widen(dst: u16[>..]&, src: const u8[:], start: i64) {
-    for i in start..src.len { dst.push(src[i]); }
-}
 fn main() {
+    let start = 1;
     var dst: u16[>..] = [];
     var src: u8[>..] = [];
     src.resize(SIZE, 97);
@@ -177,7 +177,7 @@ fn main() {
         dst.clear();
         dst.push(7);
         src[INDEX] = (n + 1) as! u8;
-        widen(dst,src,1);
+        for i in start..src.len { dst.push(src[i]); }
         for b in dst { total += b; }
     }
     print(total);
@@ -239,12 +239,216 @@ fn main() {
     return (source.replace("ACTION", statement), old, new)
 
 
+def load_word(op):
+    """Observe the same unaligned 64-bit load, changing only the consumer."""
+    old = "b[0]" + "".join(f" + ((b[{i}] as u64) << {8*i})" for i in range(1,8))
+    return ("""
+fn word(b: const u8[:]) -> u64 {
+    if b.len < 8 { return 0; }
+    return READ;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(8192, 13);
+    var total = 0;
+    for i in 2097152 {
+        let v = word(data[61..]);
+        total += (v % MOD) as! i64;
+    }
+    print(total);
+}
+""".replace("READ", old).replace("MOD", str(op)), old, old.replace(" + ", " | "))
+
+
+def lookup_word(mask):
+    """A runtime divisor several operations after the original index."""
+    source, old, new = load_word(256)
+    init = """var slot: u64[256] = [11; 256];
+    for z in 256 { slot[z] = ((z + 17) * 81721) as u64; }
+    var total = 0;"""
+    op = "& 511" if mask else "/ ((i % 113 + 1) as u64)"
+    return (source.replace("var total = 0;", init)
+            .replace("v % 256", "slot[(v & 255) as! i64] " + op), old, new)
+
+
+def load_consumer(same):
+    """The same store and consumer in two calls. Only one holds the word."""
+    source, old, new = load_word(256)
+    storage = """
+struct Cell { word: u64 }
+fn set(x: u64, cell: Cell&) { cell.word = x; }
+"""
+    use = """
+        set(v, loaded);
+        set(i as u64, other);
+        total += ((loaded.word % FIRST) + (other.word % SECOND)) as! i64;"""
+    use = use.replace("FIRST", "251" if same else "256").replace("SECOND", "256" if same else "251")
+    return (storage + source.replace("var total = 0;", "var total = 0; var loaded = Cell {0}; var other = Cell {0};")
+            .replace("        total += (v % 256) as! i64;", use), old, new)
+
+
+def load_through_view(offset):
+    """Overlap in the caller even though the writer uses a different name."""
+    old = "b[0] + (b[1] as u32)*256 + (b[2] as u32)*65536 + (b[3] as u32)*16777216"
+    new = "b[0] | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)"
+    return ("""
+fn word(b: const u8[:]) -> u32 {
+    if b.len < 4 { return 0; }
+    return READ;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(64, 13);
+    let view = data[1..];
+    var total: u32 = 0;
+    for i in 2097152 {
+        view[OFFSET] = i as! u8;
+        total ^= word(data[2..]);
+        total ^= view[OFFSET];
+    }
+    print(total);
+}
+""".replace("READ", old).replace("OFFSET", str(offset)), old, new)
+
+
+def early_match():
+    source, old, new = query("position(s,q)", "contains(s,q)", HIT, "a >= 0")
+    return (source.replace("in 96", "in 1048576")
+            .replace("65536, 97", "64, 96")
+            .replace("s[65535]", "s[63]"), old, new)
+
+
 BOTH = "(if a { 1 } else { 0 }) + (if b { 3 } else { 0 })"
 HIT = "a + (if b { 3 } else { 0 })"
 NUMBER = "widen(a) + widen(b)"
+
+
+def early_exit(byte):
+    if byte:
+        s, old, new = query("position(s,q) >= 0", "contains(s,q)", "if a && b { 1 } else { 0 }", "a")
+    else:
+        s, old, new = query("rfind(s,t)", "ends_with(s,t)", HIT, "a >= 0 && a + t.len == s.len")
+    return (s.replace("in 96", "in 2097152").replace("s[65535]", "s[0]")
+            .replace("s.resize(65536, 97)", "s.resize(2, 96)")
+            .replace("t.resize(65536, 97)", "t.resize(5, 97)"), old, new)
+
+
+def spent_fill(n):
+    """Keep the live prefix and account for a push since the last pop."""
+    old = f"for x in {n}{{s.push(71);}}"
+    src = f"""
+fn build(input:u16[{n}],k:i64)->i64{{
+  var s:u16[>..]=[];s.resize({n+4},21);s.pop_n({n+1});s.push(1);
+  {old}
+  return s.len+s[k%{n}]+s[s.len-1];
+}}
+fn main(){{
+    var t:u16[{n}]=[13;{n}];
+    var total=0;
+    for k in {3145728//n}{{
+      t[k%{n}]=k as! u16;
+      total+=build(t,k);
+    }}
+    print(total);
+}}"""
+    return src, old, f"s.resize(s.len + {n}, 71);"
+
+
+def partial_append():
+    old = "for x in input { out.push(x); }"
+    src = f"""
+fn join(input:u8[1024],i:i64)->i64 {{
+    var out:u8[..]=[..1032];
+    out.resize(8,19);
+    {old}
+    return out.len + out[7] + out[i%1024 + 8] + out[1031];
+}}
+fn main() {{
+    var t:u8[1024]=[3;1024];
+    var total=0;
+    for i in 8192 {{
+        t[i%1024]=i as! u8;
+        total+=join(t,i);
+    }}
+    print(total);
+}}
+"""
+    return src, old, "out.append(input);"
+
+
+def frequent_hits(original, alternative):
+    # Replacing the guard can grow even on a hit. Observe logical values
+    # here. differential.py checks the difference in slot counts too.
+    return ("""
+import std;
+import dictionary;
+fn main() {
+    var d = dictionary<i64,i64>{};
+    for j in 5 { d.insert(j,3); }
+    for i in 524288 { let k = i%5; ACTION }
+    print(d.count,d.get(0));
+}
+""".replace("ACTION", original), original, alternative)
+
+
 PAIRS = {
+    "dictionary-seen/hits": frequent_hits(
+        "if d.contains(k) {continue;} d.insert(k,3);", "if !d.insert(k,3) {continue;}"),
+    "dictionary-insert-missing/hits": frequent_hits(
+        "if !d.contains(k) {d.insert(k,3);}", "d.get_or_insert(k,3);"),
+    "byte-pushes/pair": ("""
+fn encode(dst: u8[>..]&) {
+    dst.push(121); dst.push(122);
+}
+fn main() {
+    var dst: u8[>..] = [];
+    var total = 0;
+    for i in 1048576 {
+        dst.clear();
+        encode(dst);
+        total += dst.len + dst[0] + dst[1];
+    }
+    print(total);
+}
+""", "dst.push(121); dst.push(122);", "dst.append([121,122]);"),
+    "bounded-fill/spent": spent_fill(65),
+    "bounded-fill/spent-short": spent_fill(9),
+    "bounded-append/partial": partial_append(),
+    "wide-byte-load/remainder": load_word(251),
+    "wide-byte-load/lookup-divide": lookup_word(False),
+    "wide-byte-load/lookup-mask": lookup_word(True),
+    "wide-byte-load/mask": load_word(256),
+    "wide-byte-load/field-mask": load_consumer(False),
+    "wide-byte-load/field-divide": load_consumer(True),
+    "wide-byte-load/view-overlap": load_through_view(1),
+    "wide-byte-load/view-adjacent": load_through_view(5),
+    "reuse-membership/early": early_match(),
+    "reuse-byte-test/early": early_exit(True),
+    "reuse-suffix/too-long": early_exit(False),
     "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
     "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
+    "duplicate-hash/disjoint": ("""
+import std;
+fn pair(data:u8[:], q:u8) -> i64 {
+    let v:const u8[:]=data[2..8194];
+    let a=hash(v);
+    data[1]=q;
+    data[8194]=q;
+    let b=hash(v);
+    return ((a%257) as! i64) + ((b%239) as! i64);
+}
+fn main(){
+    var data:u8[>..]=[];data.resize(8195,97);
+    var total=0;
+    for i in 4096 {
+        data[2]=i as! u8;
+        total+=pair(data,i as! u8);
+        total+=data[1];
+        total+=data[8194];
+    }
+    print(total);
+}
+""", "let b=hash(v);", "let b=a;"),
     "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
     "duplicate-comparison": query("compare(s,t)", "compare(s,t)", "a + b*3", "a"),
     "duplicate-membership": query("contains(s,q)", "contains(s,q)", BOTH, "a"),
@@ -271,11 +475,65 @@ fn main() {
     print(total);
 }
 """, "trim_start(trim(s))", "trim(s)"),
-    "guarded-pop": tail(True, "resize(data.len - 1)", "pop_n(1)"),
-    "resize-zero": tail(False, "resize(0)", "clear()"),
+    "guarded-pop": ("""
+fn release(data: u8[>..]&) {
+    if data.len >= 4 { data.resize(data.len - 1); data.pop(); data.pop(); data.pop(); }
+}
+fn main() {
+    var s: u8[>..] = [];
+    var total = 0;
+    for i in 524288 {
+        s.resize(4,i as! u8);
+        total += s[0];
+        release(s);
+        total += s.len;
+    }
+    print(total);
+}
+""", "resize(data.len - 1); data.pop(); data.pop(); data.pop();", "pop_n(4);"),
+    "guarded-pop/rare": ("""
+fn release(data: u8[>..]&) {
+    if data.len >= 4 { data.pop(); data.pop(); data.pop(); data.pop(); }
+}
+fn main() {
+    var s: u8[>..] = [];
+    var total = 0;
+    for i in 524288 {
+        s.resize((i%32)*4/31,i as! u8);
+        release(s);
+        total += s.len + i;
+    }
+    print(total);
+}
+""", "pop(); data.pop(); data.pop(); data.pop();", "pop_n(4);"),
+    "guarded-pop/single": tail(True, "resize(data.len - 1)", "pop_n(1)"),
+    "resize-zero": ("""
+fn main() {
+    var data: u8[>..] = [];
+    var total = 0;
+    for i in 2097152 {
+        data.clear(); data.resize(0);
+        total += data.len + i;
+    }
+    print(total);
+}
+""", "clear(); data.resize(0);", "clear();"),
+    "resize-zero/fresh": ("""
+fn main() {
+    var total = 0;
+    for i in 2097152 {
+        var a: u8[>..] = [];
+        a.resize(0);
+        total += a.len + i;
+    }
+    print(total);
+}
+""", "resize(0)", "clear()"),
+    "resize-zero/nonempty": tail(False, "resize(0)", "clear()"),
     "shift-right": right_shift(131072, 64, "n * 3"),
     "shift-right/short": right_shift(33, 262144, "31 - n%4"),
-    "shift-right/records": record_shift(3),
+    "shift-right/records": record_shift(2),
+    "shift-right/wide": record_shift(3),
     "counted-pop": ("""
 fn tail(a:u8[>..]&) {
     for k in 4..a.len {a.pop();}
@@ -298,13 +556,11 @@ fn word(b: const u8[:]) -> u32 {
 }
 fn main() {
     var data:u8[>..] = [];
-    data.resize(65539, 13);
+    data.resize(4194307, 13);
     var total:u32 = 0;
-    for k in 64 {
-        for i in 65536 {
-            total ^= word(data[i..]);
-            data[i] = (i+k) as! u8;
-        }
+    for i in 4194304 {
+        total ^= word(data[i..]);
+        data[i] = i as! u8;
     }
     print(total);
 }
@@ -380,7 +636,7 @@ fn main() {
     }
     print(total);
 }
-""", "find(s,t) == 0", "t.len <= s.len && s[..t.len] == t"),
+""", "find(s,t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
     "bounded-fill": ("""
 fn main() {
     var data: u8[..4096] = [];
@@ -464,6 +720,21 @@ fn main() {
 }
 """, "while d.contains(k) { d.remove(k);", "loop { if !d.remove(k) { break; }"),
     "remove-once": ("""
+import std;
+import dictionary;
+fn main() {
+    var d = dictionary<i64,i64>{};
+    var total = 0;
+    for n in 262144 {
+        let k = n % 128;
+        d.insert(k, n);
+        if d.contains(k) { d.remove(k); }
+        total += d.count + n;
+    }
+    print(total, d.count);
+}
+""", "if d.contains(k) { d.remove(k); }", "d.remove(k);"),
+    "remove-once/mixed": ("""
 import std;
 import dictionary;
 fn erase(d: dictionary<i64,i64>&, k: i64) {
@@ -567,10 +838,10 @@ fn main() {
     data[262143] = 2;
     var n = 0;
     for i in 96 {
-        data[0] = (i % 3) as! u8;
+        data[9] = (i % 3) as! u8;
         if check(data,2) { n += i; }
     }
-    print(n,check("",2));
+    print(n,check("abcdef",2));
 }
 """, "let hit = position(s, q) == 0;", "let hit = s.len > 0 && s[0] == q;"),
     "reuse-search-hit": ("""
@@ -673,12 +944,23 @@ fn main() {
 }
 
 
+# Keep measured counterexamples in the same runner. These alternatives
+# are supplied by the test only. The CLI must withhold every one.
+CONTROLS = {
+    "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
+    "wide-byte-load/remainder", "wide-byte-load/view-overlap", "reuse-membership/early",
+    "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",
+    "shift-right/wide", "shift-left/offset-short", "bounded-truncate/single",
+    "remove-once/mixed", "bounded-fill/spent-short",
+}
+
+
 def store_control():
     """Manually compare the excluded order. Both versions must be lint-clean."""
     source, old, new = PAIRS["wide-byte-load"]
-    store = "data[i] = (i+k) as! u8;"
+    store = "data[i] = i as! u8;"
     load = "total ^= word(data[i..]);"
-    gap = "\n            "
+    gap = "\n        "
     assert source.count(load + gap + store) == 1
     return source.replace(load + gap + store, store + gap + load), old, new
 
@@ -690,7 +972,7 @@ def run(args, ok=(0,)):
     return r.stdout, r.stderr
 
 
-def compile_one(path, source, opt, rule, expected=None):
+def compile_one(path, source, opt, rule, expected=None, *, report=None):
     src = path.with_suffix(".goose")
     wasm = path.with_suffix(".wasm")
     elf = path.with_suffix(".elf")
@@ -698,6 +980,16 @@ def compile_one(path, source, opt, rule, expected=None):
     raw, errors = run([TOOL, "lint", "--advice", "--json", src], (0, 1))
     rows = json.loads(raw)
     assert not errors and [r["rule"] for r in rows] == ([rule] if rule else []), rows
+    if report is not None:
+        report["category"] = ("withheld" if not rows else
+                              "cli" if rows[0]["severity"] == "warning" else "manual")
+        if rows:
+            report["evidence"] = rows[0]["evidence"]
+        else:
+            raw, errors = run([TOOL, "lint", "--json", "--explain-skipped", src])
+            skipped = json.loads(raw)
+            assert not errors and all(r["severity"] == "advice" and "fix" not in r for r in skipped)
+            report["skipped"] = [r["evidence"]["skipped"] for r in skipped]
     if rows and rows[0]["severity"] == "warning":
         assert "fix" in rows[0], (rule, "benchmark requires an actual CLI edit")
         change = rows[0]["fix"]
@@ -713,44 +1005,83 @@ def compile_one(path, source, opt, rule, expected=None):
     if WAT:
         wat = run([WAT, "--enable-all", wasm])[0]
         print(path.name, opt, "loop/copy/fill", len(re.findall(rb"\bloop\s+;;", wat)),
-              wat.count(b"memory.copy"), wat.count(b"memory.fill"))
+              wat.count(b"memory.copy"), wat.count(b"memory.fill"), file=sys.stderr)
     return elf
 
 
-def compare(pair):
-    times = [[], []]
+def quartiles(samples):
+    return [round(x, 3) for x in statistics.quantiles(samples, n=4, method="inclusive")]
+
+
+def child_ms():
+    # This harness starts one child at a time. CPU time helps separate
+    # a preemption from work in the child. Both totals include startup.
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (usage.ru_utime + usage.ru_stime) * 1000
+
+
+def paired_stats(rows):
+    changes = [(b/a-1)*100 for a, b in rows]
+    return dict(quartiles_ms=[quartiles(v) for v in zip(*rows)],
+                paired_percent=quartiles(changes), wins=sum(v < 0 for v in changes),
+                original_first_pct=round(statistics.median(changes[::2]), 3),
+                edited_first_pct=round(statistics.median(changes[1::2]), 3),
+                samples_ms=[[round(a, 6), round(b, 6)] for a, b in rows])
+
+
+def compare(pair, report, rounds, machine):
+    samples, cpu = [], []
     wanted = None
-    for i in range(10):
+    for i in range(-3, rounds):
+        row, work = [None, None], [None, None]
         for j in (i % 2, 1 - i % 2):
+            before = child_ms()
             start = time.perf_counter_ns()
             result = run([pair[j]])
-            elapsed = (time.perf_counter_ns() - start) / 1e6
+            row[j] = (time.perf_counter_ns() - start) / 1e6
+            work[j] = child_ms() - before
+            assert work[j] > 0, "increase workload for this clock's resolution"
             if wanted is None:
                 wanted = result
             assert wanted[0] and not wanted[1] and result == wanted, (wanted, result)
-            if i:
-                times[j].append(elapsed)
-    print("stdout", wanted[0].strip(), "median ms (9 alternating pairs, including start)",
-          [round(statistics.median(t), 3) for t in times], flush=True)
+        if i >= 0:
+            samples.append(row)
+            cpu.append(work)
+    report.update(rounds=rounds, stdout=wanted[0].decode().strip(),
+                  cpu=paired_stats(cpu), **paired_stats(samples))
+    if machine:
+        print(json.dumps(report), flush=True)
+    else:
+        print(report["label"], report["category"], report["profile"], "stdout", report["stdout"],
+              "median ms", [v[1] for v in report["quartiles_ms"]],
+              "paired % (Q1, median, Q3)", report["paired_percent"],
+              "faster pairs", report["wins"], "of", rounds,
+              "paired CPU %", report["cpu"]["paired_percent"], flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     rules = {key.partition("/")[0] for key in PAIRS}
     parser.add_argument("workload", nargs="?", choices=sorted(PAIRS.keys() | rules))
+    parser.add_argument("--rounds", type=int, default=9,
+                        help="Alternating pairs per build after three warmup pairs (default 9).")
+    parser.add_argument("--json", action="store_true",
+                        help="One JSON record per workload and build, including elapsed and child CPU times.")
     controls = parser.add_mutually_exclusive_group()
     controls.add_argument("--store-control", action="store_true",
                           help="Measure the excluded write-before-read order for wide-byte-load.")
     controls.add_argument("--record-words", type=int, choices=range(1, 17), metavar="N",
                           help="Measure shift-right on records with 1 to 16 i64 fields.")
-    controls.add_argument("--known-bytes", type=int, choices=range(1, 33), metavar="N",
-                          help="Measure a limited shift-left or a known shift-right of 1 to 32 bytes.")
+    controls.add_argument("--known-bytes", type=int, choices=range(1, 66), metavar="N",
+                          help="Measure a limited shift-left or a known shift-right of 1 to 65 bytes.")
     args = parser.parse_args()
+    if args.rounds < 2:
+        parser.error("--rounds must be at least 2")
     selected = args.workload
     workloads = PAIRS
     excluded = False
     if args.known_bytes and selected == "shift-left":
-        excluded = args.known_bytes < 16
+        excluded = args.known_bytes < 64
         workloads = {
             f"shift-left/{args.known_bytes}/{kind}": limited_shift(args.known_bytes, kind)
             for kind in ("range", "count", "offset")
@@ -760,10 +1091,10 @@ def main():
             parser.error("--record-words requires shift-right" if args.record_words else
                          "--known-bytes requires shift-left or shift-right")
         if args.record_words:
-            excluded = args.record_words > 4
+            excluded = args.record_words > 2
             workloads = {f"shift-right/{args.record_words * 8}-byte-record": record_shift(args.record_words)}
         else:
-            excluded = args.known_bytes < 12
+            excluded = args.known_bytes < 32
             workloads = {
                 f"shift-right/{args.known_bytes}/{kind}/{limit}": known_shift(args.known_bytes, grow, signed)
                 for kind, grow in (("fixed", False), ("growable", True))
@@ -782,11 +1113,14 @@ def main():
                 continue
             assert source.count(old) == 1
             for opt in ("-O0", "-O2"):
-                print(label + (" (manual control)" if excluded else ""), opt, flush=True)
-                expected_rule = None if excluded else rule
+                control = excluded or label in CONTROLS
+                expected_rule = None if control else rule
                 replacement = source.replace(old, new).encode()
-                compare([compile_one(root / "before", source.encode(), opt, expected_rule, replacement),
-                         compile_one(root / "after", replacement, opt, None)])
+                report = dict(label=label, profile=opt)
+                original = compile_one(root / "before", source.encode(), opt, expected_rule,
+                                       replacement, report=report)
+                proposed = compile_one(root / "after", replacement, opt, None)
+                compare([original, proposed], report, args.rounds, args.json)
 
 
 if __name__ == "__main__":

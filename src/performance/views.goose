@@ -1,0 +1,224 @@
+// Identity of a const byte slice. The end -1 is the end of the original
+// parameter, not the end of an arbitrary allocation. No interval from
+// distinct parameters is equated, even if all current callers alias them.
+import performance.facts;
+
+struct PerfView {
+    root: i64 = -1,
+    low: i64 = 0,
+    high: i64 = -1,
+}
+
+fn perf_endpoint(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let n = p.nodes[id];
+    if n.kind != N_INTEGER ||
+        n.type_id != TYPE_I64 ||
+        (n.flags & (F_FROM_END | F_TO_END | F_UNSIGNED | F_SYNTHETIC)) != 0 ||
+        n.integer < 0 ||
+        n.integer > 2147483647 { return -1; }
+    return n.integer;
+}
+
+// A conversion to a const slice copies the checked descriptor. Keep the
+// immutable binding as a distinct snapshot: never equate two snapshots
+// of a writable parameter just because they have the same spelling.
+fn perf_snapshot(p: const Program&, id: i64, owner: i64) -> bool {
+    if id < 0 { return false; }
+    let n = p.nodes[id];
+    if n.type_id < 0 ||
+        (n.flags & (F_CHECKED | F_REACHABLE | F_FROM_END |
+            F_TO_END | F_INCLUSIVE | F_REFERENCE | F_LINEAR_MOVE | F_DISPATCH |
+            F_SYNTHETIC | F_REUSABLE)) != (F_CHECKED | F_REACHABLE) { return false; }
+    var base = id;
+    if n.kind == N_SLICE {
+        if n.left < 0 ||
+            n.right >= 0 &&
+            perf_endpoint(p, n.right) < 0 ||
+            n.third >= 0 &&
+            perf_endpoint(p, n.third) < 0 { return false; }
+        base = n.left;
+    }
+    let index = perf_receiver(p, base);
+    if index < 0 { return false; }
+    let ty = p.types[index];
+    if ty.element != TYPE_U8 ||
+        ty.storage != 0 ||
+        ty.holds_linear ||
+        (ty.flags & ~TF_CONST) != 0 { return false; }
+    if ty.kind == TY_SLICE {
+        // A const parameter's interval is normalized by perf_view.
+        if ty.flags != 0 || ty.length_storage >= 0 { return false; }
+    } else if ty.kind != TY_ARRAY ||
+        ty.length_storage >= 0 &&
+        (ty.array_kind != A_LIMITED || ty.length_explicit) {
+        return false;
+    }
+    // A snapshot of a checked array (including a raw record field)
+    // has its own identity. Do not equate it with a later conversion
+    // of that array: a resize could have changed the descriptor.
+    var cursor = perf_unwrap(p, base);
+    for _i in 8 {
+        if cursor < 0 { return false; }
+        let arg = p.nodes[cursor];
+        if (arg.flags & (F_DISPATCH | F_LINEAR_MOVE | F_REUSABLE | F_SYNTHETIC)) != 0 {
+            return false;
+        }
+        if arg.kind == N_MEMBER &&
+            arg.symbol >= 0 &&
+            p.nodes[arg.symbol].kind == N_FIELD &&
+            (p.nodes[arg.symbol].flags & (F_REFERENCE | F_PAD | F_REUSABLE)) == 0 {
+            cursor = perf_unwrap(p, arg.left);
+            continue;
+        }
+        if arg.kind != N_NAME || arg.symbol < 0 { return false; }
+        let s = p.symbols[arg.symbol];
+        return s.owner == owner &&
+            s.node >= 0 &&
+            s.type_id == arg.type_id &&
+            (s.flags == S_PARAMETER ||
+                (s.flags & ~S_MUTABLE) == 0 &&
+                p.nodes[s.node].kind == N_VARIABLE);
+    }
+    return false;
+}
+
+// Follow *values*, not textual names. Compose each checked half-open
+// interval with its parent. All declarations and their bounds checks stay
+// in place, including the ones that could trap before the second query.
+fn perf_view(p: const Program&, id: i64, owner: i64) -> PerfView {
+    let none = PerfView {};
+    var r = PerfView {};
+    var cursor = id;
+    for _i in 24 {
+        if cursor < 0 { return none; }
+        let n = p.nodes[cursor];
+        if n.type_id < 0 ||
+            (n.flags & (F_CHECKED | F_REACHABLE | F_FROM_END | F_TO_END | F_INCLUSIVE |
+                F_REFERENCE | F_LINEAR_MOVE | F_DISPATCH | F_SYNTHETIC | F_REUSABLE)) !=
+            (F_CHECKED | F_REACHABLE) { return none; }
+        let ty = p.types[n.type_id];
+        if ty.kind != TY_SLICE ||
+            ty.flags != TF_CONST ||
+            ty.element != TYPE_U8 ||
+            ty.storage != 0 ||
+            ty.holds_linear ||
+            ty.length_storage >= 0 { return none; }
+        if n.kind == N_NAME && n.symbol >= 0 {
+            let s = p.symbols[n.symbol];
+            if s.owner != owner || s.type_id != n.type_id || s.node < 0 { return none; }
+            if s.flags == S_PARAMETER {
+                r.root = n.symbol;
+                return r;
+            }
+            let d = p.nodes[s.node];
+            if s.flags != 0 ||
+                d.kind != N_VARIABLE ||
+                d.symbol != n.symbol ||
+                (d.flags & (F_VAR | F_CONST | F_MULTI | F_SYNTHETIC | F_REFERENCE |
+                    F_REUSABLE | F_LINEAR_MOVE | F_DISPATCH)) != 0 ||
+                d.first >= 0 ||
+                d.right < 0 ||
+                p.nodes[d.right].next >= 0 { return none; }
+            if perf_snapshot(p, d.right, owner) {
+                r.root = n.symbol;
+                return r;
+            }
+            if p.nodes[d.right].type_id != n.type_id { return none; }
+            cursor = d.right;
+            continue;
+        }
+        if n.kind != N_SLICE || n.left < 0 || p.nodes[n.left].type_id != n.type_id { return none; }
+        let low = if n.right < 0 { 0 } else { perf_endpoint(p, n.right) };
+        if low < 0 || r.low > 2147483647 - low || r.high > 2147483647 - low { return none; }
+        var high = -1;
+        if n.third >= 0 {
+            if perf_builtin(p, n.third, 21) {
+                if p.nodes[n.left].kind != N_NAME ||
+                    !perf_same_place(p, n.left, p.nodes[n.third].first) { return none; }
+            } else {
+                high = perf_endpoint(p, n.third);
+                if high < low || r.low > high - low || r.high > high - low { return none; }
+            }
+        }
+        r.low += low;
+        r.high = if r.high < 0 { high } else { low + r.high };
+        cursor = n.left;
+    }
+    return none;
+}
+
+fn perf_same_input(p: const Program&, left: i64, right: i64) -> bool {
+    if left < 0 || right < 0 { return false; }
+    let a = p.nodes[left];
+    let b = p.nodes[right];
+    if a.symbol < 0 || b.symbol < 0 || a.type_id != b.type_id { return false; }
+    if a.symbol == b.symbol { return true; }
+    let owner = p.symbols[a.symbol].owner;
+    let x = perf_view(p, left, owner);
+    let y = perf_view(p, right, owner);
+    return x.root >= 0 && x.root == y.root && x.low == y.low && x.high == y.high;
+}
+
+// Only an inert index can enter the gap. Resolution below must still
+// prove its complete interval without relying on current caller values.
+fn perf_plain_index(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    if perf_endpoint(p, id) >= 0 { return true; }
+    let n = p.nodes[id];
+    let mask = F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_FROM_END |
+        F_TO_END | F_LINEAR_MOVE | F_REFERENCE | F_UNSIGNED;
+    if n.type_id != TYPE_I64 || (n.flags & mask) != F_CHECKED { return false; }
+    var name = id;
+    if n.kind == N_BINARY && n.integer == T_PLUS && perf_endpoint(p, n.right) >= 0 {
+        name = n.left;
+    }
+    if name < 0 { return false; }
+    let v = p.nodes[name];
+    return v.kind == N_NAME &&
+        v.type_id == TYPE_I64 &&
+        v.symbol >= 0 &&
+        p.symbols[v.symbol].flags == 0 &&
+        (v.flags & mask) == F_CHECKED;
+}
+
+// Keep a single statement slot in the binding window for a plain byte
+// assignment. Its allocation and byte range must still be checked in
+// perf_gap_clear before any diagnosis or replacement is permitted.
+fn perf_plain_store(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    let n = p.nodes[id];
+    let mask = F_CHECKED | F_REACHABLE | F_FROM_END | F_TO_END | F_REFERENCE |
+        F_LINEAR_MOVE | F_DISPATCH | F_SYNTHETIC | F_REUSABLE;
+    let ok = F_CHECKED | F_REACHABLE;
+    if n.kind != N_ASSIGN ||
+        n.integer != T_ASSIGN ||
+        (n.flags & mask) != ok ||
+        n.left < 0 ||
+        n.right < 0 ||
+        p.nodes[n.right].next >= 0 ||
+        p.nodes[n.right].type_id != TYPE_U8 ||
+        !perf_scalar(p, n.right) { return false; }
+    let dst = p.nodes[n.left];
+    if dst.kind != N_INDEX ||
+        dst.type_id != TYPE_U8 ||
+        dst.left < 0 ||
+        dst.right < 0 ||
+        (dst.flags & mask) != ok ||
+        !perf_plain_index(p, dst.right) { return false; }
+    let place = perf_unwrap(p, dst.left);
+    if place < 0 { return false; }
+    let base = p.nodes[place];
+    let index = perf_receiver(p, place);
+    if index < 0 || base.symbol < 0 || (base.flags & mask) != ok || !perf_place(p, dst.left) {
+        return false;
+    }
+    let ty = p.types[index];
+    return (ty.kind == TY_ARRAY ||
+        ty.kind == TY_SLICE &&
+        base.kind == N_NAME &&
+        (p.symbols[base.symbol].flags & S_MUTABLE) == 0) &&
+        ty.element == TYPE_U8 &&
+        ty.flags == 0 &&
+        ty.storage == 0;
+}

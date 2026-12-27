@@ -21,8 +21,8 @@ fn run(input: u8[16], n: i64) {
         c.push(x);
     }
     print(c.len, c);
-    c.pop_n(8);
-    for i in 8 {
+    c.pop_n(16);
+    for i in 16 {
         c.push(0);
     }
     print(c.len, c);
