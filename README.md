@@ -251,7 +251,7 @@ can go unseen.
   Seeks resume from the nearest eligible checkpoint or from the beginning.
   Full replay always starts fresh and checks ordered events, stops, locals,
   termination, globals and guest memory. See the
-  [runtime format and limits](https://github.com/mewhhaha/wtime/blob/f634d3899ebb3f01a8995cbdf0bf3c5bf0453c65/docs/worker-replay.md).
+  [runtime format and limits](https://github.com/mewhhaha/wtime/blob/c118bd549944847a07dacbefd1b75d8fac87faef/docs/worker-replay.md).
 
 ### Automation and measurements
 
