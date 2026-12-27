@@ -370,7 +370,11 @@ resolve to array member builtins, which have priority over same-named functions 
   changing scalar, scalar references and compound updates other than
   integer addition or subtraction (`scalar-feedback`). The independent
   increment `total += i % 128` passes this check. The recurrence
-  `total += total % 128` fails it. Inspect `evidence.blocker`
+  `total += total % 128` fails it. Also decline when the iteration assigns
+  to multiple scalar bindings (`multiple-destinations`). Keeping several
+  independent accumulators live has reversed the measured gain. Count
+  distinct targets within each traced iteration. Repeated increments of
+  a single counter still qualify. Inspect `evidence.blocker`
   for the relevant expression, write, call or loop. These checks descend
   into direct helper calls on the same path.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and

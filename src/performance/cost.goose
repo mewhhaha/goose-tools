@@ -829,6 +829,9 @@ fn perf_refill_path(
                 audit.competing_work = scan.competing_work;
             }
             if audit.feedback < 0 { audit.feedback = scan.feedback; }
+            if audit.another_destination < 0 {
+                audit.another_destination = scan.another_destination;
+            }
             if scan.competing > audit.competing {
                 audit.competing = scan.competing;
                 audit.other_blocker = scan.other_blocker;
@@ -937,6 +940,12 @@ fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 row.evidence.skipped = "scalar-feedback";
                 row.evidence.blocker = audit.feedback;
                 row.detail = "No edit. A scalar update or read may feed the next operation. Removing a reset lost time even when the dependency used only a mask and addition.";
+                return false;
+            }
+            if audit.another_destination >= 0 {
+                row.evidence.skipped = "multiple-destinations";
+                row.evidence.blocker = audit.another_destination;
+                row.detail = "No edit. This iteration writes several scalar bindings. Removing a reset has lost time with independent accumulators even when the buffer stays empty.";
                 return false;
             }
             return true;

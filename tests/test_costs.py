@@ -502,6 +502,37 @@ fn main(){
                         self.assertEqual(src[slice(*span(src.encode(),point["range"]))],token)
                         self.assertEqual(e["maximum"],0)
 
+    def test_reset_destinations(self):
+        for label, work, blocker in [
+            ("one", "a+=i;", ""),
+            ("twice", "a+=i;a-=i;", ""),
+            ("locals", "let x=i&31;let y=i&7;a+=x+y;", ""),
+            ("two", "a+=i;b+=i;", "b"),
+            ("subtract", "a+=i;b-=i;", "b"),
+            ("written", "b=i;a=i;", "a"),
+            ("opaque", "a+=i;b+=i;c+=i;d+=i;", "b"),
+            ("inactive", "if false{b+=i;}a+=i;", ""),
+            ("active", "a+=i;if true{d+=i;}", "d"),
+        ]:
+            for reset in ("data.clear();data.resize(0);", "release(data);"):
+                for before in (False, True):
+                    with self.subTest(case=label, reset=reset, before=before):
+                        body = work+reset if before else reset+work
+                        src = """fn release(z:u8[>..]&){z.clear();z.resize(0);}
+fn main(){
+ var data:u8[>..]=[];
+ var a=3;var b=4;var c=5;var d=6;
+ for i in 4096{BODY}
+ print(a,b,c,d,data.len);
+}""".replace("BODY",body)
+                        row = self.verify(src,"resize-zero",not blocker,
+                                          "multiple-destinations" if blocker else "")
+                        if blocker:
+                            evidence = row["evidence"]
+                            point = evidence["blocker"]
+                            self.assertEqual(src[slice(*span(src.encode(),point["range"]))],blocker)
+                            self.assertEqual(evidence["maximum"],0)
+
     def test_reset_payload(self):
         for label, work, amount in [
             ("length", "total+=a.len;", 0),

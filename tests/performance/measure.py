@@ -753,6 +753,27 @@ fn main() {
     print(total);
 }
 """, "clear(); data.resize(0);", "clear();"),
+    "resize-zero/independent": ("""
+fn main() {
+    var data: u8[>..] = [];
+    var a = 3; var b = 4; var c = 5; var d = 6;
+    var e = 7; var f = 8; var g = 9; var h = 10;
+    var total = 7;
+    for it in 1048576 {
+        data.clear(); data.resize(0);
+        a += it*13 + data.len;
+        b += it*15 + data.len;
+        c += it*17 + data.len;
+        d += it*19 + data.len;
+        e += it*21 + data.len;
+        f += it*23 + data.len;
+        g += it*25 + data.len;
+        h += it*27 + data.len;
+        total += it + data.len;
+    }
+    print(total, a, b, c, d, e, f, g, h);
+}
+""", "clear(); data.resize(0);", "clear();"),
     "resize-zero/feedback": ("""
 fn main() {
     var data: u8[>..] = [];
@@ -1375,7 +1396,7 @@ fn main() {
 CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
-    "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional",
+    "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
     "duplicate-reduction/short-min", "duplicate-scan/early-store",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice",
