@@ -137,6 +137,7 @@ fn main(){var a:u8[>..]=[];a.resize(32,0);var b:u8[>..]=[];b.resize(32,1); BODY 
     base = """struct Hold{view:const u8[:]}
 fn fill(out:u8[>..]&,n:i64){for i in n{out.push(42);}}
 fn consume(x:const u8[:]){print(x.len);}
+fn tail(x:const u8[:])->const u8[:]{return x[1..];}
 fn step(out:u8[>..]&)->i64 {fill(out,24);return 123;}
 fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
 BODY print(a.len);}"""
@@ -155,6 +156,11 @@ BODY print(a.len);}"""
         ("defer-same", "let v=a[..];defer {print(v.len);}fill(a,24);", False, False),
         ("closure", "let v=a[..];fn p(){print(v);}fill(a,24);p();", False, False),
         ("held", "let v=a[..];let h=Hold{v};fill(a,24);print(h.view.len);", False, False),
+        ("record", "let v=a[..];let h=Hold{v};print(h.view.len);fill(a,24);", True, True),
+        ("returned", "let v=a[..];let w=tail(v);print(w.len);fill(a,24);", True, True),
+        ("return-live", "let v=a[..];let w=tail(v);fill(a,24);print(w);", False, False),
+        ("record-return", "let v=a[..];let h=Hold{tail(v)};print(h.view);fill(a,24);", True, True),
+        ("record-after", "let v=a[..];let h=Hold{tail(v)};fill(a,24);print(h.view);", False, False),
         ("subref", "let v=a[..];let q=&v[0];fill(a,24);print(q);", False, False),
         ("element", "let q=&a[0];print(q);fill(a,24);", True, True),
         ("same-statement", "let v=a[..];print(v,step(a));", False, False),
@@ -1262,6 +1268,27 @@ fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
             ("repeated-choice", "for j in 3{if a[1]==3{STEP}else{print(v);}}", False),
             ("loop-condition", "for j in 3{if v.len>0{STEP}}", False),
             ("callee-returns", "let w=view(v);STEP print(w);", False),
+            ("returned", "let w=view(v);see(w);STEP", True),
+            ("turned", "let w=sub(v);print(w.len);STEP", True),
+            ("chain-calls", "let w=sub(view(v));see(w);STEP", True),
+            ("inline-call", "see(view(v));STEP", True),
+            ("inline-print", "print(sub(v).len);STEP", True),
+            ("returned-loop", "let w=view(v);for i in 2{see(w);STEP}", False),
+            ("returned-defer", "let w=view(v);defer{see(w);}STEP", False),
+            ("callee-extra", "let w=trace(v);print(w);STEP", False),
+            ("callee-alters", "let w=change(v);print(w);STEP", False),
+            ("field", "let h=H{v};print(h.s.len);STEP", True),
+            ("field-defer", "let h=H{v};defer{print(h.s.len);}STEP", False),
+            ("field-escape", "let h=H{v};let w=h.s;STEP print(w.len);", False),
+            ("field-copy", "let h=H{v};let w=h.s;print(w.len);STEP", True),
+            ("record-through", "let h=H{v};let r=R{h};print(r.h.s.len);STEP", True),
+            ("record-copy", "let h=H{v};let r=h;print(r.s.len);STEP", True),
+            ("nested-record", "let r=R{H{v}};print(r.h.s.len);STEP", True),
+            ("nested-later", "let r=R{H{v}};STEP print(r.h.s.len);", False),
+            ("returned-record", "let h=H{sub(v)};print(h.s);STEP", True),
+            ("returned-record-late", "let h=H{sub(v)};STEP print(h.s);", False),
+            ("array", "let c:H[2]=[H{v},H{v}];print(c[1].s.len);STEP", True),
+            ("array-late", "let c:H[2]=[H{v},H{v}];STEP print(c[1].s.len);", False),
             ("callback", "fn read(){print(v);}read();STEP", False),
             ("deferred", "if a[1]==3{defer{see(v);}STEP}", False),
             ("caller-alias", "let w=v;print(v);STEP print(w);", False),
@@ -1286,6 +1313,11 @@ fn pass(s:const u8[:]){see(s);}
 fn first(s:const u8[:])->u8{return s[0];}
 fn size(s:const u8[:])->i64{return s.len;}
 fn view(s:const u8[:])->const u8[:]{return s;}
+fn sub(s:const u8[:])->const u8[:]{return s[1..];}
+fn trace(s:const u8[:])->const u8[:]{print(s.len);return s;}
+fn change(s:u8[:])->const u8[:]{s[0]=7;return s;}
+struct H{s:const u8[:]}
+struct R{h:H}
 fn update(s:u8[:]){s[0]=4;}
 fn delayed(s:const u8[:]){defer{print(s.len);}}
 fn main(){

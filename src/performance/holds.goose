@@ -1,7 +1,7 @@
 // The lifetime checker keeps values that have already been evaluated
 // across a later call (life_hold and life_shrink). These can have no
 // named binding, e.g. take(a[..], grow(a)) or a[0] = grow(a).
-import performance.origin;
+import performance.transfers;
 
 recursive fn perf_temporary_loan(
     p: const Program&,
@@ -174,12 +174,6 @@ fn perf_observed_projection(
     return false;
 }
 
-fn perf_fixed_holder(ty: const Type&) -> bool {
-    return ty.storage == 0 &&
-        !ty.holds_linear &&
-        (ty.kind == TY_STRUCT || ty.kind == TY_ARRAY && ty.array_kind == A_FIXED);
-}
-
 // A shared block or branch must run at most once per binding. Even
 // if a read precedes growth in one iteration, the next iteration can
 // read through the same view. A fresh binding inside the loop is fine.
@@ -262,25 +256,10 @@ recursive fn perf_consuming_call(
     let call = p.nodes[id];
     let ret = call.type_id;
     if ret != TYPE_VOID && (ret < TYPE_BOOL || ret > TYPE_F64) { return false; }
-    let formal = perf_value_formal(p, id, arg, fuel);
-    if formal < 0 || x.changed[formal] { return false; }
-    let s = p.symbols[formal];
-    if s.flags != S_PARAMETER ||
-        s.owner < 0 ||
-        s.type_id < 0 ||
-        s.owner >= scopes.effects.len ||
-        scopes.effects[s.owner] { return false; }
-    let fn_node = p.nodes[s.owner];
-    let ty = p.types[s.type_id];
-    if ty.kind != TY_SLICE ||
-        ty.flags != TF_CONST ||
-        ty.element < TYPE_BOOL ||
-        ty.element > TYPE_F64 ||
-        ty.storage != 0 ||
-        ty.length_storage >= 0 ||
-        (fn_node.flags & (F_NONLOCAL | F_THREAD | F_SYNTHETIC | F_DIVERGES)) != 0 {
-        return false;
-    }
+    let formal = perf_const_slice_formal(p, scopes, x, id, arg, fuel);
+    if formal < 0 { return false; }
+    let fn_node = p.nodes[p.symbols[formal].owner];
+    let ty = p.types[p.symbols[formal].type_id];
     var edge = x.first_read[formal];
     while edge >= 0 && fuel > 0 {
         fuel--;
@@ -305,52 +284,6 @@ recursive fn perf_consuming_call(
         if !perf_consuming_call(p, scopes, x, use, depth - 1, fuel) { return false; }
     }
     return fuel > 0;
-}
-
-// A copied view can outlive its original name. Follow only a plain
-// local binding, subview or element address, then check its uses too.
-fn perf_local_transfer(p: const Program&, x: const PerfContext&, id: i64) -> i64 {
-    var at = id;
-    var up = x.links[at].parent;
-    if up < 0 { return -1; }
-    let n = p.nodes[up];
-    var expected = TY_SLICE;
-    if n.kind == N_INDEX &&
-        n.left == at &&
-        n.type_id >= TYPE_BOOL &&
-        n.type_id <= TYPE_F64 &&
-        (n.flags & (F_CHECKED | F_DISPATCH | F_LINEAR_MOVE)) == F_CHECKED {
-        let address = x.links[up].parent;
-        if address < 0 { return -1; }
-        let borrow = p.nodes[address];
-        if borrow.kind != N_UNARY ||
-            borrow.integer != T_BITAND ||
-            borrow.left != up ||
-            (borrow.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) != F_CHECKED {
-            return -1;
-        }
-        at = address;
-        up = x.links[at].parent;
-        expected = TY_REF;
-    } else if n.kind == N_SLICE &&
-        n.left == at &&
-        (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE)) == F_CHECKED {
-        at = up;
-        up = x.links[at].parent;
-    }
-    if up < 0 { return -1; }
-    let decl = p.nodes[up];
-    if decl.kind != N_VARIABLE ||
-        decl.first >= 0 ||
-        decl.right != at ||
-        p.nodes[at].next >= 0 ||
-        decl.symbol < 0 ||
-        decl.type_id < 0 ||
-        p.types[decl.type_id].kind != expected ||
-        p.symbols[decl.symbol].flags != 0 ||
-        (decl.flags & (F_CHECKED | F_MULTI | F_SYNTHETIC | F_REUSABLE |
-            F_LINEAR_MOVE | F_REFERENCE)) != F_CHECKED { return -1; }
-    return decl.symbol;
 }
 
 recursive fn perf_ended(
@@ -406,7 +339,6 @@ recursive fn perf_ended(
         let id = x.reads[edge].id;
         if !perf_completed_use(p, x, id, site, container_id, fuel) { return false; }
         if !perf_observed_projection(p, x, id, fuel) {
-            if !simple { return false; }
             let up = x.links[id].parent;
             if up < 0 { return false; }
             if ty.kind == TY_REF &&
@@ -415,9 +347,12 @@ recursive fn perf_ended(
                 edge = x.reads[edge].next;
                 continue;
             }
-            if ty.kind != TY_SLICE { return false; }
-            if !perf_consuming_call(p, scopes, x, id, depth - 1, fuel) {
-                let other = perf_local_transfer(p, x, id);
+            if ty.kind != TY_SLICE && !holder { return false; }
+            let at = perf_transferred_value(p, scopes, x, id, depth - 1, fuel);
+            if at < 0 { return false; }
+            if !(at != id && perf_observed_projection(p, x, at, fuel)) &&
+                !perf_consuming_call(p, scopes, x, at, depth - 1, fuel) {
+                let other = perf_local_transfer(p, x, at);
                 if other < 0 ||
                     !perf_ended(p, scopes, x, other, site, depth - 1, fuel) { return false; }
             }

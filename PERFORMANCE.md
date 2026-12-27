@@ -457,8 +457,16 @@ Follow an immutable local copy, subview or element address to its own last use.
 For a by-value `const` slice argument to a direct helper, check the formal,
 the mutation summary and every read along the call path. Require a scalar or
 void result and only supported observations, such as a length, element read or
-print. Returning a view, capturing it, or passing it through an opaque call
-blocks this proof.
+print. Capturing the argument or passing it through an opaque call blocks the proof.
+
+Returning a view **transfers** the loan. Follow a direct helper with one
+`const` slice parameter when the entire body returns that parameter, a literal
+subview, or the result of another such helper. Trace the result through
+local records, fixed arrays and read-only projections. Demand an immutable
+binding with checker provenance for each aggregate. For example, after
+`let w = tail(v);` and `let h = Hold{w};`, the last use of `h.part`
+matters even when `v` and `w` never appear again. A deferred read,
+field write, unsupported helper, or possible later use blocks the edit.
 
 A local `var` slice that was never rebound or exposed can also have a last use.
 For a live mutable slice of plain scalar elements, check its initial storage and
