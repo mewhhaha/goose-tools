@@ -61,11 +61,9 @@ struct PerfChoice {
 // through the storage or return edge to its downstream consumers.
 fn perf_control_uses(
     p: const Program&,
-    x: const PerfContext&,
     v: PerfUse,
     n: Node,
-    pending: PerfUse[>..]&,
-    fuel: i64&
+    pending: PerfUse[>..]&
 ) -> PerfChoice {
     var choice = PerfChoice { known: true };
     var first = -1;
@@ -92,7 +90,7 @@ fn perf_control_uses(
                     return PerfChoice { known: true };
                 }
             }
-            if !perf_written_uses(p, x, v, id, pending, fuel) { return PerfChoice {}; }
+            pending.push(perf_use(v, id));
         } else if s.kind == N_RETURN {
             if s.first < 0 || p.nodes[s.first].next >= 0 { return PerfChoice {}; }
             let other = if first >= 0 { first } else if n.third < 0 { n.next } else { -1 };
@@ -178,7 +176,8 @@ fn perf_consumer_cost(
         }
         if duplicate { continue; }
         seen.push(v);
-        let up = x.links[at].parent;
+        // A selected assignment is itself the next store to follow.
+        let up = if p.nodes[at].kind == N_ASSIGN { at } else { x.links[at].parent };
         if up < 0 { return unknown; }
         let n = p.nodes[up];
         let k = n.kind;
@@ -246,7 +245,7 @@ fn perf_consumer_cost(
         }
         if k == N_IF {
             let before = pending.len;
-            let choice = perf_control_uses(p, x, v, n, pending, fuel);
+            let choice = perf_control_uses(p, v, n, pending);
             if !choice.known { return unknown; }
             if choice.visible && v.witness { observed = true; }
             if !choice.visible && pending.len == before { return "unused-result"; }
@@ -292,22 +291,4 @@ fn perf_consumer_cost(
     }
     if fuel <= 0 { return "analysis-limit"; }
     return if observed { "" } else { "unused-result" };
-}
-
-fn perf_load_cost(
-    p: const Program&,
-    scopes: const Scopes&,
-    x: const PerfContext&,
-    row: LintRow&
-) -> bool {
-    if !perf_read_cost(p, x, row) { return false; }
-    let skip = perf_consumer_cost(p, scopes, x, row.expression, row.evidence.blocker);
-    if skip.len == 0 { return true; }
-    row.evidence.skipped = skip;
-    row.detail = if skip == "division-chain" {
-        "No edit. The loaded word can feed a divide or remainder. Fewer loads do not establish lower cost along this path."
-    } else {
-        "No edit. The analysis could not establish how the assembled word reaches a live scalar use."
-    };
-    return false;
 }

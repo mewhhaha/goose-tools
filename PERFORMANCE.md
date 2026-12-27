@@ -647,6 +647,15 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   field or a different constant cell is irrelevant. An earlier read can only establish a
   use across iterations of a supported loop when the slot outlives the loop. Unknown
   aliases can veto a change but cannot justify a live use.
+- For a write through a reference to a record or fixed array, bind the formal
+  to the actual storage at each direct call. Follow intermediate helpers.
+  A read in the callee can establish demand there. Otherwise require a read
+  of that slot on **every** traced invocation. For example, after
+  `decode(input, left); decode(input, right); print(left.size);` a write
+  to `right.size` lacks a witness. Reading `right.flags` does not help.
+  Neither an overwritten slot nor two possibly aliased arguments establish
+  demand. A helper reached only through literal dead arms can be excluded
+  when its full caller chain is closed. Query results use the same test.
 - The division check recognizes the pinned backend's reductions, including unsigned
   division by a positive literal power of two. Narrow integers also need this check.
   It withholds the edit on an unresolved

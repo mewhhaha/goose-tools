@@ -74,6 +74,39 @@ fn perf_dead_arm(p: const Program&, x: const PerfContext&, site: i64) -> bool {
     return false;
 }
 
+// A call in a helper whose only invocations are in literal dead arms
+// cannot witness a store or introduce a competing use. Unknown roots,
+// escaped functions and exhausted budgets never count as dead.
+recursive fn perf_dead_caller(
+    p: const Program&,
+    x: const PerfContext&,
+    site: i64,
+    depth: i64,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || fuel <= 0 || site < 0 { return false; }
+    if perf_dead_arm(p, x, site) { return true; }
+    var at = site;
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        at = x.links[at].parent;
+        if at < 0 { return false; }
+        let k = p.nodes[at].kind;
+        if k == N_FUNCTION_VALUE { return false; }
+        if k != N_FUNCTION { continue; }
+        let edge = perf_incoming(p, x, at);
+        if edge < 0 { return false; }
+        var caller = edge;
+        while caller >= 0 && fuel > 0 {
+            fuel--;
+            if !perf_dead_caller(p, x, x.callers[caller].id, depth - 1, fuel) { return false; }
+            caller = x.callers[caller].next;
+        }
+        return fuel > 0;
+    }
+    return false;
+}
+
 // Removing a reset saves very little. While walking the checked
 // iteration, record control flow and competing costs even when they
 // cannot affect the receiver. Keep visiting to establish write bounds.
@@ -457,7 +490,7 @@ recursive fn perf_read_paths(
         var followed = false;
         while edge >= 0 {
             let call = x.callers[edge].id;
-            if !perf_dead_arm(p, x, call) {
+            if !perf_dead_caller(p, x, call, path.calls.len - path.count, audit.fuel) {
                 let outer = perf_prepend(path, call);
                 if !perf_read_paths(p, x, outer, row, audit) { return false; }
                 followed = true;

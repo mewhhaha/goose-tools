@@ -1646,6 +1646,81 @@ fn main(){var s:u8[>..]=[];s.resize(12,97);var t:u8[>..]=[];t.resize(3,98);"""
                 if reason == "possible-overlap":
                     self.assertIn("blocker", row["evidence"])
 
+    def test_returned_storage_escapes(self):
+        for tag, stmt, why in [
+            ("distinct", "send(b,v,w);print(v.x);", ""),
+            ("same-actual", "send(b,v,v);print(v.x);", None),
+            ("same-borrow", "send(b,&v,&v);print(v.x);", None),
+            ("alias", "let alias=&v;send(b,v,alias);print(v.x);", None),
+            ("other-cell", "send(b,v,w);print(w.x);", "unused-result"),
+            ("unknown-writer", "send(b,v,w);touch(v);print(v.x);", None),
+            ("copy-from-other", "send(b,v,w);v=w;print(v.x);", None),
+            ("unused-call", "send(b,v,w);if false{send(b,w,w);}print(v.x);", ""),
+        ]:
+            with self.subTest(case=tag):
+                src = """import std;
+struct Pair{x:i64,y:i64}
+fn touch(p:Pair&){p.x=3;}
+fn write(b:const u8[:],p:Pair&,o:Pair&,q:u8){
+ let a=position(b,q);let c=position(b,q);
+ p.x=a+c;o.x=42;
+}
+fn send(b:const u8[:],p:Pair&,o:Pair&){write(b,p,o,97);}
+fn main(){
+ let b="aaaaabaa";var v=Pair{1,2};var w=Pair{3,4};
+ USE
+}""".replace("USE",stmt)
+                self.verify(src,"duplicate-scan",why=="",why)
+
+    def test_returned_storage_demand(self):
+        for kind, storage, create, set_at, other in [
+            ("field","Pair","Pair{1,2}",".x",".y"),
+            ("cell","i64[2]","[1,2]","[0]","[1]"),
+        ]:
+            for tag, use, why in [
+                ("both", "send(b,v);relay(b,w);print(v.X,w.X);", ""),
+                ("second", "send(b,v);send(b,w);print(w.X);", "unused-result"),
+                ("first", "send(b,v);send(b,w);print(v.X);", "unused-result"),
+                ("chain", "send(b,v);relay(b,w);print(v.X);", "unused-result"),
+                ("ignored", "send(b,v);relay(b,w);print(v.X);let z=w.X;", "unused-result"),
+                ("before", "send(b,v);print(w.X);relay(b,w);print(v.X);", "unused-result"),
+                ("unrelated", "send(b,v);relay(b,w);print(v.X,w.Y);", "unused-result"),
+                ("second-expensive", "send(b,v);relay(b,w);print(v.X,w.X%251);", "division-chain"),
+                ("other-expensive", "send(b,v);relay(b,w);print(v.X,w.Y%251,w.X);", ""),
+                ("dead", "send(b,v);if false{relay(b,w);}print(v.X);", ""),
+                ("overwrite", "send(b,v);relay(b,w);w.X=1;print(v.X,w.X);", None),
+                ("same", "send(b,v);send(b,v);print(v.X);", None),
+            ]:
+                for mode in ("word", "scan", "choice"):
+                    with self.subTest(kind=kind,case=tag,mode=mode):
+                        head = ""
+                        rule = "wide-byte-load" if mode=="word" else "duplicate-scan"
+                        if mode=="word":
+                            head = ("fn word(b:const u8[:])->i64{if b.len<4{return 0;}"
+                                    "return b[0]+(b[1] as i64)*256+(b[2] as i64)*65536+(b[3] as i64)*16777216;}")
+                            body = "p.X=word(b);"
+                        else:
+                            body = "let a=position(b,q);let c=position(b,q);"
+                            body += "p.X=a+c;" if mode=="scan" else "if a==0||c<0{p.X=5;}"
+                        src = """import std;
+struct Pair{x:i64,y:i64}
+HEAD
+fn write(b:const u8[:],p:TYPE&,q:u8){BODY}
+fn send(b:const u8[:],p:TYPE&){write(b,p,97);}
+fn relay(b:const u8[:],p:TYPE&){send(b,p);}
+fn main(){
+ let b="aaaaabaa";
+ var v:TYPE=VALUE;
+ var w:TYPE=VALUE;
+ USE
+}""".replace("HEAD",head).replace("TYPE",storage).replace("BODY",body)
+                        src = src.replace("USE",use).replace("VALUE",create)
+                        src = src.replace(".X",set_at).replace(".Y",other)
+                        row = self.verify(src,rule,why=="",why)
+                        if why=="unused-result":
+                            point = row["evidence"]["blocker"]["range"]
+                            self.assertIn(src[slice(*span(src.encode(),point))],("send","relay"))
+
     def test_controlled_assignments(self):
         for label, pick, result, why in [
             ("store", "var v=n;if ok{v=n+7;}", "v%128", ""),

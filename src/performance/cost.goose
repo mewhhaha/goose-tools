@@ -259,6 +259,114 @@ fn perf_needs_context(rule: const u8[:]) -> bool {
         rule == "remove-loop";
 }
 
+// Scratch is shared by the demand walk. A recursive step owns just
+// the suffix it appended. Restore it before exploring the next path.
+recursive fn perf_any_observed(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    start: i64,
+    depth: i64,
+    fuel: i64&,
+    lost: i64&,
+    pending: PerfUse[>..]&,
+    view: bool
+) -> bool {
+    var used = false;
+    var reason = -1;
+    while !used && pending.len > start && fuel > 0 {
+        fuel--;
+        let use = pending.pop();
+        used = use.witness &&
+            perf_observed(
+                p,
+                scopes,
+                x,
+                use.path,
+                use.id,
+                depth - 1,
+                fuel,
+                reason,
+                pending,
+                view
+            );
+    }
+    pending.pop_n(pending.len - start);
+    if !used && reason >= 0 { lost = reason; }
+    return used;
+}
+
+// Inside one invocation, any later read of this exact slot can witness
+// demand. Across invocations, require a witness for every caller. If
+// the callee itself consumes the value, still check aliases in callers.
+recursive fn perf_slot_observed(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    slot: PerfSlot,
+    through: i64,
+    depth: i64,
+    fuel: i64&,
+    lost: i64&,
+    pending: PerfUse[>..]&,
+    view: bool,
+    needed: bool
+) -> bool {
+    if depth <= 0 || slot.symbol < 0 || fuel <= 0 { return false; }
+    let start = pending.len;
+    if !perf_direct_reads(p, x, slot, through, pending, fuel) {
+        pending.pop_n(pending.len - start);
+        return false;
+    }
+    let used = !needed ||
+        perf_any_observed(
+            p,
+            scopes,
+            x,
+            start,
+            depth,
+            fuel,
+            lost,
+            pending,
+            view
+        );
+    if !needed {
+        pending.pop_n(pending.len - start);
+    }
+    let s = p.symbols[slot.symbol];
+    if s.flags != S_PARAMETER { return used && fuel > 0; }
+    var edge = perf_incoming(p, x, s.owner);
+    var followed = false;
+    while edge >= 0 && fuel > 0 {
+        fuel--;
+        let call = x.callers[edge].id;
+        edge = x.callers[edge].next;
+        let count = slot.path.count;
+        if count > 0 && slot.path.calls[count - 1] != call { continue; }
+        if perf_dead_caller(p, x, call, depth, fuel) { continue; }
+        let dst = perf_caller_slot(p, slot, call);
+        var reason = -1;
+        if !perf_slot_observed(
+            p,
+            scopes,
+            x,
+            dst,
+            slot.symbol,
+            depth - 1,
+            fuel,
+            reason,
+            pending,
+            view,
+            !used
+        ) {
+            lost = if reason >= 0 { reason } else { p.nodes[call].token };
+            return false;
+        }
+        followed = true;
+    }
+    return followed && fuel > 0;
+}
+
 // A chain of scalar lets is not itself a reason to keep a result live.
 // Follow a by-value argument to the exact formal. If it is returned,
 // resume at that same invocation, not at another caller that might
@@ -282,7 +390,7 @@ recursive fn perf_observed(
     var at = id;
     while at >= 0 && fuel > 0 {
         fuel--;
-        let up = x.links[at].parent;
+        let up = if p.nodes[at].kind == N_ASSIGN { at } else { x.links[at].parent };
         if up < 0 { return false; }
         let n = p.nodes[up];
         let k = n.kind;
@@ -336,41 +444,45 @@ recursive fn perf_observed(
             }
             return observed && fuel > 0;
         }
-        if k == N_ASSIGN || k == N_IF && n.left == at && n.type_id == TYPE_VOID {
-            let v = PerfUse { id: at, path: path };
-            // A recursive step owns just the suffix it appended. Keep
-            // one scratch queue across all paths and restore it before
-            // returning to the other consumers of the enclosing store.
+        if k == N_ASSIGN {
+            if n.left == at { return false; }
+            var slot = perf_written_slot(p, up);
+            slot.path = path;
+            return perf_slot_observed(
+                p,
+                scopes,
+                x,
+                slot,
+                -1,
+                depth,
+                fuel,
+                lost,
+                pending,
+                view,
+                true
+            );
+        }
+        if k == N_IF && n.left == at && n.type_id == TYPE_VOID {
             let start = pending.len;
-            var known = false;
-            var used = false;
-            if k == N_ASSIGN {
-                known = n.left != at && perf_written_uses(p, x, v, up, pending, fuel);
-            } else {
-                let choice = perf_control_uses(p, x, v, n, pending, fuel);
-                known = choice.known;
-                used = choice.visible;
+            let v = PerfUse { id: at, path: path };
+            let choice = perf_control_uses(p, v, n, pending);
+            if !choice.known || choice.visible {
+                pending.pop_n(pending.len - start);
+                return choice.known && choice.visible;
             }
-            while known && !used && pending.len > start && fuel > 0 {
-                fuel--;
-                let use = pending.pop();
-                used = use.witness &&
-                    perf_observed(
-                        p,
-                        scopes,
-                        x,
-                        use.path,
-                        use.id,
-                        depth - 1,
-                        fuel,
-                        lost,
-                        pending,
-                        view
-                    );
-            }
-            pending.pop_n(pending.len - start);
-            if (!known || !used) && lost < 0 { lost = n.token; }
-            return known && used;
+            let used = perf_any_observed(
+                p,
+                scopes,
+                x,
+                start,
+                depth,
+                fuel,
+                lost,
+                pending,
+                view
+            );
+            if !used && lost < 0 { lost = n.token; }
+            return used;
         }
         if k == N_WHILE ||
             k == N_FOR ||
@@ -426,6 +538,7 @@ recursive fn perf_observed(
             k != N_UNARY &&
             k != N_CAST &&
             k != N_INDEX &&
+            k != N_MEMBER &&
             k != N_SLICE &&
             k != N_RANGE &&
             k != N_RESULT &&
@@ -467,6 +580,29 @@ fn perf_result_read(
         return true;
     }
     if lost >= 0 { blocker = lost; }
+    return false;
+}
+
+fn perf_load_cost(
+    p: const Program&,
+    scopes: const Scopes&,
+    x: const PerfContext&,
+    row: LintRow&
+) -> bool {
+    if !perf_read_cost(p, x, row) { return false; }
+    var skip = perf_consumer_cost(p, scopes, x, row.expression, row.evidence.blocker);
+    if skip.len == 0 || skip == "unused-result" {
+        if !perf_result_read(p, scopes, x, row.expression, row.evidence.blocker, true) {
+            skip = "unused-result";
+        }
+    }
+    if skip.len == 0 { return true; }
+    row.evidence.skipped = skip;
+    row.detail = if skip == "division-chain" {
+        "No edit. The loaded word can feed a divide or remainder. Fewer loads do not establish lower cost along this path."
+    } else {
+        "No edit. The analysis could not establish a live scalar use of the assembled word on every traced invocation."
+    };
     return false;
 }
 

@@ -189,16 +189,15 @@ fn perf_alternative_write(
 // Index values can vary across a back edge. Check every element read
 // of the fixed array. For fields, use the resolved declaration. A borrow
 // of the aggregate is permitted only at the checked call into this path.
-recursive fn perf_slot_reads(
+fn perf_direct_reads(
     p: const Program&,
     x: const PerfContext&,
     slot: PerfSlot,
     through: i64,
-    depth: i64,
     pending: PerfUse[>..]&,
     fuel: i64&
 ) -> bool {
-    if depth <= 0 || slot.symbol < 0 || fuel <= 0 { return false; }
+    if slot.symbol < 0 || fuel <= 0 { return false; }
     let s = p.symbols[slot.symbol];
     if s.node < 0 || s.type_id < 0 { return false; }
     let param = s.flags == S_PARAMETER;
@@ -278,6 +277,39 @@ recursive fn perf_slot_reads(
         }
         pending.push(PerfUse { id: at, path: slot.path, witness: witness });
     }
+    return fuel > 0;
+}
+
+// Keep the actual argument paired with the checked call, even if a
+// second call of this helper passes the same reference parameter.
+fn perf_caller_slot(p: const Program&, slot: PerfSlot, call: i64) -> PerfSlot {
+    let bad = PerfSlot { symbol: -1, write: call };
+    var arg = perf_actual(p, call, slot.symbol);
+    if arg < 0 { return bad; }
+    if p.nodes[arg].kind == N_UNARY && p.nodes[arg].integer == T_BITAND {
+        arg = p.nodes[arg].left;
+    }
+    if arg < 0 || p.nodes[arg].kind != N_NAME { return bad; }
+    var dst = slot;
+    dst.symbol = p.nodes[arg].symbol;
+    dst.write = call;
+    if slot.path.count > 0 { dst.path.count--; }
+    return dst;
+}
+
+recursive fn perf_slot_reads(
+    p: const Program&,
+    x: const PerfContext&,
+    slot: PerfSlot,
+    through: i64,
+    depth: i64,
+    pending: PerfUse[>..]&,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || slot.symbol < 0 || fuel <= 0 { return false; }
+    if !perf_direct_reads(p, x, slot, through, pending, fuel) { return false; }
+    let s = p.symbols[slot.symbol];
+    let param = s.flags == S_PARAMETER;
     if !param { return fuel > 0; }
     var caller = perf_incoming(p, x, s.owner);
     var followed = false;
@@ -287,17 +319,8 @@ recursive fn perf_slot_reads(
         caller = x.callers[caller].next;
         let count = slot.path.count;
         if count > 0 && slot.path.calls[count - 1] != call { continue; }
-        if perf_dead_arm(p, x, call) { continue; }
-        var arg = perf_actual(p, call, slot.symbol);
-        if arg < 0 { return false; }
-        if p.nodes[arg].kind == N_UNARY && p.nodes[arg].integer == T_BITAND {
-            arg = p.nodes[arg].left;
-        }
-        if arg < 0 || p.nodes[arg].kind != N_NAME { return false; }
-        var dst = slot;
-        dst.symbol = p.nodes[arg].symbol;
-        dst.write = call;
-        if count > 0 { dst.path.count--; }
+        if perf_dead_caller(p, x, call, depth, fuel) { continue; }
+        let dst = perf_caller_slot(p, slot, call);
         if !perf_slot_reads(p, x, dst, slot.symbol, depth - 1, pending, fuel) { return false; }
         followed = true;
     }
