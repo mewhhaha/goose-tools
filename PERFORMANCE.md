@@ -681,7 +681,14 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   and writes. Keep the actual calls and all bounds checks in place. If
   `part(s)` returns `s[4..]`, the first four bytes of `part(a[7..])`
   are bytes 11 through 14 of `a`. A store to byte 10 can pass. A store to
-  byte 11 blocks the edit. Unknown offsets, additional statements and
+  byte 11 blocks the edit. The proof follows up to twelve immutable
+  bindings in a helper when every statement participates in the returned
+  chain. In [owners.goose](tests/performance/owners.goose), `project`
+  returns a view four bytes into its input. A primitive cast or binary
+  operator takes a scalar element by value. Reading the length and
+  computing `word(last)` before `refill` ends those uses. A later
+  read, a deferred read or a surviving reference to the same element
+  would block the resize. Unknown offsets, unrelated statements, mutable bindings and
   functions choosing between two inputs do not supply this proof.
 - Even disjoint accesses can have matching offsets within 4 KiB pages. In the measured
   x86-64 workload, widening a two-byte read at 4095 after a byte store at 8191 lost

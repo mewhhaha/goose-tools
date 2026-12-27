@@ -139,6 +139,8 @@ fn fill(out:u8[>..]&,n:i64){for i in n{out.push(42);}}
 fn consume(x:const u8[:]){print(x.len);}
 fn tail(x:const u8[:])->const u8[:]{return x[1..];}
 fn identity(x:const u8[:])->const u8[:]{return x;}
+fn pick(x:const u8[:])->const u8[:]{let y=tail(x);return tail(y);}
+fn score(s:const u8[:])->i64{if s.len<2{return 0;}return (s[0] as i64)*3+s[1];}
 fn step(out:u8[>..]&)->i64 {fill(out,24);return 123;}
 fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
 BODY print(a.len);}"""
@@ -160,6 +162,14 @@ BODY print(a.len);}"""
         ("record", "let v=a[..];let h=Hold{v};print(h.view.len);fill(a,24);", True, True),
         ("returned", "let v=a[..];let w=tail(v);print(w.len);fill(a,24);", True, True),
         ("return-live", "let v=a[..];let w=tail(v);fill(a,24);print(w);", False, False),
+        ("local", "let v=a[..];let w=pick(v);let x=score(w);fill(a,24);print(x);", True, True),
+        ("local-active", "let v=a[..];let w=pick(v);fill(a,24);print(w);", False, False),
+        ("local-defer", "let v=a[..];let w=pick(v);defer{print(w[0]+1);}fill(a,24);", False, False),
+        ("local-arg", "let v=a[..];print(pick(v),step(a));", False, False),
+        ("local-ref", "let v=a[..];let w=pick(v);let q=&w[0];print(w[1]+2);fill(a,24);print(q);", False, False),
+        ("local-mix", "let v=a[..];let w=pick(v);let x=w[0]+w[1];fill(a,24);print(x);", True, True),
+        ("local-peer", "let v=b[..];let w=pick(v);fill(a,24);print(w);", True, True),
+        ("local-repeat", "let v=a[..];let w=pick(v);for j in 2{print(w[1]+1);fill(a,24);}", False, False),
         ("record-return", "let v=a[..];let h=Hold{tail(v)};print(h.view);fill(a,24);", True, True),
         ("record-after", "let v=a[..];let h=Hold{tail(v)};fill(a,24);print(h.view);", False, False),
         ("subref", "let v=a[..];let q=&v[0];fill(a,24);print(q);", False, False),
@@ -1193,6 +1203,13 @@ fn relay(b:const u8[:])->const u8[:]{return part(b);}
 fn write(b:u8[:])->u8[:]{return b[2..];}
 fn set(b:u8[:],idx:i64){b[idx]=3;}
 fn noisy(b:const u8[:])->const u8[:]{print(b.len);return b[4..];}
+fn names(b:const u8[:])->const u8[:]{let x=b[2..];let y=x[1..];return y[1..];}
+fn bridge(b:const u8[:])->const u8[:]{let x=trim(b);return part(x[..29])[1..];}
+fn chain(b:const u8[:])->const u8[:]{return part(part(b));}
+fn writable(b:u8[:])->u8[:]{let x=write(b);return x[2..];}
+fn spare(b:const u8[:])->const u8[:]{let x=b[3..];return b[4..];}
+fn extra(b:const u8[:])->const u8[:]{let x=b[3..];let k=x.len;return x[1..];}
+fn changed(b:const u8[:])->const u8[:]{var x=b[3..];x=b[2..];return x[2..];}
 fn alt(b:const u8[:],c:const u8[:])->const u8[:]{return if b.len==0{c}else{b};}
 fn main(){
  var a:u8[>..]=[];a.resize(8192,31);
@@ -1206,6 +1223,13 @@ fn main(){
             ("shift","part(a[7..])",11,True),
             ("repeated","part(part(a))",8,True),
             ("op","write(a)",2,True),
+            ("locals","names(a)",4,True),
+            ("composition","bridge(a)",7,True),
+            ("returned-call","chain(a)",8,True),
+            ("returned-write","writable(a)",4,True),
+            ("spare","spare(a)",4,False),
+            ("unrelated","extra(a)",4,False),
+            ("changed","changed(a)",4,False),
             ("extra","noisy(a)",4,False),
             ("second","alt(a,b)",4,False),
         ]:
@@ -1368,6 +1392,21 @@ fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
             ("returned-loop", "let w=view(v);for i in 2{see(w);STEP}", False),
             ("returned-defer", "let w=view(v);defer{see(w);}STEP", False),
             ("callee-extra", "let w=trace(v);print(w);STEP", False),
+            ("forwarded-local", "let w=names(v);see(w);STEP", True),
+            ("local-capture", "let w=names(v);STEP print(w.len);", False),
+            ("deferred-local", "let w=names(v);defer{see(w);}STEP", False),
+            ("repeated-local", "let w=names(v);for i in 2{see(w);STEP}", False),
+            ("nested-call", "let w=chain(v);print(w[0]);STEP", True),
+            ("unused-local", "let w=spare(v);print(w[0]);STEP", False),
+            ("arithmetic", "let x=3+v[1];STEP print(x);", True),
+            ("cast", "let x=v[1] as i64;STEP print(x);", True),
+            ("comparison", "let x=v[0]==v[1];STEP print(x);", True),
+            ("project", "let w=names(v);let x=fold(w);STEP print(x);", True),
+            ("deferred-cast", "defer{print(v[1] as i64);}STEP", False),
+            ("other-read", "let x=3+v[1];STEP print(x,v[1]);", False),
+            ("second-use", "let q=&v[0];print(v[0]+v[1]);STEP print(q);", False),
+            ("kept-reference", "let r=H{v};print(r.s[0]+1);STEP print(r.s);", False),
+            ("repeated-read", "for j in 2{let x=3+v[1];STEP print(x);}", False),
             ("callee-alters", "let w=change(v);print(w);STEP", False),
             ("field", "let h=H{v};print(h.s.len);STEP", True),
             ("field-defer", "let h=H{v};defer{print(h.s.len);}STEP", False),
@@ -1407,6 +1446,10 @@ fn size(s:const u8[:])->i64{return s.len;}
 fn view(s:const u8[:])->const u8[:]{return s;}
 fn sub(s:const u8[:])->const u8[:]{return s[1..];}
 fn trace(s:const u8[:])->const u8[:]{print(s.len);return s;}
+fn names(s:const u8[:])->const u8[:]{let x=sub(s);let y=x[..];return sub(y);}
+fn chain(s:const u8[:])->const u8[:]{return sub(sub(s));}
+fn spare(s:const u8[:])->const u8[:]{let x=s[..];return s;}
+fn fold(s:const u8[:])->i64{if s.len<2{return 0;}return (s[0] as i64)*3+s[1];}
 fn change(s:u8[:])->const u8[:]{s[0]=7;return s;}
 struct H{s:const u8[:]}
 struct R{h:H}

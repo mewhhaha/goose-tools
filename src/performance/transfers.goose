@@ -38,8 +38,8 @@ fn perf_slice_formal(
     return formal;
 }
 
-// The callee returns its only parameter, a literal subview or a
-// chain of such returns. A returned descriptor still carries the
+// The callee returns its only parameter through a chain of literal
+// subviews, immutable locals and other such helpers. A descriptor still carries the
 // loan. Neither a shared owner nor an empty effect list proves this
 // shape. Check the entire body, down to the actual bound symbol.
 // Return the displacement in elements. Only byte arrays can convert
@@ -62,38 +62,67 @@ recursive fn perf_return_offset(
     let f = p.nodes[p.symbols[formal].owner];
     let body = p.nodes[f.right];
     if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return -1; }
-    let ret = p.nodes[body.first];
+    // Every statement must be part of the one chain, in order.
+    // The presence of an unused local, even of the right type, is
+    // not permission to skip its initializer or its effects.
+    var last = body.first;
+    var locals = 0;
+    while last >= 0 && p.nodes[last].kind == N_VARIABLE {
+        if fuel <= 0 || locals >= 12 { return -1; }
+        fuel--;
+        locals++;
+        last = p.nodes[last].next;
+    }
+    if last < 0 { return -1; }
+    let ret = p.nodes[last];
     if ret.kind != N_RETURN ||
         ret.next >= 0 ||
         ret.first < 0 ||
         ret.symbol != f.symbol ||
         p.nodes[ret.first].next >= 0 { return -1; }
-    let value = p.nodes[ret.first];
-    if value.type_id != n.type_id ||
-        (value.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
-            F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC | F_FROM_END |
-            F_TO_END | F_INCLUSIVE)) != F_CHECKED { return -1; }
-    var base = ret.first;
+    var cursor = ret.first;
     var offset = 0;
-    if value.kind == N_SLICE {
-        if value.right >= 0 {
-            offset = perf_endpoint(p, value.right);
+    while cursor >= 0 && fuel > 0 {
+        fuel--;
+        let value = p.nodes[cursor];
+        if value.type_id != n.type_id ||
+            (value.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+                F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC | F_FROM_END |
+                F_TO_END | F_INCLUSIVE)) != F_CHECKED { return -1; }
+        if value.kind == N_NAME {
+            if locals == 0 {
+                return if value.symbol == formal { offset } else { -1 };
+            }
+            let prev = x.links[last].previous;
+            if prev < 0 ||
+                value.symbol < 0 ||
+                p.symbols[value.symbol].node != prev ||
+                x.changed[value.symbol] { return -1; }
+            let d = p.nodes[prev];
+            if d.kind != N_VARIABLE ||
+                d.right < 0 ||
+                d.next != last ||
+                perf_local_transfer(p, x, d.right) != value.symbol { return -1; }
+            cursor = d.right;
+            last = prev;
+            locals--;
+            continue;
         }
-        if value.left < 0 ||
-            offset < 0 ||
-            value.third >= 0 &&
-            perf_endpoint(p, value.third) < offset { return -1; }
-        base = value.left;
-    } else if value.kind == N_CALL {
-        offset = perf_return_offset(p, x, ret.first, value.first, writable, depth - 1, fuel);
-        if offset < 0 { return -1; }
-        base = value.first;
+        var delta = 0;
+        if value.kind == N_SLICE {
+            if value.right >= 0 {
+                delta = perf_endpoint(p, value.right);
+            }
+            if value.third >= 0 && perf_endpoint(p, value.third) < delta { return -1; }
+            cursor = value.left;
+        } else if value.kind == N_CALL {
+            delta = perf_return_offset(p, x, cursor, value.first, writable, depth - 1, fuel);
+            cursor = value.first;
+        } else { return -1; }
+        if delta < 0 || delta > 2147483647 - offset { return -1; }
+        offset += delta;
     }
-    let v = p.nodes[base];
-    if v.kind != N_NAME ||
-        v.symbol != formal ||
-        (v.flags & (F_CHECKED | F_DISPATCH | F_LINEAR_MOVE | F_SYNTHETIC)) != F_CHECKED { return -1; }
-    return offset;
+    return -1;
 }
 
 // A constructor, a read-only projection, a subview and a validated

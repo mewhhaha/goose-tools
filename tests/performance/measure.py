@@ -350,6 +350,16 @@ fn reader(s: const u8[:]) -> const u8[:] { return s[2..]; }
             .replace("word(data[2..])", "word(reader(data))"), old, new)
 
 
+def load_named(offset):
+    """Return both views through local bindings and another call."""
+    src, old, new = load_returned(offset)
+    reader = """fn cut(s: const u8[:]) -> const u8[:] { return s[1..]; }
+fn reader(s: const u8[:]) -> const u8[:] { let tail = cut(s); return cut(tail); }"""
+    writer = "fn writer(s: u8[:]) -> u8[:] { let view = s[..]; return view[1..]; }"
+    return (src.replace("fn reader(s: const u8[:]) -> const u8[:] { return s[2..]; }", reader)
+            .replace("fn writer(s: u8[:]) -> u8[:] { return s[1..]; }", writer), old, new)
+
+
 def early_match():
     source, old, new = query("position(s,q)", "contains(s,q)", HIT, "a >= 0")
     return (source.replace("in 96", "in 1048576")
@@ -593,6 +603,8 @@ fn main() {
     "wide-byte-load/view-adjacent": load_through_view(5),
     "wide-byte-load/returned-overlap": load_returned(1),
     "wide-byte-load/returned-adjacent": load_returned(5),
+    "wide-byte-load/named-overlap": load_named(1),
+    "wide-byte-load/named-adjacent": load_named(5),
     "reuse-membership/early": early_match(),
     "reuse-byte-test/early": early_exit(True),
     "reuse-suffix/too-long": early_exit(False),
@@ -1429,6 +1441,7 @@ CONTROLS = {
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "wide-byte-load/returned-overlap",
+    "wide-byte-load/named-overlap",
     "reuse-membership/early",
     "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",
     "shift-right/wide", "shift-left/offset-short", "bounded-truncate/single",

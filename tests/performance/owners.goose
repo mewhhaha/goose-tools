@@ -44,7 +44,34 @@ fn check(s: const u8[:], q: u8) -> bool {
     return position(s, q) == 0;
 }
 
+fn skip_one(s: const u8[:]) -> const u8[:] {
+    return s[1..];
+}
+
+fn project(s: const u8[:]) -> const u8[:] {
+    let v = skip_one(s);
+    let w = v[2..];
+    return skip_one(w);
+}
+
+fn word(b: const u8[:]) -> u32 {
+    if b.len < 4 { return 0; }
+    return b[0] + ((b[1] as u32) << 8) + ((b[2] as u32) << 16) + ((b[3] as u32) << 24);
+}
+
+fn refill(dst: u8[..192]&) {
+    dst.clear();
+    for i in 32 { dst.push(42); }
+}
+
 fn main() {
+    var backing: u8[..192] = [];
+    backing.resize(64, 3);
+    let first = backing[..16];
+    let last = project(first);
+    print(word(last), last.len);
+    refill(backing);
+    print(backing);
     var p = Packet { header: [3; 48], data: [5; 48] };
     var buf: u8[>..] = [];
     buf.resize(64, 7);

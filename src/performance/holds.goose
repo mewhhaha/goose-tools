@@ -148,8 +148,26 @@ fn perf_observed_projection(
             return true;
         }
         let n = p.nodes[up];
+        let item = p.nodes[at];
+        // Once a checked primitive operator takes the indexed value,
+        // its result cannot retain a pointer to the element. Sibling
+        // projections still have independent entries in the use list.
+        if item.kind == N_INDEX &&
+            item.type_id >= TYPE_BOOL &&
+            item.type_id <= TYPE_F64 &&
+            n.type_id >= TYPE_BOOL &&
+            n.type_id <= TYPE_F64 &&
+            (item.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+                F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC)) == F_CHECKED &&
+            (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+                F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC)) == F_CHECKED &&
+            (n.kind == N_CAST &&
+                n.left == at ||
+                n.kind == N_BINARY &&
+                (n.left == at || n.right == at)) {
+            return true;
+        }
         if n.kind == N_VARIABLE {
-            let item = p.nodes[at];
             return item.kind == N_INDEX &&
                 item.type_id >= TYPE_BOOL &&
                 item.type_id <= TYPE_F64 &&

@@ -504,6 +504,19 @@ fn run(s:u8[:]){
 }
 fn main(){var data:u8[32]=[1;32];print("before");run(data);}
 """, 1, b"index out of bounds")
+        check(path, "trapping-view-chain", b"""
+fn cut(s:const u8[:])->const u8[:]{return s[2..];}
+fn at(s:const u8[:])->const u8[:]{let x=cut(s);return cut(x);}
+fn word(b:const u8[:])->u32{
+    if b.len<4{return 0;}
+    return b[0]+((b[1] as u32)<<8)+((b[2] as u32)<<16)+((b[3] as u32)<<24);
+}
+fn main(){
+    var a:u8[16]=[3;16];
+    print(word(at(a)));
+    print(word(at(a[..3])));
+}
+""", 1, b"bounds")
         check(path, "trapping-alias-bound", b"""
 import std;
 fn trial(a:const u8[:]){
