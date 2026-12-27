@@ -31,7 +31,13 @@ struct PerfRegion {
     offset: i64 = 0,
     low: i64 = 0,
     high: i64 = 0,
+    // Address spread is cost evidence only. A mask never gives
+    // disjointness. Its byte offset stays opaque to alias analysis.
+    spread: i64 = 0,
+    scattered_at: i64 = -1,
 }
+
+let PERF_SPREAD_LIMIT: i64 = 4095;
 
 fn perf_base_parameter(p: const Program&, r: PerfRegion) -> bool {
     return r.root >= 0 && (p.symbols[r.root].flags & S_PARAMETER) != 0;
@@ -66,6 +72,22 @@ fn perf_byte_index(
             if n.kind == N_INTEGER { return true; }
             cursor = n.left;
             continue;
+        }
+        // A successful subscript is nonnegative. For a literal
+        // mask or positive modulus, bound its maximum contribution
+        // independently of the left operand, including across views.
+        if n.kind == N_BINARY &&
+            n.right >= 0 &&
+            (n.integer == T_BITAND || n.integer == T_MOD) &&
+            region.axis < 0 {
+            let k = p.nodes[n.right];
+            if k.kind != N_INTEGER || k.integer < 0 ||
+                (n.integer == T_MOD && k.integer == 0) { return false; }
+            let delta = if n.integer == T_MOD { k.integer - 1 } else { k.integer };
+            if delta > PERF_SPREAD_LIMIT - region.spread { return false; }
+            region.spread += delta;
+            region.axis = -2;
+            return true;
         }
         if n.kind != N_NAME || n.symbol < 0 || x.changed[n.symbol] { return false; }
         let s = p.symbols[n.symbol];
@@ -144,6 +166,7 @@ fn perf_region(
             // the forwarding helper itself delegates to a second one.
             if ty.element != TYPE_U8 || r.field >= 0 || delta > 2147483647 - r.high {
                 r.axis = -2;
+                r.scattered_at = n.token;
             } else {
                 r.offset += delta;
                 r.low += delta;
@@ -166,7 +189,10 @@ fn perf_region(
             here.count = level;
             if p.types[base].element != TYPE_U8 ||
                 r.field >= 0 ||
-                !perf_byte_index(p, x, here, n.right, r, fuel) { r.axis = -2; }
+                !perf_byte_index(p, x, here, n.right, r, fuel) {
+                r.axis = -2;
+                r.scattered_at = if n.right < 0 { n.token } else { p.nodes[n.right].token };
+            }
             cursor = n.left;
             continue;
         }
@@ -176,7 +202,10 @@ fn perf_region(
                 (p.nodes[n.symbol].flags & (F_REFERENCE | F_PAD | F_REUSABLE)) != 0 ||
                 life_is_ref(p, n.type_id) ||
                 life_is_ref(p, p.nodes[n.symbol].type_id) { return unknown; }
-            if r.field >= 0 { r.axis = -2; }
+            if r.field >= 0 {
+                r.axis = -2;
+                r.scattered_at = n.token;
+            }
             r.field = n.symbol;
             cursor = n.left;
             continue;

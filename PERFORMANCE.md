@@ -690,6 +690,14 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   the immediately preceding iteration. It makes no prediction about separately
   allocated arrays, exact physical addresses or the cause of a CPU stall.
   This veto applies only to load widening. It never invalidates a disjointness proof.
+- In one strided walk over 128 KiB, widening a two-byte read lost time
+  at `-O0` even with no later writes. Require a constant offset, a simple
+  increasing index or a small irregular displacement. For `i & mask`
+  or `i % divisor`, sum the upper bounds through subviews. Use 4095 bytes
+  as a conservative limit and abstain if a bound is missing (`scattered-load`).
+  This cutoff is a screening policy. It does not predict cache residency.
+  Masked offsets are still unknown to the overlap check. This additional
+  screen is specific to two-byte loads, even when widened to a larger result.
 - Check what uses the loaded word. An integer divide or remainder can conceal a load saving
   or reverse it. Follow the word through scalar computations, assignments, direct calls,
   returns, simple fields, fixed arrays, lookup results and loop-carried values. A word

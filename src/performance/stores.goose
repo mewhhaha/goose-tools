@@ -540,6 +540,11 @@ recursive fn perf_read_paths(
     let read = PerfRead { region: region, width: width, seed: seed, wide: !probe };
     let site = if probe { row.evidence.query } else { row.site };
     if !perf_read_unchanged(p, x, path, read, site, audit) { return false; }
+    if read.wide && width == 2 && region.scattered_at >= 0 {
+        audit.reason = "scattered-load";
+        audit.blocker = region.scattered_at;
+        return false;
+    }
     audit.paths++;
     return audit.fuel > 0;
 }
@@ -569,6 +574,12 @@ fn perf_read_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bo
     }
     perf_store_evidence(audit, row.evidence);
     row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
+    if row.evidence.skipped == "scattered-load" {
+        row.evidence.metric = "maximum irregular displacement in bytes";
+        row.evidence.ceiling = PERF_SPREAD_LIMIT;
+        row.detail = "No edit. A two-byte load has lost time on scattered reads. Could not establish a fixed offset, a simple increasing index or a small displacement window on every path.";
+        return false;
+    }
     row.detail = if audit.reason == "page-offset" {
         "No edit. The write and read are disjoint, but bytes can have matching offsets within 4 KiB pages. Wide loads lost time in this pattern on x86-64."
     } else {

@@ -2042,6 +2042,42 @@ fn main(){
                             point = row["evidence"]["blocker"]["range"]
                             self.assertIn(src[slice(*span(src.encode(),point))],("send","relay"))
 
+    def test_scattered_loads(self):
+        for size, ty in [(2,"u16"), (2,"u32"), (2,"u64"), (4,"u32"), (8,"u64")]:
+            value = "b[0]" + "".join(f"+((b[{i}] as {ty})<<{8*i})" for i in range(1,size))
+            head = (f"fn read(b:const u8[:])->{ty}{{if b.len<{size}{{return 0;}}return {value};}}"
+                    f"fn hop(b:const u8[:],n:i64)->{ty}{{return read(b[n..]);}}")
+            for label, expr, allowed in [
+                ("constant", "read(data[131071..])", True),
+                ("ordinary", "read(data[i..])", True),
+                ("low", "read(data[(i*89)&255..])", True),
+                ("edge", "read(data[(i*89)&4095..])", True),
+                ("odd", "read(data[(i*89)%4096..])", True),
+                ("large", "read(data[(i*89)&131071..])", False),
+                ("off", "read(data[(i*89)%4097..])", False),
+                ("let", "read(data[k..])", False),
+                ("parameter", "hop(data,k)", False),
+                ("parameter-small", "hop(data,k&7)", True),
+                ("unpriced", "hop(data,i*89)", False),
+                ("combined", "hop(data[(i&2047)..],k&2048)", True),
+                ("accumulated", "hop(data[(i&2047)..],k&4095)", False),
+                ("mixed", "read(data[i..])+read(data[k..])", False),
+            ]:
+                with self.subTest(case=label, size=size, result=ty):
+                    src = head + """fn main(){
+ var data:u8[>..]=[];data.resize(131085,13);
+ var total=3;
+ for i in 1024{
+   let k=(i*89)&131071;
+   total+=((EXPR)&255) as! i64;
+ }
+ print(total);
+}""".replace("EXPR",expr)
+                    keep = allowed or size>2
+                    row = self.verify(src,"wide-byte-load",keep,"scattered-load")
+                    if not keep:
+                        self.assertIn("blocker",row["evidence"])
+
     def test_narrow_selection(self):
         for size, ty in [(2,"u16"), (2,"u32"), (2,"u64"), (4,"u32"), (8,"u64")]:
             value = "b[0]" + "".join(f"+((b[{i}] as {ty})<<{8*i})" for i in range(1,size))

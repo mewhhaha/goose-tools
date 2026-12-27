@@ -243,6 +243,30 @@ fn main() {
     return (source.replace("ACTION", statement), old, new)
 
 
+def scattered_word(size):
+    """Same two lanes, with a different strided address window."""
+    old = "b[0] + ((b[1] as u16) << 8)"
+    code = """
+fn word(b: const u8[:]) -> u16 {
+    if b.len < 2 { return 0; }
+    return READ;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(131080, 13);
+    var total = 3;
+    for it in 4194304 {
+        let k = (it*89) & MASK;
+        let v = word(data[k..]);
+        total += (v&16383) as! i64;
+    }
+    print(total);
+}
+"""
+    src = code.replace("READ",old).replace("MASK",str(size-1))
+    return src, old, old.replace(" + ", " | ")
+
+
 def load_word(op):
     """Observe the same unaligned 64-bit load, changing only the consumer."""
     old = "b[0]" + "".join(f" + ((b[{i}] as u64) << {8*i})" for i in range(1,8))
@@ -563,6 +587,8 @@ fn main() {
     print(total);
 }
 """, "b[0] + ((b[1] as u16) << 8)", "b[0] | ((b[1] as u16) << 8)"),
+    "wide-byte-load/small-window": scattered_word(256),
+    "wide-byte-load/scattered": scattered_word(131072),
     "wide-byte-load/view-overlap": load_through_view(1),
     "wide-byte-load/view-adjacent": load_through_view(5),
     "wide-byte-load/returned-overlap": load_returned(1),
@@ -1399,7 +1425,7 @@ CONTROLS = {
     "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
     "duplicate-reduction/short-min", "duplicate-scan/early-store",
-    "wide-byte-load/page-offset", "wide-byte-load/narrow-choice",
+    "wide-byte-load/page-offset", "wide-byte-load/narrow-choice", "wide-byte-load/scattered",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "wide-byte-load/returned-overlap",
