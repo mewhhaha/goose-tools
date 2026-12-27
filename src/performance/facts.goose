@@ -32,6 +32,9 @@ struct PerfEvidence {
     // of a different call from its spelling or its effect summary.
     query: i64 = -1,
     also: i64 = -1,
+    // RHS of the sole scalar update. A live guard alone does not
+    // establish that the loop's result is observed by the program.
+    update_value: i64 = -1,
     disjoint: i64 = 0,
     // Half-open byte offsets relative to the same checked owner.
     read_start: i64 = -1,

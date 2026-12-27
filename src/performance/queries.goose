@@ -358,6 +358,7 @@ fn perf_guarded_update(
             call,
             name,
             true,
+            add.right,
             rows
         ) { return; }
     if !advice { return; }
@@ -393,7 +394,8 @@ fn perf_guarded_update(
         token: loop_node.token,
         fact: "loop with an invariant read-only predicate",
         input: p.nodes[call].first,
-        iterations: perf_iterations(p, loop_node.left)
+        iterations: perf_iterations(p, loop_node.left),
+        update_value: add.right
     };
 }
 
@@ -528,6 +530,7 @@ fn perf_accumulate(
             part,
             name,
             false,
+            add.right,
             rows
         ) { return; }
     if !advice { return; }
@@ -566,7 +569,8 @@ fn perf_accumulate(
             token: n.token,
             fact: "loop with an invariant read-only query",
             input: p.nodes[part].first,
-            iterations: perf_iterations(p, n.left)
+            iterations: perf_iterations(p, n.left),
+            update_value: add.right
         };
     }
 }

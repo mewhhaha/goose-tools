@@ -493,11 +493,21 @@ fn perf_cost(
     row: LintRow&
 ) -> bool {
     let rule = row.rule;
-    if row.evidence.also >= 0 &&
-        (!perf_result_read(p, scopes, x, row.evidence.query) ||
-            !perf_result_read(p, scopes, x, row.evidence.also)) {
+    let e = row.evidence;
+    if e.query >= 0 &&
+        !perf_result_read(p, scopes, x, e.query) ||
+        e.also >= 0 &&
+        !perf_result_read(p, scopes, x, e.also) ||
+        e.update_value >= 0 &&
+        !perf_result_read(p, scopes, x, e.update_value) {
         row.evidence.skipped = "unused-result";
-        row.detail = "No edit. Both query results must reach an observed use. Introducing a dependency on an unused result can slow a short search.";
+        row.detail = if e.update_value >= 0 {
+            "No recommendation. The analysis could not trace the loop's accumulator to a use after the update. Caching the query may leave unnecessary work."
+        } else if e.also >= 0 {
+            "No edit. Both query results must reach an observed use. Introducing a dependency on an unused result can slow a short search."
+        } else {
+            "No recommendation. The search test could be discarded. Its result did not reach a known use, so a replacement may add work."
+        };
         return false;
     }
     if row.evidence.disjoint > 0 { return perf_gap_cost(p, x, row); }
@@ -585,7 +595,10 @@ fn perf_screen(
     var kept = 0;
     for i in rows.len {
         var row = rows[i];
-        if row.rule.len > 0 && (row.evidence.also >= 0 || perf_needs_context(row.rule)) {
+        if row.rule.len > 0 &&
+            (row.evidence.query >= 0 ||
+                row.evidence.update_value >= 0 ||
+                perf_needs_context(row.rule)) {
             if x.links.len == 0 {
                 perf_context(p, scopes, walked, x);
                 for &candidate in rows {

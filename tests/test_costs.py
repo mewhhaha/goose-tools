@@ -1090,6 +1090,51 @@ fn trial(s:const u8[:],q:u8)->i64 {let a=position(s,q)>=0;let b=contains(s,q);BO
 fn main(){print(trial("abcd",122));}""".replace("BODY", body)
                 self.verify(source, "reuse-byte-test", offer, "unused-result")
 
+    def test_head_search_result_demand(self):
+        for rule, typed, search, arg in [
+            ("prefix-test", "const u8[:]", "find(s,t)==0", '"ab"'),
+            ("first-byte-test", "u8", "position(s,t)!=0", "122"),
+        ]:
+            for label, probe, main, offer in [
+                ("kept", "let h=TEST;return !h;", "print(CALL);", True),
+                ("local", "let h=TEST;return true;", "print(CALL);", False),
+                ("copy", "let h=TEST;let other=!h;return false;", "print(CALL);", False),
+                ("discarded", "return TEST;", "let v=CALL;print(1);", False),
+                ("forward", "return TEST;", "print(pass(CALL));", True),
+                ("other-call", "return TEST;", "let v=pass(CALL);print(pass(false));", False),
+                ("unused-arg", "return TEST;", "print(ignore(CALL));", False),
+                ("condition", "if TEST{return true;}return false;", "print(CALL);", True),
+            ]:
+                with self.subTest(rule=rule, case=label):
+                    source = ("import std;fn pass(b:bool)->bool{return b;}fn ignore(b:bool)->bool{return true;}"
+                              f"fn probe(s:const u8[:],t:{typed})->bool{{{probe}}}"
+                              f"fn main(){{{main}}}").replace("TEST", search).replace("CALL", f'probe("abcd",{arg})')
+                    self.verify(source, rule, offer, "unused-result")
+                    if "if TEST" not in probe:
+                        # Keep a comment in the expression to force the advisory path.
+                        alt = source.replace("(s,t)", "(s,/*keep*/t)")
+                        self.verify(alt, rule.replace("-test", "-search"), offer, "unused-result", True)
+
+    def test_invariant_needs_observed_accumulator(self):
+        for rule, label, action in [
+            ("invariant-value", "loop-scan", "n+=position(s,q);"),
+            ("invariant-guard", "loop-membership", "if contains(s,q){n+=i;}"),
+        ]:
+            for tag, use, take in [
+                ("print", "print(n);", True), ("copy", "let v=n;print(v);", True),
+                ("dead", "print(0);", False), ("dead-copy", "let v=n;print(0);", False),
+                ("overwritten", "n=9;print(n);", False),
+                ("unrelated", "let k=pass(n);print(pass(12));", False),
+                ("forward", "print(pass(n));", True),
+            ]:
+                for count in (8, 3):
+                    with self.subTest(rule=rule, case=tag, count=count):
+                        source = ("import std;fn pass(v:i64)->i64{return v;}"
+                                  "fn work(s:const u8[:],q:u8){var n=0;"
+                                  f"for i in {count}{{{action}}}{use}}}"
+                                  'fn main(){work("abcd",122);}')
+                        self.verify(source, rule if count == 8 else label, take, "unused-result", count == 3)
+
     def test_return_and_argument_demand(self):
         # The same helper is called multiple times. A use of the
         # result at one site must not keep an unrelated argument alive.

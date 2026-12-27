@@ -47,6 +47,7 @@ fn perf_invariant(
     call: i64,
     name: const u8[:],
     predicate: bool,
+    update_value: i64,
     rows: LintRow[>..]&
 ) -> bool {
     if name.len == 0 || name == "min" || name == "max" { return false; }
@@ -153,7 +154,8 @@ fn perf_invariant(
         fact: "invariant byte query",
         token: k,
         input: p.nodes[call].first,
-        iterations: p.nodes[n.left].integer
+        iterations: p.nodes[n.left].integer,
+        update_value: update_value
     };
     return true;
 }

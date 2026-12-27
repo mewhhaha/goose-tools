@@ -139,8 +139,8 @@ for performance results without unrelated compiler warnings.
    at most eight statements. Shadowing, branching, arbitrary calls and unknown writes stop it.
    Both results need a live use. Follow scalar copies, single local stores and simple by-value
    parameters. Match each return to the call that supplied the value. An unrelated invocation
-   cannot rescue a discarded result. An observed use is a necessary cost check. A local use
-   can still disappear during optimization.
+   cannot rescue a discarded result. Apply the same check to the result of a standalone
+   prefix or first-byte test. A local use can still disappear during optimization.
 2. **Effects and ownership.** The library source must equal the pinned file byte for byte. The checker’s
    mutation summaries and linear-effect lists veto candidates. An empty summary alone cannot prove
    purity. The pass also inspects the actual specialized helper graph and restricts it to the pinned
@@ -353,6 +353,8 @@ Both rules require a literal trip count from 8 to 2,147,483,647, an ordinary by-
 and a fresh integer accumulator immediately before the loop. The predicate or scalar query
 must pass the same library identity, effect and immutable-parameter checks as the reuse rules.
 The only write updates that local. Its address cannot escape between declaration and update.
+Trace the accumulator to an observed use after the update. A branch that guards a discarded
+sum does not count. Apply this demand check to the corresponding opt-in observations too.
 The first query precedes the first update on every execution, and the inputs cannot change.
 Moving the first execution therefore skips neither a zero-trip guard nor an intervening effect.
 Empty-input assertions in `min` and `max` are excluded. No update is combined, reordered,
