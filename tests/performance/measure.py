@@ -645,6 +645,28 @@ fn main() {
     print(total);
 }
 """, "clear(); data.resize(0);", "clear();"),
+    "resize-zero/dependent": ("""
+fn main() {
+    var data: u8[>..] = [];
+    var total = 7;
+    for it in 4194304 {
+        data.clear(); data.resize(0);
+        total += (total % 71) * 3 + it + data.len;
+    }
+    print(total);
+}
+""", "clear(); data.resize(0);", "clear();"),
+    "resize-zero/conditional": ("""
+fn main() {
+    var data: u8[>..] = [];
+    var total = 7;
+    for it in 8388608 {
+        if it % 1024 == 0 { data.clear(); data.resize(0); }
+        total += it + data.len;
+    }
+    print(total);
+}
+""", "clear(); data.resize(0);", "clear();"),
     "resize-zero/fresh": ("""
 fn main() {
     var total = 0;
@@ -1198,6 +1220,7 @@ fn main() {
 CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
+    "resize-zero/dependent", "resize-zero/conditional",
     "duplicate-membership/selected-remainder",
     "wide-byte-load/page-offset",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",

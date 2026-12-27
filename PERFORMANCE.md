@@ -347,7 +347,13 @@ resolve to array member builtins, which have priority over same-named functions 
   by bounded inner loop counts. An unknown bound also blocks the edit.
   `refill-cost` covers writes that could reach this owner. `competing-writes`
   covers work on a proven separate buffer. Neither implies a stale read.
-  Inspect `evidence.blocker` for the relevant write, call or loop.
+  With zero payload, still require a simple iteration. Unresolved branches,
+  short-circuit conditions and early loop exits block a recommendation
+  (`variable-path`). Also withhold it for competing work such as inner loops
+  that might run twice, output, queries, or a division the backend does not
+  reduce to a mask or shift (`competing-work`). Inspect `evidence.blocker`
+  for the relevant expression, write, call or loop. These checks descend
+  into direct helper calls on the same path.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
   `resize(a.len - k)` calls on one receiver. Each count is a positive literal. The sum
   must fit at entry, proving every prefix fits, with no intervening observation of the
@@ -921,7 +927,9 @@ away. Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the s
 stores in a helper. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
 `resize-zero/refill` makes 67 pushes before each reset. `resize-zero/one-byte` and
-`resize-zero/peer` isolate a single element and a separate buffer. `repeat-trim/whitespace`
+`resize-zero/peer` isolate a single element and a separate buffer.
+`resize-zero/dependent` feeds the accumulator through a remainder on each iteration.
+`resize-zero/conditional` performs one reset per 1,024 iterations. `repeat-trim/whitespace`
 and `reuse-suffix/literal` exercise short operations with mixed results.
 `reuse-prefix-test/adjacent` checks the single edit covering both initializers.
 `guarded-pop/rare` checks a

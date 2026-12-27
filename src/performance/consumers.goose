@@ -3,33 +3,6 @@
 // direct returns and by-value arguments. Never estimate machine cycles.
 import performance.fields;
 
-// The direct backend's cg_numeric_const_divmod uses a mask for a
-// remainder by a positive literal power of two, and a shift for the
-// corresponding unsigned quotient. Recognize only that checked subset.
-fn perf_divides(p: const Program&, n: Node) -> bool {
-    let op = n.integer;
-    if op != T_DIV && op != T_MOD && op != T_DIVEQ && op != T_MODEQ { return false; }
-    var ty = if n.kind == N_ASSIGN { p.nodes[n.left].type_id } else { n.type_id };
-    if n.kind == N_BINARY &&
-        n.aux >= 0 &&
-        n.aux < p.types.len &&
-        p.types[n.aux].kind == TY_INT { ty = n.aux; }
-    if ty < 0 || ty >= p.types.len || p.types[ty].kind != TY_INT { return true; }
-    // A custom storage representation or an index type cannot take
-    // cg_const_divisor's fast path. Only admit primitive integers.
-    if ty < TYPE_I8 || ty > TYPE_U64 { return true; }
-    let rhs = p.nodes[n.right];
-    // goosew marks inferred unsigned literals F_SYNTHETIC. The
-    // backend uses the checked integer, including these literals.
-    if rhs.kind != N_INTEGER || rhs.integer <= 0 || (rhs.flags & F_DISPATCH) != 0 { return true; }
-    let v = rhs.integer;
-    let signed = ty <= TYPE_I64;
-    let bits = p.types[ty].count;
-    if bits < 64 && v > (1 << (if signed { bits - 1 } else { bits })) - 1 { return true; }
-    return (v & (v - 1)) != 0 ||
-        (v > 1 && signed && (op == T_DIV || op == T_DIVEQ));
-}
-
 fn perf_value_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64 {
     if !perf_call(p, call) { return -1; }
     let n = p.nodes[call];

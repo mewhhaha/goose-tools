@@ -28,6 +28,8 @@ struct PerfAudit {
     requested: i64 = -1,
     competing: i64 = 0,
     other_blocker: i64 = -1,
+    variable_path: i64 = -1,
+    competing_work: i64 = -1,
 }
 
 // A disjoint store cannot clobber the receiver. Its cost still
@@ -70,6 +72,39 @@ fn perf_dead_arm(p: const Program&, x: const PerfContext&, site: i64) -> bool {
         at = up;
     }
     return false;
+}
+
+// Removing a reset saves very little. While walking the checked
+// iteration, record control flow and competing costs even when they
+// cannot affect the receiver. Keep visiting to establish write bounds.
+fn perf_iteration_cost(p: const Program&, n: Node, query: bool, audit: PerfAudit&) {
+    let k = n.kind;
+    if audit.variable_path < 0 &&
+        (
+            k == N_IF &&
+            perf_literal_arm(p, n) < 0 ||
+            k == N_BINARY &&
+            (n.integer == T_ANDAND || n.integer == T_OROR) ||
+            k == N_CONTINUE ||
+            k == N_BREAK ||
+            k == N_DEFER
+        ) {
+        audit.variable_path = n.token;
+    }
+    if audit.competing_work >= 0 { return; }
+    if (k == N_BINARY || k == N_ASSIGN) &&
+        perf_divides(p, n) ||
+        k == N_ARRAY ||
+        k == N_FILL ||
+        query {
+        audit.competing_work = n.token;
+    }
+    if k == N_CALL && n.symbol >= 0 {
+        let s = p.symbols[n.symbol];
+        if (s.flags & S_BUILTIN) != 0 && (s.index == 0 || s.index == 3) {
+            audit.competing_work = n.token;
+        }
+    }
 }
 
 recursive fn perf_call_clear(
@@ -202,6 +237,9 @@ recursive fn perf_store_clear(
     let n = p.nodes[id];
     if (n.flags & (F_DISPATCH | F_LINEAR_MOVE | F_RETURN_MOVE | F_REUSABLE)) != 0 { return false; }
     let k = n.kind;
+    if read.visits > 0 {
+        perf_iteration_cost(p, n, x.links[id].query, audit);
+    }
     if k == N_INTEGER ||
         k == N_BOOL ||
         k == N_NAME ||
@@ -239,9 +277,12 @@ recursive fn perf_store_clear(
         return perf_store_clear(p, x, path, read, n.right, depth - 1, audit);
     }
     if read.visits >= 0 && (k == N_WHILE || k == N_LOOP || k == N_FOR) {
-        // An unknown inner loop is harmless if none of its writes
-        // can reach this buffer. Only multiply an actual request.
+        // A loop may contribute no writes but still dominate the reset.
         let count = perf_loop_count(p, x, id, audit.fuel);
+        if read.visits > 0 && audit.competing_work < 0 &&
+            (count.high < 0 || count.high > 1) {
+            audit.competing_work = n.token;
+        }
         var inner = read;
         inner.visits = perf_product(read.visits, count.high);
         let control = if k == N_FOR { read } else { inner };

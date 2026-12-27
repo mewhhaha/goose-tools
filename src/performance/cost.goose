@@ -633,6 +633,12 @@ fn perf_refill_path(
                 }
                 return false;
             }
+            if audit.variable_path < 0 {
+                audit.variable_path = scan.variable_path;
+            }
+            if audit.competing_work < 0 {
+                audit.competing_work = scan.competing_work;
+            }
             if scan.competing > audit.competing {
                 audit.competing = scan.competing;
                 audit.other_blocker = scan.other_blocker;
@@ -724,7 +730,21 @@ fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
         row.evidence.minimum = 0;
         row.evidence.maximum = if peer { audit.competing } else { audit.requested };
         row.evidence.ceiling = PERF_REFILL_LIMIT;
-        if traced && !peer && audit.requested <= PERF_REFILL_LIMIT { return true; }
+        if traced && !peer && audit.requested <= PERF_REFILL_LIMIT {
+            if audit.variable_path >= 0 {
+                row.evidence.skipped = "variable-path";
+                row.evidence.blocker = audit.variable_path;
+                row.detail = "No edit. Control flow in the iteration prevents a steady cost estimate. A rarely executed reset has mixed timings.";
+                return false;
+            }
+            if audit.competing_work >= 0 {
+                row.evidence.skipped = "competing-work";
+                row.evidence.blocker = audit.competing_work;
+                row.detail = "No edit. Other work in the iteration can dominate this reset. Removing it sometimes costs time even without competing writes.";
+                return false;
+            }
+            return true;
+        }
         row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" }
         else if peer { "competing-writes" } else { "refill-cost" };
         row.evidence.blocker = if peer { audit.other_blocker } else { audit.blocker };

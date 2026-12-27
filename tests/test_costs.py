@@ -434,6 +434,48 @@ fn cut(s:const u8[:]){let t=trim_end(trim(s));USE}
 fn main(){cut("word");}""".replace("USE",use)
                 self.verify(src,"repeat-trim",take,"unused-result")
 
+    def test_reset_iteration(self):
+        for label, work, reason, token in [
+            ("ordinary", "RESET total+=i+a.len;", "", ""),
+            ("mask", "RESET total+=(total%128)+i;", "", ""),
+            ("shift", "RESET total+=((i as! u64)/8) as! i64;", "", ""),
+            ("static", "if true{RESET}else{total+=i%17;}", "", ""),
+            ("dead", "if false{total+=i%17;}RESET", "", ""),
+            ("once", "for j in 1{total+=j;}RESET", "", ""),
+            ("divide", "RESET total+=i/7;", "competing-work", "/"),
+            ("signed", "RESET total+=i/8;", "competing-work", "/"),
+            ("chain", "RESET total+=(total%71)*3+i;", "competing-work", "%"),
+            ("update", "RESET total%=71;", "competing-work", "%="),
+            ("callee", "RESET total+=mix(i);", "competing-work", "%"),
+            ("nested", "for j in 4{total+=j;}RESET", "competing-work", "for"),
+            ("output", "RESET print(i);", "competing-work", "print"),
+            ("conditional", "if i%1024==0{RESET}", "variable-path", "if"),
+            ("continue", "if i%2==0{continue;}RESET", "variable-path", "if"),
+            ("guarded-call", "sometimes(a,i);", "variable-path", "if"),
+            ("mixed", "RESET if i%2==0{release(a);}", "variable-path", "if"),
+        ]:
+            for direct in (True, False):
+                if direct and label in ("guarded-call", "mixed"):
+                    continue
+                with self.subTest(case=label, direct=direct):
+                    reset = "a.clear();a.resize(0);"
+                    body = work.replace("RESET", reset if direct else "release(a);")
+                    defs = "" if direct else "fn release(a:u8[>..]&){"+reset+"}"
+                    if label=="guarded-call":
+                        defs+="fn sometimes(b:u8[>..]&,j:i64){if j%32==0{release(b);}}"
+                    src = defs + """fn mix(x:i64)->i64{return x%231+5;}
+fn main(){
+ var a:u8[>..]=[];var total=7;
+ for i in 4096{BODY total+=a.len;}
+ print(total);
+}""".replace("BODY",body)
+                    row = self.verify(src,"resize-zero",not reason,reason)
+                    if reason:
+                        e = row["evidence"]
+                        point = e["blocker"]
+                        self.assertEqual(src[slice(*span(src.encode(),point["range"]))],token)
+                        self.assertEqual(e["maximum"],0)
+
     def test_reset_payload(self):
         for label, work, amount in [
             ("length", "total+=a.len;", 0),
