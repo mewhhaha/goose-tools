@@ -405,7 +405,8 @@ fn perf_prefix_clear(
             while prev >= 0 {
                 let stmt = p.nodes[prev];
                 if stmt.kind == N_VARIABLE && stmt.symbol == read.region.root {
-                    if perf_initial_bytes(p, stmt, read.region.field, audit.fuel) { return true; }
+                    let bytes = perf_payload(p, stmt, read.region, audit.fuel);
+                    if perf_initial_bytes(p, bytes, audit.fuel) { return true; }
                     audit.reason = "initializer-stores";
                     audit.blocker = stmt.token;
                     return false;

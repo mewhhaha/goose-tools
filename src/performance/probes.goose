@@ -74,27 +74,41 @@ fn perf_byte_value(
     return -1;
 }
 
-// Initializers matter. A dynamic list can lower to separate store8s
-// immediately before the widened read. Accept an empty builder or the
-// integer-only subset of cg_try_const_array_copy on the pinned backend.
-fn perf_initial_bytes(
-    p: const Program&,
-    d: Node,
-    field: i64,
-    fuel: i64&
-) -> bool {
+// Resolve initializers by bound field identity, never source order.
+// Only a record literal can lead to static contents. Do not follow
+// copies or infer bytes from a field default.
+fn perf_payload(p: const Program&, d: Node, r: PerfRegion, fuel: i64&) -> i64 {
     var at = d.right;
-    if at < 0 { return false; }
-    if field >= 0 {
-        if p.nodes[at].kind != N_RECORD { return false; }
+    if r.field < 0 { return at; }
+    var depth = r.nesting;
+    if depth < 0 { return -1; }
+    var field = r.field;
+    while fuel > 0 {
+        fuel--;
+        if at < 0 || p.nodes[at].kind != N_RECORD { return -1; }
         var part = p.nodes[at].first;
         while part >= 0 && p.nodes[part].symbol != field && fuel > 0 {
             fuel--;
             part = p.nodes[part].next;
         }
-        if part < 0 || p.nodes[part].kind != N_BINDING || p.nodes[part].right < 0 { return false; }
+        if part < 0 || p.nodes[part].kind != N_BINDING || p.nodes[part].right < 0 { return -1; }
         at = p.nodes[part].right;
+        if depth == 0 { return at; }
+        depth--;
+        field = r.inner[depth];
     }
+    return -1;
+}
+
+// Initializers matter. A dynamic list can lower to separate store8s
+// immediately before the widened read. Accept an empty builder or the
+// integer-only subset of cg_try_const_array_copy on the pinned backend.
+fn perf_initial_bytes(
+    p: const Program&,
+    at: i64,
+    fuel: i64&
+) -> bool {
+    if at < 0 { return false; }
     let n = p.nodes[at];
     if n.type_id < 0 || n.third >= 0 || (n.kind != N_ARRAY && n.kind != N_FILL) { return false; }
     let t = p.types[n.type_id];
@@ -124,14 +138,14 @@ struct PerfSeed {
 
 fn perf_fixed_seed(
     p: const Program&,
-    d: Node,
+    at: i64,
     first: i64,
     width: i64,
     seed: PerfSeed&,
     fuel: i64&
 ) -> bool {
-    if !perf_initial_bytes(p, d, -1, fuel) { return false; }
-    let init = p.nodes[d.right];
+    if !perf_initial_bytes(p, at, fuel) { return false; }
+    let init = p.nodes[at];
     let ty = p.types[init.type_id];
     if ty.array_kind != A_FIXED || first < 0 || first + width > ty.count { return false; }
     var child = init.first;
@@ -166,8 +180,7 @@ fn perf_seed(
     if width < 1 ||
         width > seed.bytes.len ||
         r.axis != -1 ||
-        r.offset < 0 ||
-        r.field >= 0 { return false; }
+        r.offset < r.inset { return false; }
     if r.literal >= 0 {
         let index = p.nodes[r.literal].token;
         if index < 0 { return false; }
@@ -185,10 +198,16 @@ fn perf_seed(
     }
     if r.root < 0 { return false; }
     let s = p.symbols[r.root];
-    if s.node < 0 || s.type_id < 0 || p.types[s.type_id].element != TYPE_U8 { return false; }
+    if s.node < 0 || s.type_id < 0 { return false; }
     let d = p.nodes[s.node];
+    if r.field >= 0 {
+        if r.nesting < 0 || r.nesting == 0 && !perf_byte_field(p, r.field) { return false; }
+        let at = perf_payload(p, d, r, fuel);
+        return perf_fixed_seed(p, at, r.offset - r.inset, width, seed, fuel);
+    }
+    if p.types[s.type_id].element != TYPE_U8 { return false; }
     if p.types[s.type_id].kind == TY_ARRAY && p.types[s.type_id].array_kind == A_FIXED {
-        return perf_fixed_seed(p, d, r.offset, width, seed, fuel);
+        return perf_fixed_seed(p, d.right, r.offset, width, seed, fuel);
     }
     if !perf_empty_declaration(p, s.node) { return false; }
     var at = d.next;

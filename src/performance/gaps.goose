@@ -27,19 +27,9 @@ fn perf_snapshot_width(p: const Program&, view: PerfView) -> i64 {
     return perf_endpoint(p, n.third) - lo - view.low;
 }
 
-fn perf_inline_field(p: const Program&, id: i64) -> bool {
-    if id < 0 { return true; }
-    let field = p.nodes[id];
-    if field.kind != N_FIELD || field.type_id < 0 || field.symbol < 0 { return false; }
-    let t = p.types[field.type_id];
-    // Never use a descriptor's offset to separate two backing stores.
-    let owner = p.symbols[field.symbol].owner;
-    return owner >= 0 &&
-        (p.nodes[owner].flags & F_ROOT) == 0 &&
-        t.kind == TY_ARRAY &&
-        t.array_kind == A_FIXED &&
-        t.storage == 0 &&
-        t.element == TYPE_U8;
+// Nested selections have already passed perf_embed at each step.
+fn perf_inline_field(p: const Program&, r: PerfRegion) -> bool {
+    return r.field < 0 || r.nesting > 0 || r.nesting == 0 && perf_byte_field(p, r.field);
 }
 
 // perf_region can use contextual estimates for cost vetoes. A query
@@ -82,7 +72,7 @@ fn perf_gap_clear(
     let dst = perf_region(p, x, path, target, fuel);
     if dst.root < 0 ||
         x.changed[dst.root] ||
-        !perf_inline_field(p, dst.field) ||
+        !perf_inline_field(p, dst) ||
         !perf_static_axis(p, x, dst.axis) { return false; }
     let owner = p.symbols[dst.root].owner;
     if owner < 0 { return false; }
@@ -95,7 +85,7 @@ fn perf_gap_clear(
             if view.root < 0 { return false; }
             let src = perf_region(p, x, PerfPath {}, arg, fuel);
             if src.root < 0 ||
-                !perf_inline_field(p, src.field) ||
+                !perf_inline_field(p, src) ||
                 src.axis != -1 ||
                 p.symbols[src.root].owner != owner ||
                 x.changed[src.root] { return false; }

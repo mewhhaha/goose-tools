@@ -171,16 +171,23 @@ def check_runtime_controls(path):
         (b"b[0] + ((b[1] as u16) << 8)", "b[0] | ((b[1] as u16) << 8)"),
         (b"fresh.resize(0);", ""),
     ])
-    old = b"let b = hash(key);"
+    stale_hash(path, src, b"let b = hash(key);", b"let b = a;", "overlapping-store")
+    packed = COSTS.with_name("packed_fields.goose").read_bytes()
+    stale_hash(path, packed, b"let d = hash(v);", b"let d = c;", "nested-field")
+
+
+def stale_hash(path, src, old, bad, label):
+    # Confirm that this input distinguishes a stale read even when the
+    # hand-written substitution still passes the compiler.
     assert src.count(old) == 1
     for opt in ("-O0", "-O2"):
         path.write_bytes(src)
         before, _ = execute(path, opt)
-        path.write_bytes(src.replace(old, b"let b = a;"))
+        path.write_bytes(src.replace(old, bad))
         stale, _ = execute(path, opt)
         assert before[0] == stale[0] == 0 and not before[2] and not stale[2]
         assert before[1] != stale[1], (opt, before, stale)
-        print(opt, "overlapping-store control changed output as expected", flush=True)
+        print(opt, label, "control changed output as expected", flush=True)
 
 
 def check_enclosing_values(path):

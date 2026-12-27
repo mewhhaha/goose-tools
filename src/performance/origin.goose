@@ -25,6 +25,12 @@ struct PerfRegion {
     root: i64 = -1,
     literal: i64 = -1,
     field: i64 = -1,
+    // Outermost field above, nested field declarations innermost
+    // first below. Offsets and store bounds are relative to the
+    // outermost field. A negative depth marks an unsupported path.
+    inner: i64[6] = [0; 6],
+    nesting: i64 = 0,
+    inset: i64 = 0,
     // At most one stable induction variable plus a constant. -1 means
     // absolute, -2 an unknown offset within this owner.
     axis: i64 = -1,
@@ -117,6 +123,64 @@ fn perf_byte_index(
     return false;
 }
 
+// check_layout_fields records packed byte offsets. Each step must
+// enter an ordinary inline struct and stay in bounds. A descriptor,
+// a pointer slot in a root record, or an offset following a variable
+// length field is never a displacement into the byte payload.
+fn perf_byte_field(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    let field = p.nodes[id];
+    if field.kind != N_FIELD ||
+        field.type_id < 0 ||
+        field.symbol < 0 ||
+        (field.flags & (F_REFERENCE | F_PAD | F_REUSABLE)) != 0 { return false; }
+    let t = p.types[field.type_id];
+    let owner = p.symbols[field.symbol].owner;
+    return owner >= 0 &&
+        p.nodes[owner].kind == N_STRUCT &&
+        (p.nodes[owner].flags & (F_ROOT | F_VARIABLE_MODE)) == 0 &&
+        t.kind == TY_ARRAY &&
+        t.array_kind == A_FIXED &&
+        t.storage == 0 &&
+        t.element == TYPE_U8 &&
+        t.size == t.count;
+}
+
+fn perf_embed(p: const Program&, r: PerfRegion&, outer: i64) -> bool {
+    if r.nesting < 0 ||
+        r.nesting >= r.inner.len ||
+        r.nesting == 0 &&
+        !perf_byte_field(p, r.field) { return false; }
+    let f = p.nodes[outer];
+    let child = p.nodes[r.field];
+    if f.type_id < 0 || f.symbol < 0 || child.symbol < 0 || child.type_id < 0 { return false; }
+    let owner = p.symbols[f.symbol].owner;
+    let t = p.types[f.type_id];
+    let delta = child.integer;
+    if owner < 0 ||
+        p.nodes[owner].kind != N_STRUCT ||
+        (p.nodes[owner].flags & (F_ROOT | F_VARIABLE_MODE)) != 0 ||
+        t.kind != TY_STRUCT ||
+        t.declaration < 0 ||
+        t.declaration != p.symbols[child.symbol].owner ||
+        t.storage != 0 ||
+        t.holds_linear ||
+        t.length_storage >= 0 ||
+        t.size <= 0 ||
+        t.size > 2147483647 ||
+        delta < 0 ||
+        delta > t.size ||
+        p.types[child.type_id].size > t.size - delta ||
+        delta > 2147483647 - r.high { return false; }
+    r.inner[r.nesting] = r.field;
+    r.nesting++;
+    r.inset += delta;
+    r.offset += delta;
+    r.low += delta;
+    r.high += delta;
+    return true;
+}
+
 fn perf_region(
     p: const Program&,
     x: const PerfContext&,
@@ -202,7 +266,8 @@ fn perf_region(
                 (p.nodes[n.symbol].flags & (F_REFERENCE | F_PAD | F_REUSABLE)) != 0 ||
                 life_is_ref(p, n.type_id) ||
                 life_is_ref(p, p.nodes[n.symbol].type_id) { return unknown; }
-            if r.field >= 0 {
+            if r.field >= 0 && !perf_embed(p, r, n.symbol) {
+                r.nesting = -1;
                 r.axis = -2;
                 r.scattered_at = n.token;
             }
@@ -282,6 +347,7 @@ fn perf_disjoint_fields(p: const Program&, a: i64, b: i64) -> bool {
     }
     // Use the layout in the checked field nodes. Bit fields, padding,
     // indirection and unusual storage never establish disjointness.
+    if (p.nodes[owner].flags & F_VARIABLE_MODE) != 0 { return false; }
     let m = p.types[left.type_id].size;
     let n = p.types[right.type_id].size;
     return m > 0 &&
@@ -346,12 +412,8 @@ fn perf_inline_base(p: const Program&, r: PerfRegion) -> i64 {
         p.types[base].declaration != owner ||
         p.nodes[owner].kind != N_STRUCT ||
         (p.nodes[owner].flags & F_ROOT) != 0 { return -1; }
-    let t = p.types[n.type_id];
-    if t.kind != TY_ARRAY ||
-        t.array_kind != A_FIXED ||
-        t.element != TYPE_U8 ||
-        t.storage != 0 ||
-        t.size != t.count { return -1; }
+    if r.nesting > 0 { return n.integer; }
+    if !perf_byte_field(p, r.field) { return -1; }
     return n.integer;
 }
 

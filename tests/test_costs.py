@@ -1875,6 +1875,128 @@ let x=view[2..];let m=hash(x);{during}[{index}]=7;let n=hash(x);print(m,n);"""
                     else:
                         self.verify(source, "duplicate-hash", False, "overlapping-store")
 
+    def test_packed_field_limits(self):
+        # The view and the store name the same owner. Seven fields is
+        # the bound even if all the layout steps happen to be zero.
+        for depth in (2, 6, 7, 8, 9):
+            layout = "struct P1{a:u8[64]}\n"
+            init = "P1{a:[3;64]}"
+            for k in range(2, depth+1):
+                layout += f"struct P{k}{{f:P{k-1}}}\n"
+                init = f"P{k}{{f:{init}}}"
+            base = "p." + "f."*(depth-1) + "a"
+            with self.subTest(depth=depth):
+                source = f"""import std;
+{layout}fn run(p:P{depth}&){{let v:const u8[:]={base}[2..34];
+let x=hash(v);{base}[1]=5;let y=hash(v);print(x,y);}}
+fn main(){{var p={init};run(p);}}"""
+                if depth <= 7:
+                    self.verify(source, "duplicate-hash", True)
+                else:
+                    self.assertEqual(self.run_lint(source, 0), [])
+
+        # Even two different paths at the same depth can be views
+        # into the same allocation. Do not flatten a descriptor.
+        for target in ("p.v.a", "p.w.a"):
+            with self.subTest(target=target):
+                source = f"""import std;
+struct View{{a:u8[:]}}
+struct Root{{v:View,w:View}}
+fn run(p:Root&){{let x:const u8[:]=p.v.a[2..34];
+let m=hash(x);{target}[5]=11;let n=hash(x);print(m,n);}}
+fn main(){{var a:u8[64]=[3;64];var p=Root{{v:View{{a:a[..]}},w:View{{a:a[2..]}}}};run(p);}}"""
+                self.assertEqual(self.run_lint(source, 0), [])
+
+        for label, src, ok, reason in [
+            ("miss", "a:[5;48],b:[9;48]", True, None),
+            ("hit", "a:[9;48],b:[5;48]", False, "early-hit"),
+            ("unknown", "a:[n;48],b:[5;48]", False, "early-hit"),
+            ("swapped", "b:[9;48],a:[5;48]", True, None),
+            ("swapped-hit", "b:[5;48],a:[9;48]", False, "early-hit"),
+        ]:
+            with self.subTest(init=label):
+                source = f"""import std;
+struct P{{a:u8[48],b:u8[48]}}
+struct Frame{{p:P}}
+fn probe(z:const u8[:],q:u8)->bool{{return position(z,q)==0;}}
+fn run(n:u8){{var s=Frame{{p:P{{{src}}}}};print(probe(s.p.a[3..],9),n);}}
+fn main(){{run(5);run(9);}}"""
+                self.verify(source, "first-byte-test", ok, reason)
+
+        for at, offer in [(0, True), (1, False), (2, False), (3, True)]:
+            with self.subTest(page=at):
+                source = f"""struct S{{x:u8[4096],y:u8[4096]}}
+struct Outer{{tag:u8,a:S}}
+fn word(z:const u8[:])->u16{{
+    if z.len<2{{return 0;}}return z[0]+((z[1] as u16)<<8);
+}}
+fn main(){{
+    var t=Outer{{tag:7,a:S{{x:[3;4096],y:[8;4096]}}}};
+    t.a.y[{at}]=7;print(word(t.a.x[1..]));
+}}"""
+                row = self.verify(source, "wide-byte-load", offer, "page-offset")
+                if not offer:
+                    e = row["evidence"]
+                    self.assertEqual(e["readBytes"], {"start": 1, "end": 3})
+                    self.assertEqual(e["storeBounds"], {"start": 4096+at, "end": 4097+at})
+
+    def test_packed_field_paths(self):
+        # Both packets have the very same field symbols. The two tag
+        # bytes also keep their payloads from starting at offset zero.
+        layout = """struct Packet{tag:u8,a:u8[48],b:u8[48]}
+struct Envelope{tag:u8,left:Packet,right:Packet}
+struct State{env:Envelope}
+"""
+        pack = "Packet{tag:3,a:[5;48],b:[7;48]}"
+        init = f"State{{env:Envelope{{tag:7,left:{pack},right:{pack}}}}}"
+        a = "s.env.left.a"
+        for label, store, ok, reason in [
+            ("same", f"{a}[2]=1;", False, "overlapping-store"),
+            ("last", f"{a}[33]=1;", False, "overlapping-store"),
+            ("before", f"{a}[1]=1;", True, None),
+            ("after", f"{a}[34]=1;", True, None),
+            ("column", "s.env.left.b[2]=1;", True, None),
+            ("row", "s.env.right.a[2]=1;", True, None),
+            ("via-helper", "poke(s.env.right.a[..]);", True, None),
+            ("offset-hit", f"poke({a}[1..]);", False, "overlapping-store"),
+            ("offset-miss", f"poke({a}[33..]);", True, None),
+            ("late", "s.env.right.a[3]=2;s.env.left.a[3]=2;", False, "overlapping-store"),
+        ]:
+            with self.subTest(case=label):
+                source = f"""import std;
+{layout}fn poke(z:u8[:]){{z[1]=7;}}
+fn run(s:State&){{let x:const u8[:]={a}[2..34];let m=hash(x);
+{store}let n=hash(x);print(m,n);}}
+fn main(){{var p={init};run(p);print(p.env.left.a[3]);}}"""
+                row = self.verify(source, "duplicate-hash", ok, reason)
+                e = row["evidence"]
+                if ok:
+                    self.assertEqual(e["disjointStores"], 1)
+                else:
+                    # Relative to the outermost field. Each tag is one byte.
+                    self.assertEqual(e["readBytes"], {"start": 4, "end": 36})
+        for method in ("word", "prefix"):
+            for label, store, why, right in [
+                ("none", "", None, 5),
+                ("first", f"{a}[2]=9;", "possible-overlap", 5),
+                ("last", f"{a}[5]=9;", "possible-overlap", 5),
+                ("edge", f"{a}[6]=9;", None, 5),
+                ("sibling", "s.env.right.a[3]=9;", None, 9),
+                ("before", "s.env.left.a[1]=9;", None, 9),
+            ]:
+                with self.subTest(case=label, method=method):
+                    other = init.replace("right:" + pack, "right:" + pack.replace("a:[5;",f"a:[{right};"))
+                    body, rule = (
+                        ("if z.len<4{return 0;}return z[0]+((z[1] as u32)<<8)+((z[2] as u32)<<16)+((z[3] as u32)<<24);", "wide-byte-load")
+                        if method == "word" else ("return position(z,q)==0;", "first-byte-test")
+                    )
+                    ty = "u32" if method == "word" else "bool"
+                    formal, actual = ("", "") if method == "word" else (",q:u8", ",9")
+                    source = f"""import std;
+{layout}fn run(z:const u8[:]{formal})->{ty}{{{body}}}
+fn main(){{var s={other};{store}print(run({a}[2..]{actual}));}}"""
+                    self.verify(source, rule, why is None, why)
+
     def test_indirect_fields_are_not_byte_offsets(self):
         # Even different fields can store two views of the same memory.
         for key, definition, fields in [

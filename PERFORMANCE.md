@@ -59,7 +59,9 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   intervening byte assignments outside the queried ranges. `storeCalls` counts the
   checked helper calls responsible for some or all of these stores. On a conflict, `readBytes`
   and `storeBounds` can show the half-open read interval and the interval containing
-  possible writes, in bytes relative to the same storage. A range of possible writes
+  possible writes, in bytes relative to the same storage. For an inline field,
+  count from the outermost field unless the two fields have different bases. In
+  that case both bounds are relative to the containing record. A range of possible writes
   does not imply that every offset will be written. `backEdge: true` points to a store
   that can reach the load on a later iteration.
 - `blocker` gives a path and source range for a contributing store, loan, call or expensive
@@ -105,6 +107,20 @@ tail[26] = byte;
 let b = hash(x); // can use a
 print(a, b, buf);
 ```
+
+In [packed_fields.goose](tests/performance/packed_fields.goose), both packets have a
+field called `bytes`. They use the same declaration. The checker supplies the
+offsets along each path. The slice `pair.left.bytes[2..34]` starts four bytes
+into `pair`, after two one-byte tags and two payload bytes. A write through
+`pair.right.bytes[2..]` leaves that slice intact. The same call on the left
+changes byte 4 and blocks reuse. The test deliberately reuses the stale value
+in a scratch copy and requires the output to change.
+
+The pass follows up to seven selected fields through ordinary inline records into
+a fixed byte array. A reference, a variable layout, a root component pointer
+or a missing byte extent cannot supply a nested offset. To prove initial contents
+it follows the named fields in the literal, then checks for writes on the way
+to each read. A sibling with the same field name cannot supply the bytes.
 
 ## Default warnings
 
@@ -694,7 +710,9 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   x86-64 workload, widening a two-byte read at 4095 after a byte store at 8191 lost
   time. The `page-offset` veto checks for overlap modulo 4096 in the same owner.
   It can use checked inline field offsets and a shared induction index, including
-  the immediately preceding iteration. It makes no prediction about separately
+  the immediately preceding iteration. Compare `wide-byte-load/packed-page`
+  and `wide-byte-load/packed-neighbor` to move the store by two bytes while
+  keeping the same nested record. The pass makes no prediction about separately
   allocated arrays, exact physical addresses or the cause of a CPU stall.
   This veto applies only to load widening. It never invalidates a disjointness proof.
 - In one strided walk over 128 KiB, widening a two-byte read lost time

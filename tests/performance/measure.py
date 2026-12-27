@@ -360,6 +360,31 @@ fn reader(s: const u8[:]) -> const u8[:] { let tail = cut(s); return cut(tail); 
             .replace("fn writer(s: u8[:]) -> u8[:] { return s[1..]; }", writer), old, new)
 
 
+def packed_word(index):
+    """Two distinct inline byte arrays, optionally one page apart."""
+    old = "b[0] + ((b[1] as u16) << 8)"
+    new = "b[0] | ((b[1] as u16) << 8)"
+    return ("""
+struct Packet { a: u8[4096], b: u8[4096] }
+struct Frame { tag: u8, pair: Packet }
+fn word(b: const u8[:]) -> u16 {
+    if b.len < 2 { return 0; }
+    return READ;
+}
+fn main() {
+    var p = Frame { tag: 3, pair: Packet { a: [9; 4096], b: [5; 4096] } };
+    var total = 0;
+    for i in 2097152 {
+        p.pair.b[INDEX] = i as! u8;
+        let x = word(p.pair.a[1..]);
+        total += (x & 255) as! i64;
+        total += p.pair.b[INDEX];
+    }
+    print(total);
+}
+""".replace("READ", old).replace("INDEX", str(index)), old, new)
+
+
 def early_match():
     source, old, new = query("position(s,q)", "contains(s,q)", HIT, "a >= 0")
     return (source.replace("in 96", "in 1048576")
@@ -605,6 +630,8 @@ fn main() {
     "wide-byte-load/returned-adjacent": load_returned(5),
     "wide-byte-load/named-overlap": load_named(1),
     "wide-byte-load/named-adjacent": load_named(5),
+    "wide-byte-load/packed-page": packed_word(1),
+    "wide-byte-load/packed-neighbor": packed_word(3),
     "reuse-membership/early": early_match(),
     "reuse-byte-test/early": early_exit(True),
     "reuse-suffix/too-long": early_exit(False),
@@ -1441,7 +1468,7 @@ CONTROLS = {
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "wide-byte-load/returned-overlap",
-    "wide-byte-load/named-overlap",
+    "wide-byte-load/named-overlap", "wide-byte-load/packed-page",
     "reuse-membership/early",
     "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",
     "shift-right/wide", "shift-left/offset-short", "bounded-truncate/single",
