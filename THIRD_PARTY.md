@@ -5,10 +5,10 @@
   recover from errors. `tests/format_cases.py` is from its `test/format.py`. Apache-2.0, in
   `licenses/goose-APACHE-2.0`.
 - `src/frontend/`, which `frontend.sh` fetches and edits at build time, is the front end of
-  [goose-to-wasm](https://github.com/mewhhaha/goose-to-wasm) v2026.6-34. MIT, in `licenses/goose-to-wasm-MIT`.
+  [goose-to-wasm](https://github.com/mewhhaha/goose-to-wasm) v2026.6-35. MIT, in `licenses/goose-to-wasm-MIT`.
 - The build puts that release's standard library in `build/stdlib`.
 - The optional `./build.sh --debug` builds an additional compiler and standard library from
-  [goose-to-wasm](https://github.com/mewhhaha/goose-to-wasm/tree/1e9ba1c4879856944bd9248ddd23a54ad35d144a).
+  [goose-to-wasm](https://github.com/mewhhaha/goose-to-wasm/tree/0a33156fd9f79d8ec3b248f3ae6e276e31383971).
   MIT, in `licenses/goose-to-wasm-MIT`.
 - The optional debugger embeds the decoded interpreter and replay host from
   [wtime](https://github.com/mewhhaha/wtime/tree/c118bd549944847a07dacbefd1b75d8fac87faef).
