@@ -156,7 +156,7 @@ instances and selects the worker at the destination.
 - The guest retains the debugger's sandbox. Limits per execution include
   10 million fuel, 64 MiB total guest memory, four spawned workers,
   1,024 turns, 16 slots and 16 mutexes. Unknown host calls, timed receives
-  and resource exhaustion fail the run. See the [runtime contract](https://github.com/mewhhaha/wtime/blob/a9a060d1ac264e8402381f0d0f8c84742daa1bf4/docs/worker-schedules.md).
+  and resource exhaustion fail the run. See the [runtime contract](https://github.com/mewhhaha/wtime/blob/c118bd549944847a07dacbefd1b75d8fac87faef/docs/worker-schedules.md).
   Keep traces private. They contain the module, mapped source and inputs.
 
 ## Verify and measure

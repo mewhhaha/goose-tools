@@ -8,14 +8,14 @@ fn perf_count_seed(p: const Program&, id: i64) -> bool {
     let n = p.nodes[id];
     if n.type_id != TYPE_I64 ||
         (n.flags & (F_DISPATCH | F_LINEAR_MOVE)) != 0 { return false; }
-    // The checker's expression-only proofs survive the checking scope.
-    // Never ask a fresh Checker to reconstruct its local variable table.
+    // Only the two context-independent cases of check_nonnegative_get.
+    // The local variable proof table no longer exists after checking.
     if n.kind == N_INTEGER {
-        if (n.flags & (F_UNSIGNED | F_SYNTHETIC)) != 0 { return false; }
-    } else if (!perf_builtin(p, id, 21) && !perf_builtin(p, id, 22)) ||
-        !perf_place(p, n.first) { return false; }
-    var c = Checker {};
-    return check_nonnegative_get(p, c, id) == -1;
+        return (n.flags & (F_UNSIGNED | F_SYNTHETIC)) == 0 && n.integer >= 0;
+    }
+    return (n.flags & F_PROPERTY) != 0 &&
+        (perf_builtin(p, id, 21) || perf_builtin(p, id, 22)) &&
+        perf_place(p, n.first);
 }
 
 // Only scalar names, literals, checked indexing, builtin lengths, integer

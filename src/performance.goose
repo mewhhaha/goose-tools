@@ -243,7 +243,43 @@ fn performance_checks(
     if !possible || !advice && !single_thread { return; }
     var walked: bool[>..] = [];
     walked.resize(p.nodes.len, false);
-    var c = Checker {};
+    // Use goosew's serial table layout from check_program_types.
+    var tables = CheckTables {};
+    var records = CheckReplay {};
+    var c = Checker {
+        records: records,
+        scopes: tables.scopes,
+        variable_lookup: tables.variable_lookup,
+        roots: tables.roots,
+        root_nodes: tables.root_nodes,
+        root_symbols: tables.root_symbols,
+        link_scopes: tables.link_scopes,
+        name_hashes: tables.name_hashes,
+        effects: tables.effects,
+        fn_lists: tables.fn_lists,
+        return_roots: tables.return_roots,
+        specializations: tables.specializations,
+        spec_originals: tables.spec_originals,
+        spec_hash_table: tables.spec_hash_table,
+        bindings: tables.bindings,
+        operation_functions: tables.operation_functions,
+        syntax_nodes: tables.syntax_nodes,
+        syntax_lookup: tables.syntax_lookup,
+        reparse_body_tok: tables.reparse_body_tok,
+        reparse_body_node: tables.reparse_body_node,
+        reparse_nodes: tables.reparse_nodes,
+        reparse_extra_slots: tables.reparse_extra_slots,
+        reparse_extra_direct: tables.reparse_extra_direct,
+        reparse_extras: tables.reparse_extras,
+        global_table: tables.global_table,
+        format_symbols: tables.format_symbols,
+        namespace_aliases: tables.namespace_aliases,
+        parameter_default_contexts: tables.parameter_default_contexts,
+        render_cache: tables.render_cache,
+        render_uses: tables.render_uses,
+        render_hooks: tables.render_hooks,
+        literal_uses: tables.literal_uses,
+    };
     var work: PerfStep[>..] = [];
     var past: PerfQuery[>..] = [];
     var lanes: u8[>..] = [];

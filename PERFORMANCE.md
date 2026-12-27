@@ -539,11 +539,11 @@ Review eager evaluation, growth on hits, memory use, iteration order and lifetim
 
 ## Limits and reproduction
 
-Analysis targets [goosew v2026.6-29](https://github.com/mewhhaha/goose-to-wasm/tree/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost)
-with the direct Wasm backend and wtime-aot v0.18.55. Review the
-[checked IR](https://github.com/mewhhaha/goose-to-wasm/blob/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost/IR.md),
-[optimizer](https://github.com/mewhhaha/goose-to-wasm/blob/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost/optimizer.goose)
-and [lowering](https://github.com/mewhhaha/goose-to-wasm/blob/b0e6b357c0112e6e356904abab2295bc59dfce98/selfhost/codegen.goose)
+Analysis targets [goosew v2026.6-35](https://github.com/mewhhaha/goose-to-wasm/tree/0a33156fd9f79d8ec3b248f3ae6e276e31383971/selfhost)
+with the direct Wasm backend and wtime-aot v0.18.59. Review the
+[checked IR](https://github.com/mewhhaha/goose-to-wasm/blob/0a33156fd9f79d8ec3b248f3ae6e276e31383971/selfhost/IR.md),
+[optimizer](https://github.com/mewhhaha/goose-to-wasm/blob/0a33156fd9f79d8ec3b248f3ae6e276e31383971/selfhost/optimizer.goose)
+and [lowering](https://github.com/mewhhaha/goose-to-wasm/blob/0a33156fd9f79d8ec3b248f3ae6e276e31383971/selfhost/codegen.goose)
 when updating the toolchain. The linter inspects a checked program. It does not compile each application
 to inspect its final machine code. A diagnostic describes work when reached under these contracts.
 For example, the loop checks skip ordinary indexed assignments that `cg_bulk_loop` can turn into
