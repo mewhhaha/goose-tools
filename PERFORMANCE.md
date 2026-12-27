@@ -305,11 +305,13 @@ The **cost checks** for these proofs are separate.
   every path, including any writes that could reach a later iteration. Keeping
   the first result live across a helper can outweigh an immediate hit. Other
   queries need more work to justify reuse across stores. The hash must take
-  its longer `hash_lanes` path, above 24 bytes. Require 16 bytes for `min` and
-  `max`. Both conditionally update the best value. A changing first comparison
-  in `min` lost time across calls at lengths up to eight bytes, so this check
-  leaves a margin. The four-byte limit still applies to `sum`. These limits
-  concern intervening stores. Other pairs across stores get no replacement.
+  its longer `hash_lanes` path, above 24 bytes. The four-byte limit still
+  applies to `sum`. Other pairs across stores get no replacement.
+- For `min` and `max`, require at least 16 bytes even on adjacent calls. Both
+  conditionally update the best value. Changing the first comparison in `min`
+  lost time across calls at lengths up to eight bytes. A four-byte `max`
+  also showed a regression in one run with no intervening store. The cutoff
+  leaves a margin. It cannot predict execution time for another data pattern.
 
 These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is
@@ -1034,6 +1036,8 @@ first-search bound deliberately withholds it too. `prefix-test/early` compares a
 successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
 away. `duplicate-reduction/short-min` and `duplicate-reduction/min-calls`
 vary the length of an input read across two disjoint helper calls.
+`duplicate-reduction/short-max` and `duplicate-reduction/adjacent-max`
+cycle through four positions before a pair of adjacent calls.
 Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the same two
 stores in a helper. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. Compare `duplicate-scan/branch-mask` with

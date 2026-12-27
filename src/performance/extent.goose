@@ -133,7 +133,8 @@ fn perf_stable_arguments(
     return true;
 }
 
-// Join over every caller, without assuming correlation between parameters.
+// Join over every caller except checked literal dead arms, without
+// assuming correlation between parameters. At least one call must remain.
 // The caller's arguments must leave all lengths alone. A later argument
 // can mutate storage even when the argument itself is a simple name.
 recursive fn perf_argument_bounds(
@@ -149,8 +150,11 @@ recursive fn perf_argument_bounds(
     var edge = perf_incoming(p, x, p.symbols[symbol].owner);
     if edge < 0 { return none; }
     var span = PerfBounds { low: PERF_MAX, high: 0 };
-    while edge >= 0 {
+    while edge >= 0 && fuel > 0 {
+        fuel--;
         let call = x.callers[edge].id;
+        edge = x.callers[edge].next;
+        if perf_dead_arm(p, x, call) { continue; }
         let arg = perf_actual(p, call, symbol);
         if arg < 0 || !perf_stable_arguments(p, x, call, fuel) { return none; }
         let b = if length {
@@ -161,8 +165,8 @@ recursive fn perf_argument_bounds(
         if b.high < b.low { return none; }
         span.low = min(span.low, b.low);
         span.high = max(span.high, b.high);
-        edge = x.callers[edge].next;
     }
+    if fuel <= 0 || span.high < span.low { return none; }
     return span;
 }
 

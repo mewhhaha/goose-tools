@@ -493,6 +493,34 @@ fn main() {
     return src, "let b = position(x, q);", "let b = a;"
 
 
+def adjacent_max(length):
+    """Change one of the first four bytes on each visit, with no store between calls."""
+    source = """
+import std;
+fn widen(x: u8) -> i64 { return x; }
+fn probe(z: u8[:], q: u8) -> i64 {
+    let x: const u8[:] = z[4..END];
+    let tail = z[1..];
+    let a = max(x);
+    let b = max(x);
+    return widen(a) + 3*widen(b);
+}
+fn main() {
+    var buf: u8[>..] = [];
+    buf.resize(CAPACITY, 2);
+    var total = 0;
+    for it in 1048576 {
+        buf[4+(it&3)] = ((it*1747+173)&255) as! u8;
+        total += probe(buf, (1+it%2) as! u8);
+        total += buf[0]+buf[1]+buf[2]+buf[3]+buf[END]+buf[AFTER];
+    }
+    print(total);
+}
+"""
+    src = source.replace("END", str(length+4)).replace("AFTER", str(length+5))
+    return src.replace("CAPACITY", str(length+14)), "let b = max(x);", "let b = a;"
+
+
 def minimum_around_stores(length):
     """Keep the saved value live across two helpers. Vary the first comparison."""
     code = """
@@ -640,6 +668,8 @@ fn main() {
     "duplicate-scan/early-store": scan_around_store(True),
     "duplicate-scan/late-store": scan_around_store(False),
     "duplicate-reduction/short-min": minimum_around_stores(7),
+    "duplicate-reduction/short-max": adjacent_max(4),
+    "duplicate-reduction/adjacent-max": adjacent_max(24),
     "duplicate-reduction/min-calls": minimum_around_stores(24),
     "duplicate-hash/disjoint": hash_around_stores(False),
     "duplicate-hash/calls": hash_around_stores(True),
@@ -1463,7 +1493,7 @@ CONTROLS = {
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
-    "duplicate-reduction/short-min", "duplicate-scan/early-store",
+    "duplicate-reduction/short-min", "duplicate-reduction/short-max", "duplicate-scan/early-store",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice", "wide-byte-load/scattered",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",

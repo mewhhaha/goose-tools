@@ -56,28 +56,6 @@ fn perf_count_write(
     return false;
 }
 
-fn perf_literal_arm(p: const Program&, n: Node) -> i64 {
-    if n.kind != N_IF || n.left < 0 { return -1; }
-    let test = p.nodes[n.left];
-    if test.kind != N_BOOL || (test.flags & F_CHECKED) == 0 { return -1; }
-    return if test.integer == 0 { 0 } else { 1 };
-}
-
-fn perf_dead_arm(p: const Program&, x: const PerfContext&, site: i64) -> bool {
-    var at = site;
-    for depth in 48 {
-        let up = x.links[at].parent;
-        if up < 0 { break; }
-        let parent = p.nodes[up];
-        if parent.kind == N_IF {
-            let arm = perf_literal_arm(p, parent);
-            if arm == 0 && at == parent.right || arm == 1 && at == parent.third { return true; }
-        }
-        at = up;
-    }
-    return false;
-}
-
 // A call in a helper whose only invocations are in literal dead arms
 // cannot witness a store or introduce a competing use. Unknown roots,
 // escaped functions and exhausted budgets never count as dead.

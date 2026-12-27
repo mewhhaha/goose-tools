@@ -54,8 +54,8 @@ fn query(
 }
 
 fn main() {
-    query("xyzabc", "x", 'q', 0);
-    query("xyzzzy", "y", 'q', 1);
-    query(" x x\0y ", "", 0, 3);
+    query("xyzabc0123456789", "x", 'q', 0);
+    query("xyzzzy0123456789", "y", 'q', 1);
+    query(" x x\0y 0123456789", "", 0, 3);
     query("abcdefghijklmnopqrstuvwxyz0123456789", "89", 'g', 4);
 }

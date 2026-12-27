@@ -1845,13 +1845,30 @@ fn run(z:u8[:],q:u8){{
  print(a,b,z);
 }}
 fn main(){{var a:u8[32]=[2;32];run(a,1);}}"""
-                        keep = not update or size>=16
-                        row = self.verify(src,"duplicate-reduction",keep,"short-input")
-                        if update:
-                            e = row["evidence"]
-                            self.assertEqual(e["minimum"],size)
-                            self.assertEqual(e["threshold"],16)
-                            self.assertEqual(e["storeCalls"],update.count("put"))
+                        row = self.verify(src,"duplicate-reduction",size>=16,"short-input")
+                        e = row["evidence"]
+                        self.assertEqual(e["minimum"],size)
+                        self.assertEqual(e["threshold"],16)
+                        self.assertEqual(e.get("storeCalls",0),update.count("put"))
+
+    def test_adjacent_extrema(self):
+        for name in ("min","max","sum"):
+            for extra, keep in [("", True), ("check(b);", False),
+                                ("if false{check(b);}", True), ("check(a[2..]);", True),
+                                ("if true{print(1);}else{check(b);}", True),
+                                ("if true{check(b);}", False),
+                                ("if a[0]==0{check(b);}", False),
+                                ("check(a[3..]);", False)]:
+                with self.subTest(method=name, extra=extra):
+                    src = f"""import std;
+fn check(s:const u8[:]){{let x={name}(s);let y={name}(s);print(x,y);}}
+fn main(){{
+    var a:u8[18]=[17;18];var b:u8[4]=[1;4];
+    check(a);{extra}
+    print(b[1]);
+}}"""
+                    self.verify(src,"duplicate-reduction",keep or name=="sum","short-input")
+
 
     def test_explicit_views_of_array_owners(self):
         for kind, before, during, after in [
@@ -2368,6 +2385,8 @@ fn main(){let b:const u8[:]="abcd";USE}""".replace("USE",use)
                               "fn run(s:const u8[:],t:const u8[:],q:u8){"
                               f"let a={first};let b={second};{use}"
                               '}fn main(){run("zzzzabcd","zzzzabcd",97);}')
+                    if rule == "duplicate-reduction":
+                        source = source.replace("zzzzabcd","zzzzabcdzzzzabcd")
                     row = self.verify(source, rule, take, "division-chain")
                     if not take:
                         self.assertIn("blocker", row["evidence"])

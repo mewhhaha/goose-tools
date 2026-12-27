@@ -544,7 +544,8 @@ fn sample(s: const u8[:]) {{
 }}
 fn main() {{ sample(""); }}
 '''
-            check(path, fn, src.encode(), 1, True)
+            witness = src.replace('sample("")', 'sample("0123456789abcdef")')
+            check(path, fn, src.encode(), 1, True, witness=witness.encode())
         check(path, "nested", b'''import std;
 fn sample(s: const u8[:], t: const u8[:], n: i64) {
     for i in n {

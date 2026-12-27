@@ -619,7 +619,7 @@ fn perf_load_cost(
 // Keeping the first result live across a store can cost registers.
 // The pinned byte hash takes the longer hash_lanes path above 24 bytes.
 // Other short and early-exit cases use a separate measured floor.
-fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+fn perf_pair_width(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
     let rule = row.rule;
     if rule != "duplicate-hash" &&
         rule != "duplicate-comparison" &&
@@ -634,8 +634,9 @@ fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> boo
     }
     var fuel = 4096;
     // min and max conditionally select a new best value. Alternating
-    // that decision on short inputs across calls has lost time. Leave
-    // room above the eight-byte regressions. sum has no such branch.
+    // that decision on short inputs can lose time even with no
+    // intervening stores. Leave room above the eight-byte regressions
+    // seen across calls. sum has no such branch.
     let floor = if rule == "duplicate-hash" { 25 }
     else if row.evidence.extremum { 16 } else { 4 };
     var minimum = PERF_MAX;
@@ -678,7 +679,7 @@ fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> boo
     }
     row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "short-input" };
     row.detail = if row.evidence.extremum {
-        "No edit. Keeping a byte minimum or maximum across a write can cost more than repeating the small reduction. At least 16 input bytes were not established."
+        "No edit. Reusing the result of a small byte minimum or maximum can lose time as the input changes. At least 16 input bytes were not established."
     } else {
         "No edit. Keeping the earlier result across a write can cost more than repeating a short query. Sufficient input bytes were not established."
     };
@@ -994,7 +995,7 @@ fn perf_cost(
         };
         return false;
     }
-    if e.disjoint > 0 && !perf_gap_cost(p, x, row) { return false; }
+    if (e.disjoint > 0 || e.extremum) && !perf_pair_width(p, x, row) { return false; }
     if e.also >= 0 && !perf_pair_cost(p, scopes, x, row) { return false; }
     if e.disjoint > 0 { return true; }
     if rule == "repeat-trim" {
