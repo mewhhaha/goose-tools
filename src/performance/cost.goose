@@ -666,7 +666,16 @@ fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> boo
     }
     if fuel <= 0 || minimum == PERF_MAX { minimum = -1; }
     row.evidence.minimum = minimum;
-    if minimum >= floor { return true; }
+    if minimum >= floor {
+        let next = p.nodes[row.evidence.input].next;
+        if (rule == "duplicate-scan" || rule == "duplicate-membership") &&
+            next >= 0 &&
+            p.nodes[next].type_id == TYPE_U8 {
+            var audit = PerfAudit { reason: "early-hit" };
+            return perf_byte_cost(p, x, row, perf_exact(minimum), audit);
+        }
+        return true;
+    }
     row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "short-input" };
     row.detail = if row.evidence.extremum {
         "No edit. Keeping a byte minimum or maximum across a write can cost more than repeating the small reduction. At least 16 input bytes were not established."

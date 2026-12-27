@@ -284,8 +284,11 @@ The **cost checks** for these proofs are separate.
   reporting threshold, not a proof of speed. A positive power-of-two literal that the
   direct backend reduces to a mask or unsigned shift does not count as a divide.
 - Across stores, require at least four bytes per slice for supported duplicate
-  queries and reversed comparisons. A secondary substring must fit. Two exceptions
-  need more work to offset the cost of keeping a result live. The hash must take
+  queries and reversed comparisons. A secondary substring must fit. For byte
+  `position` and `contains`, also prove the first four bytes miss the target on
+  every path, including any writes that could reach a later iteration. Keeping
+  the first result live across a helper can outweigh an immediate hit. Other
+  queries need more work to justify reuse across stores. The hash must take
   its longer `hash_lanes` path, above 24 bytes. Require 16 bytes for `min` and
   `max`. Both conditionally update the best value. A changing first comparison
   in `min` lost time across calls at lengths up to eight bytes, so this check

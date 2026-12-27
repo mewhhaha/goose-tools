@@ -406,6 +406,34 @@ fn main() {
 """.replace("ACTION", original), original, alternative)
 
 
+def scan_around_store(initial):
+    """Keep the gap identical. Hit immediately or inspect at least five bytes."""
+    code = """
+import std;
+fn put(s: u8[:], c: u8) { s[0] = c; }
+fn probe(z: u8[:], q: u8) -> i64 {
+    let x: const u8[:] = z[4..68];
+    let a = position(x, q);
+    put(z, q);
+    let b = position(x, q);
+    return a + 3*b;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(80, 1);
+    var total = 0;
+    for it in 524288 {
+        data[9] = (1 + it%2) as! u8;
+        total += probe(data, TARGET);
+        total += data[0];
+    }
+    print(total);
+}
+"""
+    src = code.replace("TARGET", "1" if initial else "2")
+    return src, "let b = position(x, q);", "let b = a;"
+
+
 def minimum_around_stores(length):
     """Keep the saved value live across two helpers. Vary the first comparison."""
     code = """
@@ -544,6 +572,8 @@ fn main() {
     "reuse-suffix/too-long": early_exit(False),
     "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
     "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
+    "duplicate-scan/early-store": scan_around_store(True),
+    "duplicate-scan/late-store": scan_around_store(False),
     "duplicate-reduction/short-min": minimum_around_stores(7),
     "duplicate-reduction/min-calls": minimum_around_stores(24),
     "duplicate-hash/disjoint": hash_around_stores(False),
@@ -1347,7 +1377,7 @@ CONTROLS = {
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
-    "duplicate-reduction/short-min",
+    "duplicate-reduction/short-min", "duplicate-scan/early-store",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",

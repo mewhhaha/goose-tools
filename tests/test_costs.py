@@ -1708,13 +1708,55 @@ fn trial(z:u8[:],q:u8){
 fn main(){var data:u8[32]=[1;32];trial(data,9);}""".replace("CALL",call).replace("WIDTH",str(width))
                     row, = self.run_lint(source, int(width>=lower), "--explain-skipped")
                     self.assertEqual(row["evidence"]["threshold"], lower)
-                    self.assertEqual(row["evidence"]["minimum"], width)
+                    expected = min(width,4) if call=="position(x,q)" else width
+                    self.assertEqual(row["evidence"]["minimum"], expected)
                     if width < lower:
                         self.assertEqual(row["evidence"]["skipped"], "short-input")
                         self.assertNotIn("fix", row)
                         self.assertEqual(self.run_lint(source, 0), [])
                     else:
                         self.assertEqual(row["fix"]["newText"], "a")
+
+    def test_byte_search_across_stores(self):
+        for name in ("position", "contains"):
+            for label, before, calls, keep in [
+                ("miss", "", "check(a,2);", True),
+                ("first", "", "check(a,1);", False),
+                ("mix", "", "check(a,2);check(a,1);", False),
+                ("index", "a[4]=2;", "check(a,2);", False),
+                ("alias", "let alias=a[3..];alias[3]=2;", "check(a,2);", False),
+                ("fourth", "a[7]=2;", "check(a,2);", False),
+                ("fifth", "a[8]=2;", "check(a,2);", True),
+                ("behind", "a[3]=2;", "check(a,2);", True),
+                ("forward", "", "relay(a,2);", True),
+                ("forward-hit", "", "relay(a,1);", False),
+                ("back-edge", "", "for i in 8{check(a,2);a[6]=2;}", False),
+                ("later", "", "check(a,2);a[6]=2;", True),
+            ]:
+                for gap in ("z[0]=q;", "put(z,q);"):
+                    with self.subTest(method=name, case=label, gap=gap):
+                        src = f"""import std;
+fn put(b:u8[:],v:u8){{b[0]=v;}}
+fn check(z:u8[:],q:u8){{
+ let x:const u8[:]=z[4..26];
+ let a={name}(x,q);{gap}let b={name}(x,q);
+ print(a,b);
+}}
+fn relay(z:u8[:],q:u8){{check(z,q);}}
+fn main(){{var a:u8[>..]=[];a.resize(64,1);{before}{calls}}}"""
+                        rule = "duplicate-scan" if name=="position" else "duplicate-membership"
+                        row = self.verify(src,rule,keep)
+                        e = row["evidence"]
+                        self.assertEqual((e["metric"],e["threshold"]),("initial nonmatching bytes",4))
+                        self.assertEqual(e["disjointStores"],1)
+                        if keep:
+                            self.assertEqual(e["minimum"],4)
+                        else:
+                            self.assertNotIn("minimum",e)
+                            if label in ("first","forward-hit"):
+                                self.assertEqual(e["skipped"],"early-hit")
+                            if label=="back-edge":
+                                self.assertTrue(e["backEdge"])
 
     def test_extrema_across_calls(self):
         for name in ("min","max"):
@@ -2105,10 +2147,16 @@ fn trial(a:u8[:],q:u8){
     let b=contains(x,q);a[SLOT]=123;let c=contains(x,q);
     print((if b{13}else{17})%DIV,c);
 }
-fn main(){var v:u8[12]=[97;12];trial(v,97);}"""
-        for slot, mod, why in [(8, 257, "division-chain"), (8, 256, None), (7, 257, "overlapping-store")]:
-            with self.subTest(slot=slot, mod=mod):
-                self.verify(pre.replace("SLOT", str(slot)).replace("DIV", str(mod)),
+fn main(){var v:u8[12]=[97;12];trial(v,NEEDLE);}"""
+        for slot, mod, needle, why in [
+            (8, 257, 98, "division-chain"),
+            (8, 256, 98, None),
+            (7, 257, 98, "overlapping-store"),
+            (8, 256, 97, "early-hit"),
+        ]:
+            with self.subTest(slot=slot, mod=mod, needle=needle):
+                src = pre.replace("SLOT", str(slot)).replace("DIV", str(mod))
+                self.verify(src.replace("NEEDLE", str(needle)),
                             "duplicate-membership", why is None, why)
 
     def test_hash_division_cost(self):

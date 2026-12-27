@@ -510,6 +510,10 @@ recursive fn perf_read_paths(
         audit.reason = "early-hit";
         if region.literal >= 0 {
             audit.blocker = p.nodes[region.literal].token;
+        } else if path.count > 0 {
+            audit.blocker = p.nodes[path.calls[0]].token;
+        } else if region.root >= 0 && p.symbols[region.root].node >= 0 {
+            audit.blocker = p.nodes[p.symbols[region.root].node].token;
         }
         return false;
     }

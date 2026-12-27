@@ -349,6 +349,33 @@ recursive fn perf_fits_on(
     return result.audit.fuel > 0;
 }
 
+// Input length says nothing about an immediate hit. A repeated byte
+// search that must keep its result across stores uses the same prefix
+// and write proof as a standalone first-byte test.
+fn perf_byte_cost(
+    p: const Program&,
+    x: const PerfContext&,
+    row: LintRow&,
+    input: PerfBounds,
+    audit: PerfAudit&
+) -> bool {
+    row.evidence.minimum = -1;
+    row.evidence.threshold = 4;
+    row.evidence.metric = "initial nonmatching bytes";
+    if input.low >= 4 &&
+        input.high >= input.low &&
+        perf_read_paths(p, x, PerfPath {}, row, audit) &&
+        audit.paths > 0 {
+        row.evidence.paths = audit.paths;
+        row.evidence.minimum = 4;
+        return true;
+    }
+    perf_store_evidence(audit, row.evidence);
+    row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
+    row.detail = "No recommendation. A search that stops on an early hit can be cheaper. Four nonmatching initial bytes could not be established on every path.";
+    return false;
+}
+
 fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
     let source = row.evidence.input;
     let site = row.evidence.query;
@@ -360,20 +387,7 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
     }
     if perf_byte_probe(row.rule) {
         let input = perf_argument_width(p, x, source, site, audit.fuel);
-        row.evidence.threshold = 4;
-        row.evidence.metric = "initial nonmatching bytes";
-        if input.low >= 4 &&
-            input.high >= input.low &&
-            perf_read_paths(p, x, PerfPath {}, row, audit) &&
-            audit.paths > 0 {
-            row.evidence.paths = audit.paths;
-            row.evidence.minimum = 4;
-            return true;
-        }
-        perf_store_evidence(audit, row.evidence);
-        row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
-        row.detail = "No recommendation. A search that stops on an early hit can be cheaper. Four nonmatching initial bytes could not be established on every path.";
-        return false;
+        return perf_byte_cost(p, x, row, input, audit);
     }
     let prefix = row.rule == "prefix-test" || row.rule == "prefix-search";
     if prefix {

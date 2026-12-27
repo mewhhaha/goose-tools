@@ -33,7 +33,25 @@ fn changes(buf: u8[:], other: u8[:], byte: u8) {
     print(h, k, buf, other);
 }
 
+fn put(b: u8[:], c: u8) {
+    b[0] = c;
+}
+
+fn long_miss(z: u8[:], q: u8) {
+    let x: const u8[:] = z[2..27];
+    let a = position(x, q);
+    z[1] = q;
+    let b = position(x, q);
+    print(a, b);
+    let u = contains(x, q);
+    put(z, q);
+    let v = contains(x, q);
+    print(u, v, z);
+}
+
 fn main() {
+    var sample: u8[32] = [14; 32];
+    long_miss(sample, 47);
     var data: u8[>..] = [];
     data.resize(32, 11);
     var spare: u8[>..] = [];
