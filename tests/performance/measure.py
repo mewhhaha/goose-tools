@@ -446,6 +446,26 @@ fn main() {
     "bounded-fill/spent": spent_fill(65),
     "bounded-fill/spent-short": spent_fill(9),
     "bounded-append/partial": partial_append(),
+    "wide-byte-load/narrow-choice": ("""
+struct Holder { x: i64, y: i64 }
+fn word(b: const u8[:]) -> u32 {
+    if b.len < 2 { return 0; }
+    return b[0] + ((b[1] as u32) << 8);
+}
+fn read(b: const u8[:], s: i64) -> i64 {
+    let v = word(b);
+    var h = Holder {s, s};
+    if (v & 1) == 0 { h.x = s + 27; }
+    return h.x % 128;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.append("SEED");
+    var total = 0;
+    for it in 8388608 { total += read(data[71+it%2..], it); }
+    print(total);
+}
+""".replace("SEED", "ab"*128), "b[0] + ((b[1] as u32) << 8)", "b[0] | ((b[1] as u32) << 8)"),
     "wide-byte-load/remainder": load_word(251),
     "wide-byte-load/lookup-divide": lookup_word(False),
     "wide-byte-load/lookup-mask": lookup_word(True),
@@ -1280,7 +1300,7 @@ CONTROLS = {
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
-    "wide-byte-load/page-offset",
+    "wide-byte-load/page-offset", "wide-byte-load/narrow-choice",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "reuse-membership/early",

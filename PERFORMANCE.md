@@ -672,6 +672,11 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   field or a different constant cell is irrelevant. An earlier read can only establish a
   use across iterations of a supported loop when the slot outlives the loop. Unknown
   aliases can veto a change but cannot justify a live use.
+- When **two source bytes** control a branch, a short-circuit expression
+  or a loop, leave them alone (`narrow-choice`). Saving one read lost
+  time in a branch selecting a field or array value. Widening the result
+  to `u32` or `u64` did not prevent that. The blocker points to the
+  control decision. A plain arithmetic use can still qualify.
 - For a write through a reference to a record or fixed array, bind the formal
   to the actual storage at each direct call. Follow intermediate helpers.
   A read in the callee can establish demand there. Otherwise require a read
@@ -957,7 +962,9 @@ For the excluded store-before-read order, use
 `python3 -B tests/performance/measure.py wide-byte-load --store-control`. This control
 compares a manual change with the original on the same input. Both must be lint-clean.
 Try `wide-byte-load/field-mask` and `wide-byte-load/field-divide` to move a costly
-operation between two callers of one helper. `reuse-suffix/too-long` and
+operation between two callers of one helper. `wide-byte-load/narrow-choice`
+tests a field assignment controlled by two bytes widened to `u32`.
+`reuse-suffix/too-long` and
 `reuse-byte-test/early` isolate the cheap exit paths. Compare `reuse-suffix/overlap`
 and `reuse-prefix/distant` for asymmetric search costs. The `reuse-search-hit/long`
 control can save substantial time when both directions scan to the end. The

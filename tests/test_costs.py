@@ -1849,6 +1849,32 @@ fn main(){
                             point = row["evidence"]["blocker"]["range"]
                             self.assertIn(src[slice(*span(src.encode(),point))],("send","relay"))
 
+    def test_narrow_selection(self):
+        for size, ty in [(2,"u16"), (2,"u32"), (2,"u64"), (4,"u32"), (8,"u64")]:
+            value = "b[0]" + "".join(f"+((b[{i}] as {ty})<<{8*i})" for i in range(1,size))
+            head = (f"fn word(b:const u8[:])->{ty}{{if b.len<{size}{{return 0;}}return {value};}}"
+                    "struct Cell{value:i64,other:i64}"
+                    "fn pick(ok:bool,n:i64)->i64{if ok{return n+17;}return n;}"
+                    "fn read(data:const u8[:],n:i64)->i64{let v=word(data);")
+            for label, body, marker in [
+                ("plain", "return (v&255) as! i64;", ""),
+                ("expr", "return if (v&1)==0{n}else{n+1};", "if"),
+                ("field", "var p=Cell{n,3};if v==0{p.value=n+17;}return p.value%128;", "if"),
+                ("cell", "var p:i64[2]=[n;2];if v==0{p[0]=n+17;}return p[0]%128;", "if"),
+                ("return", "if v==0{return n+1;}return n;", "if"),
+                ("helper", "return pick((v&7)==0,n);", "if"),
+                ("short", "let ok=(v&1)==0&&n>0;return if ok{7}else{9};", "&&"),
+                ("other", "if n==0{return 0;}return (v&7) as! i64;", ""),
+            ]:
+                with self.subTest(case=label, size=size, result=ty):
+                    src = head + body + '}fn main(){print(read("abcdXYab",4));}'
+                    keep = size>2 or not marker
+                    row = self.verify(src,"wide-byte-load",keep,None if keep else "narrow-choice")
+                    self.assertEqual(row["evidence"]["operations"],size)
+                    if not keep:
+                        pos = row["evidence"]["blocker"]["range"]
+                        self.assertEqual(src[slice(*span(src.encode(),pos))],marker)
+
     def test_controlled_assignments(self):
         for label, pick, result, why in [
             ("store", "var v=n;if ok{v=n+7;}", "v%128", ""),
@@ -1887,8 +1913,9 @@ fn select(ok:bool,n:i64)->i64 {if ok{return n+7;}return n;}
 fn pass(x:i64)->i64{return x;}
 """
                     if word:
-                        head += ("fn word(b:const u8[:])->u16{if b.len<2{return 0;}"
-                                 "return b[0]+((b[1] as u16)<<8);}")
+                        head += ("fn word(b:const u8[:])->u32{if b.len<4{return 0;}"
+                                 "return b[0]+((b[1] as u32)<<8)+((b[2] as u32)<<16)"
+                                 "+((b[3] as u32)<<24);}")
                     src = (head + "fn run(s:const u8[:],q:u8,n:i64)->i64{"+queries
                            +pick+"return "+result+";}"
                            'fn main(){print(run("zzzzabcd",97,31));}')

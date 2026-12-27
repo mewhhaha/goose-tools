@@ -590,8 +590,16 @@ fn perf_load_cost(
     row: LintRow&
 ) -> bool {
     if !perf_read_cost(p, x, row) { return false; }
-    var skip = perf_consumer_cost(p, scopes, x, row.expression, row.evidence.blocker);
-    if skip.len == 0 || skip == "unused-result" {
+    var skip = perf_consumer_cost(
+        p,
+        scopes,
+        x,
+        row.expression,
+        row.evidence.blocker,
+        false,
+        row.evidence.operations
+    );
+    if skip.len == 0 || skip == "unused-result" || skip == "narrow-choice" {
         if !perf_result_read(p, scopes, x, row.expression, row.evidence.blocker, true) {
             skip = "unused-result";
         }
@@ -600,6 +608,8 @@ fn perf_load_cost(
     row.evidence.skipped = skip;
     row.detail = if skip == "division-chain" {
         "No edit. The loaded word can feed a divide or remainder. Fewer loads do not establish lower cost along this path."
+    } else if skip == "narrow-choice" {
+        "No edit. Two bytes control a conditional or loop. Combining the loads saved one read but sometimes increased elapsed time for this use."
     } else {
         "No edit. The analysis could not establish a live scalar use of the assembled word on every traced invocation."
     };

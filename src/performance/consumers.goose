@@ -126,11 +126,13 @@ fn perf_consumer_cost(
     x: const PerfContext&,
     value: i64,
     blocker: i64&,
-    witnessed: bool = false
+    witnessed: bool = false,
+    load_bytes: i64 = 0
 ) -> const u8[:] {
     var pending: PerfUse[>..] = [PerfUse { id: value }];
     var seen: PerfUse[>..] = [];
     var observed = false;
+    var choice_site = -1;
     var fuel = 4096;
     let unknown = "unknown-consumer";
     while pending.len > 0 && fuel > 0 {
@@ -156,6 +158,19 @@ fn perf_consumer_cost(
         let n = p.nodes[up];
         let k = n.kind;
         if (n.flags & (F_LINEAR_MOVE | F_DISPATCH)) != 0 { return unknown; }
+        // Saving one byte load leaves little headroom on a conditional
+        // path, even if the caller widens the result. Keep walking so a
+        // divide, missing use or unsupported edge keeps its own reason.
+        if load_bytes == 2 &&
+            choice_site < 0 &&
+            n.left == at &&
+            (k == N_IF ||
+                k == N_WHILE ||
+                k == N_FOR ||
+                k == N_BINARY &&
+                (n.integer == T_ANDAND || n.integer == T_OROR)) {
+            choice_site = n.token;
+        }
         if k == N_BINARY || k == N_ASSIGN {
             if perf_divides(p, n) {
                 blocker = n.token;
@@ -264,5 +279,10 @@ fn perf_consumer_cost(
         if !read && !witnessed { return "unused-result"; }
     }
     if fuel <= 0 { return "analysis-limit"; }
-    return if observed { "" } else { "unused-result" };
+    if !observed { return "unused-result"; }
+    if choice_site >= 0 {
+        blocker = choice_site;
+        return "narrow-choice";
+    }
+    return "";
 }
