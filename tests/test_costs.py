@@ -1225,6 +1225,60 @@ fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
         self.assertEqual(region["startColumn"], column)
         self.assertEqual([row], self.run_lint(source, 0, *options[1:], "--no-fixes"))
 
+    def test_mutable_slice_loans(self):
+        for label, start, before, after, allow in [
+            ("stable", "b", "", "print(v[1]);", True),
+            ("last-read", "a", "print(v.len);", "", True),
+            ("before", "a", "let q=v[1];", "print(q);", True),
+            ("one", "b", "v=c[..];", "print(v);", True),
+            ("pick", "b", "v=if a[1]==3{b[..]}else{c[..]};", "print(v);", True),
+            ("second-arm", "b", "v=if a[1]==3{b[..]}else{a[..]};", "print(v);", False),
+            ("nested", "b", "v=if a[1]==3{b[..]}else{if c[0]==5{b[..]}else{c[..]}};", "print(v);", True),
+            ("nested-alias", "b", "v=if a[1]==3{b[..]}else{if c[0]==5{b[..]}else{a[..]}};", "print(v);", False),
+            ("element", "b", "v[1]=7;v=c[..];", "print(v);", True),
+            ("element-alias", "b", "v[1]=7;v=a[..];", "print(v);", False),
+            ("dot", "b", "v.=c[..];", "print(v);", True),
+            ("two", "b", "v=b[2..];v=c[..];", "print(v[1]);", True),
+            ("both", "b", "if a[1]==3{v=c[..];}else{v=b[..];}", "print(v);", True),
+            ("repeat", "b", "for j in 2{v=c[..];", "print(v);}", True),
+            ("later", "b", "", "v=c[..];print(v);", True),
+            ("live", "a", "", "print(v.len);", False),
+            ("original", "a", "v=c[..];", "print(v);", False),
+            ("assigned", "b", "v=a[..];", "print(v);", False),
+            ("earlier", "b", "v=a[..];v=c[..];", "print(v);", False),
+            ("future", "b", "v=c[..];", "v=a[..];print(v);", False),
+            ("carried", "b", "for j in 2{", "print(v);v=a[..];}", False),
+            ("mixed", "b", "if a[1]==3{v=a[..];}else{v=c[..];}", "print(v);", False),
+            ("alias", "b", "let r=&v;r=a[..];", "print(v);", False),
+            ("indirect", "b", "change(v,a);", "print(v);", False),
+            ("explicit", "b", "change(&v,c);", "print(v);", False),
+            ("retained", "a", "let u=v[1..];v=c[..];", "print(u[0]);", False),
+            ("saved", "a", "let q=&v[0];v=c[..];", "print(q);", False),
+            ("shadow", "a", "{var v=c[..];print(v[1]);}", "print(v);", False),
+            ("capture", "b", "fn get()->i64{return v.len;}v=c[..];", "print(get());", False),
+            ("defer", "b", "defer{print(v);}v=c[..];", "print(v);", False),
+        ]:
+            for bounded in (True,False):
+                with self.subTest(case=label, bounded=bounded):
+                    ty = "u8[..128]" if bounded else "u8[>..]"
+                    action = "dst.clear();for i in 32" if bounded else "for i in n"
+                    src = """fn change(s:u8[:]& ,u:u8[:]){s=u;}
+fn fill(dst:TYPE&,n:i64){ACTION{dst.push(42);}}
+fn relay(b:TYPE&){fill(b,32);}
+fn main(){
+ var a:TYPE=[];a.resize(64,3);
+ var b:TYPE=[];b.resize(64,4);
+ var c:TYPE=[];c.resize(64,5);
+ var v=START[..4];
+ BEFORE relay(a); AFTER print(a.len,b.len,c.len);
+}""".replace("TYPE",ty).replace("ACTION",action).replace("START",start)
+                    src = src.replace("BEFORE",before).replace("AFTER",after)
+                    row = self.verify(src,"bounded-fill" if bounded else "fill-loop",
+                                      allow,manual=not bounded)
+                    if allow:
+                        self.assertIn("prior views" if start=="a" else "slice bindings",
+                                      row["evidence"]["ownership"])
+
     def test_lifetime_holders_across_calls(self):
         start = """fn fill(out:u8[>..]&,n:i64){for i in n {out.push(42);}}
 fn relay(b:u8[>..]&){fill(b,24);}

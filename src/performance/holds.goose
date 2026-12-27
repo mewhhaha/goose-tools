@@ -102,7 +102,7 @@ fn perf_prior_loan(
 }
 
 // A lexical scope can outlive a loan. Release the veto only for a
-// local immutable reference with every use consumed in a statement
+// reference whose binding never changes, with every use consumed in a statement
 // already completed in the declaration's block. A loop containing both
 // the read and the growth is one such statement, so a back edge cannot
 // accidentally turn a live reference into an expired one.
@@ -188,12 +188,15 @@ fn perf_ended(
     fuel: i64&
 ) -> bool {
     let s = p.symbols[symbol];
-    if (s.flags & ~S_PARAMETER) != 0 ||
-        x.changed[symbol] ||
-        s.node < 0 ||
-        s.type_id < 0 { return false; }
+    if x.changed[symbol] || s.node < 0 || s.type_id < 0 { return false; }
     let ty = p.types[s.type_id];
     let d = p.nodes[s.node];
+    let local_slice = s.flags == S_MUTABLE &&
+        ty.kind == TY_SLICE &&
+        d.kind == N_VARIABLE &&
+        (d.flags & F_VAR) != 0 &&
+        !x.links[s.node].exposed;
+    if (s.flags & ~S_PARAMETER) != 0 && !local_slice { return false; }
     let simple = life_is_ref(p, s.type_id) &&
         ty.element >= TYPE_BOOL &&
         ty.element <= TYPE_F64;
@@ -204,7 +207,9 @@ fn perf_ended(
     if !simple &&
         !holder ||
         d.symbol != symbol ||
-        (d.flags & (F_VAR | F_MULTI | F_SYNTHETIC | F_REUSABLE | F_LINEAR_MOVE)) != 0 {
+        (d.flags & F_VAR) != 0 &&
+        !local_slice ||
+        (d.flags & (F_MULTI | F_SYNTHETIC | F_REUSABLE | F_LINEAR_MOVE)) != 0 {
         return false;
     }
     var container_id = x.links[s.node].parent;

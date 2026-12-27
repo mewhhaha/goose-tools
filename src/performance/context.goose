@@ -15,6 +15,7 @@ struct PerfLink {
     query: bool = false,
     bounded_growth: bool = false,
     live: bool = false,
+    exposed: bool = false,
 }
 
 root struct PerfContext {
@@ -123,7 +124,11 @@ fn perf_context(p: const Program&, scopes: const Scopes&, walked: const bool[:],
             var capture = node_captures(p, id);
             while capture >= 0 {
                 let held = p.nodes[capture];
-                if held.symbol >= 0 { x.changed[held.symbol] = true; }
+                if held.symbol >= 0 {
+                    x.changed[held.symbol] = true;
+                    let decl = p.symbols[held.symbol].node;
+                    if decl >= 0 { x.links[decl].exposed = true; }
+                }
                 capture = held.next;
             }
             perf_link(x, n.right, id);
@@ -142,6 +147,8 @@ fn perf_context(p: const Program&, scopes: const Scopes&, walked: const bool[:],
                     target.symbol >= 0 &&
                     (target.type_id < 0 || p.types[target.type_id].kind != TY_REF || n.integer == T_DOTASSIGN) {
                     x.changed[target.symbol] = true;
+                    let decl = p.symbols[target.symbol].node;
+                    if k == N_MULTI_ASSIGN && decl >= 0 { x.links[decl].exposed = true; }
                 }
                 if k != N_MULTI_ASSIGN { break; }
                 a = target.next;
@@ -149,7 +156,11 @@ fn perf_context(p: const Program&, scopes: const Scopes&, walked: const bool[:],
         }
         if k == N_UNARY && n.integer == T_BITAND && n.left >= 0 {
             let v = p.nodes[n.left];
-            if v.kind == N_NAME && v.symbol >= 0 { x.changed[v.symbol] = true; }
+            if v.kind == N_NAME && v.symbol >= 0 {
+                x.changed[v.symbol] = true;
+                let decl = p.symbols[v.symbol].node;
+                if decl >= 0 { x.links[decl].exposed = true; }
+            }
         }
         if k == N_BLOCK ||
             k == N_CALL ||

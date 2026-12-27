@@ -445,9 +445,20 @@ provenance. Check aggregate holders, earlier arguments, partially built expressi
 assignment targets and active iteration views. For example, `consume(a[..], grow(a))`
 may hold the slice during `grow`. A completed scalar read or print can end a local
 view's use, but a deferred read or a later iteration can keep it alive.
+
+A local `var` slice that was never rebound or exposed can also have a last use.
+For a live mutable slice of plain scalar elements, check its initial storage and
+**every** direct `=` or `.=` binding, including both simple arms of a choice.
+An indexed scalar store changes the element, not the descriptor. A captured
+binding, a borrowed descriptor, an escaping element or an unknown write vetoes
+this proof. For example, `var v = b[..]; v = c[..]; grow(a); print(v);` can
+pass with three distinct arrays. Changing either binding to `a[..]` blocks
+the suggestion. The pinned checker can reject a resize even after the program
+has rebound the slice.
+
 A nested record or fixed array can hold several loans. Follow read-only field and
 element selections through to the builtin that consumes them or a scalar copied by value. To claim separation
-for a returned or conditional slice, require an immutable binding and check **every**
+for a returned slice or a conditional using exported provenance, require an immutable binding and check **every**
 local owner in goosew's exact provenance list. An overwritten field or an escaped
 projection cannot establish separation from the final list alone.
 Unknown holders veto the resize suggestion. Both inputs to a concatenation must

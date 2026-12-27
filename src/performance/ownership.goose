@@ -203,6 +203,124 @@ fn perf_loan(
     return true;
 }
 
+// Conditional slice values are safe here only if both alternatives
+// are simple selections of storage separate from the destination.
+// No source-level evaluation or assumption about the predicate.
+recursive fn perf_separate_binding(
+    p: const Program&,
+    x: const PerfContext&,
+    dst: PerfRegion,
+    id: i64,
+    depth: i64,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || fuel <= 0 || id < 0 { return false; }
+    fuel--;
+    let n = p.nodes[id];
+    if n.kind != N_IF {
+        let r = perf_region(p, x, PerfPath {}, id, fuel);
+        return perf_separate_inputs(p, x, dst, r, 13, fuel);
+    }
+    if n.right < 0 ||
+        n.third < 0 ||
+        (n.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_REFERENCE |
+            F_LINEAR_MOVE | F_RETURN_MOVE | F_REUSABLE)) != F_CHECKED { return false; }
+    for arm in [n.right, n.third] {
+        let branch = p.nodes[arm];
+        if branch.kind != N_BLOCK ||
+            branch.first < 0 ||
+            branch.right >= 0 ||
+            p.nodes[branch.first].next >= 0 ||
+            (p.nodes[branch.first].flags & F_TAIL) == 0 ||
+            !perf_separate_binding(p, x, dst, branch.first, depth - 1, fuel) { return false; }
+    }
+    return true;
+}
+
+// An indexed scalar store can change a byte, never the binding. A
+// borrow of the element is a different case and stays unsupported.
+fn perf_writes_element(p: const Program&, x: const PerfContext&, base: i64, index: i64) -> bool {
+    let n = p.nodes[index];
+    let up = x.links[index].parent;
+    if up < 0 ||
+        n.kind != N_INDEX ||
+        n.left != base ||
+        n.type_id < TYPE_BOOL ||
+        n.type_id > TYPE_F64 ||
+        (n.flags & (F_CHECKED | F_REFERENCE | F_LINEAR_MOVE | F_DISPATCH)) != F_CHECKED {
+        return false;
+    }
+    let store = p.nodes[up];
+    return store.kind == N_ASSIGN &&
+        store.left == index &&
+        store.integer == T_ASSIGN &&
+        (store.flags & (F_CHECKED | F_LINEAR_MOVE | F_DISPATCH)) == F_CHECKED;
+}
+
+// A slice assignment (= or .=) rebinds the descriptor. Like
+// life_mod_find_reads, distinguish it from a write through a reference.
+// The final exported provenance cannot describe earlier bindings. Check
+// the initializer and every whole assignment, including later iterations
+// and earlier targets the lifetime checker may still keep live.
+fn perf_disjoint_bindings(
+    p: const Program&,
+    x: const PerfContext&,
+    symbol: i64,
+    dst: PerfRegion,
+    fuel: i64&,
+    blocker: i64&
+) -> bool {
+    let s = p.symbols[symbol];
+    if s.flags != S_MUTABLE || s.node < 0 || s.type_id < 0 ||
+        x.links[s.node].exposed { return false; }
+    let ty = p.types[s.type_id];
+    let d = p.nodes[s.node];
+    let container_id = x.links[s.node].parent;
+    if ty.kind != TY_SLICE ||
+        ty.element < TYPE_BOOL ||
+        ty.element > TYPE_F64 ||
+        ty.storage != 0 ||
+        ty.length_storage >= 0 ||
+        (ty.flags & ~TF_CONST) != 0 ||
+        d.kind != N_VARIABLE ||
+        d.symbol != symbol ||
+        d.right < 0 ||
+        d.first >= 0 ||
+        p.nodes[d.right].next >= 0 ||
+        (d.flags & (F_VAR | F_MULTI | F_SYNTHETIC | F_REUSABLE | F_REFERENCE |
+            F_LINEAR_MOVE | F_CHECKED)) != (F_VAR | F_CHECKED) ||
+        container_id < 0 ||
+        p.nodes[container_id].kind != N_BLOCK { return false; }
+    if !perf_separate_binding(p, x, dst, d.right, 8, fuel) { return false; }
+    var edge = x.first_read[symbol];
+    var assigned = false;
+    while edge >= 0 && fuel > 0 {
+        fuel--;
+        let at = x.reads[edge].id;
+        edge = x.reads[edge].next;
+        let up = x.links[at].parent;
+        if up < 0 || perf_statement(p, x, at, container_id, fuel) < 0 { return false; }
+        let n = p.nodes[up];
+        if n.kind != N_ASSIGN || n.left != at {
+            if !perf_writes_element(p, x, at, up) &&
+                !perf_observed_projection(p, x, at, fuel) { return false; }
+            continue;
+        }
+        if n.right < 0 ||
+            p.nodes[n.right].next >= 0 ||
+            p.nodes[at].type_id != s.type_id ||
+            (n.integer != T_ASSIGN && n.integer != T_DOTASSIGN) ||
+            (n.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC |
+                F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE)) != F_CHECKED { return false; }
+        if !perf_separate_binding(p, x, dst, n.right, 8, fuel) {
+            blocker = n.token;
+            return false;
+        }
+        assigned = true;
+    }
+    return fuel > 0 && (!x.changed[symbol] || assigned);
+}
+
 fn perf_unloaned(
     p: const Program&,
     scopes: const Scopes&,
@@ -211,6 +329,7 @@ fn perf_unloaned(
     dst: PerfRegion,
     fuel: i64&,
     ended: bool&,
+    separate_bindings: bool&,
     blocker: i64&
 ) -> bool {
     let owner = perf_owner(p, scopes, site);
@@ -225,11 +344,14 @@ fn perf_unloaned(
         let s = p.symbols[symbol];
         if perf_active(scopes, s.scope, n.scope, fuel) &&
             perf_loan(p, x, symbol, dst, fuel) {
-            if !perf_ended(p, x, symbol, site, fuel) {
-                blocker = p.nodes[s.node].token;
+            if perf_ended(p, x, symbol, site, fuel) {
+                ended = true;
+            } else if perf_disjoint_bindings(p, x, symbol, dst, fuel, blocker) {
+                separate_bindings = true;
+            } else {
+                if blocker < 0 { blocker = p.nodes[s.node].token; }
                 return false;
             }
-            ended = true;
         }
         edge = x.views[edge].next;
     }
@@ -285,7 +407,17 @@ recursive fn perf_growth_paths(
     }
     let site = if path.count == 0 { op.site } else { path.calls[0] };
     if op.resize &&
-        !perf_unloaned(p, scopes, x, site, dst, audit.fuel, audit.ended, audit.blocker) {
+        !perf_unloaned(
+            p,
+            scopes,
+            x,
+            site,
+            dst,
+            audit.fuel,
+            audit.ended,
+            audit.separate_bindings,
+            audit.blocker
+        ) {
         audit.reason = "possible-loan";
         return false;
     }
@@ -389,6 +521,9 @@ fn perf_growth_safe(
         }
         else if other_input >= 0 {
             "both inputs separate from destination"
+        }
+        else if audit.separate_bindings {
+            "checked mutable slice bindings separate from destination"
         }
         else if audit.ended {
             "prior views no longer live at growth"
