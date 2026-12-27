@@ -499,6 +499,24 @@ fn main() {
     "reuse-suffix": query("rfind(s,t)", "ends_with(s,t)", HIT, "a >= 0 && a + t.len == s.len", suffix=True),
     "reverse-comparison": query("compare(s,t)", "compare(t,s)", "a + b*3", "-a"),
     "reuse-prefix-test": query("starts_with(s,t)", "find(s,t) != 0", BOTH, "!a"),
+    "reuse-prefix-test/adjacent": ("""
+import std;
+fn pair(s:const u8[:],t:const u8[:])->i64{
+    let a=find(s,t)==0;
+    let b=starts_with(s,t);
+    return (if a {1}else{0})+(if b {3}else{0});
+}
+fn main(){
+    var buf:u8[>..]=[];buf.resize(159,97);
+    var pat:u8[>..]=[];pat.resize(38,97);
+    var total=0;
+    for it in 393216{
+        buf[3]=(98+it%2) as! u8;
+        total+=pair(buf[2..152],buf[3..41]);
+    }
+    print(total);
+}
+""", "find(s,t)==0;\n    let b=starts_with(s,t)", "starts_with(s,t);\n    let b=a"),
     "reuse-byte-test": query("contains(s,q)", "position(s,q) < 0", BOTH, "!a"),
     "repeat-trim": ("""
 import std;

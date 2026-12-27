@@ -1769,6 +1769,83 @@ fn go(out:u8[>..]&,s:const u8[:],n:i64,k:i64){
 fn main(){var a:u8[>..]=[];a.resize(64,0);go(a,"12345",3,1);print(a.len);}""".replace("OWNER", owner)
                 self.verify(source, "resize-tail-copy", allow, "possible-overlap", manual=True)
 
+    def test_keep_the_prefix_check(self):
+        for label, relation, inputs, allow in [
+            ("first", "==", 'run("xya","a");', True),
+            ("negate", "!=", 'run("abcd","ab");', True),
+            ("long", "==", 'run("abcdefghi","k");', True),
+            ("alias", "==", 'run(v[..113],v[1..3]);', True),
+            ("repeated", "!=", 'for i in 12{run("xya","a");}', True),
+            ("mixed", "==", 'run("abc","a");run("aaa","");', False),
+            ("empty", "!=", 'run("abc","");', False),
+            ("too-long", "==", 'run("abc","zzzz");', False),
+        ]:
+            with self.subTest(case=label):
+                gap = "; // keep 🪿\r\n    /* same inputs */ let second = "
+                pre = "import std;\r\nfn run(s:const u8[:],t:const u8[:]){\r\n    let first = "
+                post = (";\r\n    print(first,second);\r\n}\r\nfn main(){"
+                        "var v:u8[>..]=[];v.resize(113,97);" + inputs + "}\r\n")
+                old = f"find(s, t) {relation} 0{gap}starts_with(s,t)"
+                row = self.verify(pre + old + post, "reuse-prefix-test", allow, "needle-size")
+                if not allow:
+                    continue
+                invert = "!" if relation == "!=" else ""
+                expected = f"{invert}starts_with(s,t){gap}{invert}first"
+                self.assertEqual(row["fix"]["newText"], expected)
+                self.assertEqual(edit((pre+old+post).encode(), [row["fix"]]).decode(), pre+expected+post)
+                self.assertEqual(row["evidence"]["fact"], "same prefix predicate in consecutive bindings")
+                self.assertNotIn("ceiling",row["evidence"])
+                self.assertEqual(row["range"]["start"], {"line":2, "character":len("    let first = ")})
+                self.assertEqual(row["range"]["end"]["line"], 3)
+                status, raw, _ = lint("--performance-only", "--json", "--explain-skipped", self.path)
+                self.assertEqual((status, raw.strip()), (0, "[]"))
+
+    def test_prefix_reuse_when_the_scan_stays(self):
+        for label, inputs, maximum in [
+            ("single", 'run("abcd","zzzz");', 1),
+            ("second", 'run("abcd","bcd");', 2),
+            ("overlap", "run(v[..113],v[1..3]);", 2),
+        ]:
+            with self.subTest(case=label):
+                source = """import std;
+fn run(s:const u8[:],t:const u8[:]){
+    let a=find(s,t)==0;let marker=3;let b=starts_with(s,t);print(a,b,marker);
+}
+fn main(){var v:u8[>..]=[];v.resize(113,97);INPUTS}""".replace("INPUTS", inputs)
+                first, pair = self.run_lint(source,int(maximum==1),"--explain-skipped")
+                self.assertEqual((first["rule"],pair["rule"]),("prefix-test","reuse-prefix-test"))
+                self.assertNotIn("fix",first)
+                self.assertEqual(pair["evidence"]["ceiling"],1)
+                self.assertEqual(pair["evidence"]["maximum"],maximum)
+                if maximum==1:
+                    self.assertEqual(pair["fix"]["newText"],"a")
+                else:
+                    self.assertEqual(pair["evidence"]["skipped"],"search-window")
+                    self.assertEqual(self.run_lint(source,0),[])
+
+    def test_keep_prefix_limits(self):
+        for label, first, second, between in [
+            ("reversed", "rfind(s,t)==0", "starts_with(s,t)", ""),
+            ("wrong", "find(s,t)>0", "starts_with(s,t)", ""),
+            ("tail", "find(s,t)==0", "ends_with(s,t)", ""),
+            ("different", "find(s,t)==0", "starts_with(t,s)", ""),
+            ("note", "find(s,t)/*why*/==0", "starts_with(s,t)", ""),
+            ("second-note", "find(s,t)==0", "starts_with(s,/*why*/t)", ""),
+            ("gap", "find(s,t)!=0", "starts_with(s,t)", "let z=s.len;"),
+            ("effect", "find(s,t)==0", "starts_with(s,t)", "print(a);"),
+            ("view", "find(s,t)==0", "starts_with(v,t)", ""),
+        ]:
+            with self.subTest(case=label):
+                source = f"""import std;
+fn pair(s:const u8[:],t:const u8[:]){{
+ let v=s[..];let a={first};{between}let b={second};print(a,b);
+}}
+fn main(){{pair("foo","bar");}}"""
+                self.path.write_text(source)
+                status, raw, err = lint("--performance-only","--json",self.path)
+                self.assertIn(status,(0,1),(source,raw,err))
+                self.assertTrue(all("starts_with(" not in r["fix"]["newText"] for r in json.loads(raw)))
+
     def test_inverted_prefix_reuse_needs_a_scan(self):
         for label, s, t, allow in [
             ("fits", "xyz", "xx", True),
@@ -1784,7 +1861,7 @@ fn main(){run("S","T");}""".replace('"S"', json.dumps(s)).replace('"T"', json.du
                 rows = self.run_lint(source, int(allow), "--explain-skipped")
                 row, = [r for r in rows if r["rule"] == "reuse-prefix-test"]
                 if allow:
-                    self.assertEqual(row["fix"]["newText"], "!a")
+                    self.assertEqual(row["fix"]["newText"], "!starts_with(s,t);let b=!a")
                 else:
                     self.assertNotIn("fix", row)
                     self.assertEqual(row["evidence"]["skipped"], "needle-size")
@@ -1840,17 +1917,11 @@ fn main(){
 }""".replace("FIRST",before).replace("SECOND",after).replace("INPUTS",inputs)
                 with self.subTest(rule=rule, before=before, case=label):
                     if rule == "reuse-prefix-test":
-                        # The earlier find == 0 has its own independent proof.
-                        # A long known miss can qualify for that edit alone.
-                        rc = int(maximum <= 2 or label == "long-literal")
-                        first, row = self.run_lint(source, rc, "--explain-skipped")
-                        self.assertEqual((first["rule"],row["rule"]), ("prefix-test",rule))
-                        self.assertEqual("fix" in first, label == "long-literal")
-                        self.assertEqual("fix" in row, maximum <= 2)
-                        if maximum > 2:
-                            self.assertEqual(row["evidence"]["skipped"], "search-window")
-                    else:
-                        row = self.verify(source, rule, maximum <= 2, "search-window")
+                        row = self.verify(source,rule,True)
+                        self.assertEqual(row["fix"]["newText"], "starts_with(s,t);let b=a")
+                        self.assertNotIn("ceiling",row["evidence"])
+                        continue
+                    row = self.verify(source, rule, maximum <= 2, "search-window")
                     evidence = row["evidence"]
                     self.assertEqual(evidence.get("ceiling"), 2)
                     self.assertEqual(evidence.get("maximum"), maximum)

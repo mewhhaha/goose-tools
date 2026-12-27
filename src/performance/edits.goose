@@ -150,6 +150,16 @@ fn perf_replacement(
         }
         return;
     }
+    if row.rule == "reuse-prefix-test" && row.expression >= 0 {
+        // Preserve the separator, comments, line endings and second
+        // binding verbatim. For != 0 negate the predicate and then
+        // negate that binding to recover the positive boundary test.
+        let first = p.nodes[row.evidence.query].token;
+        let check = p.nodes[row.expression].token;
+        if row.negate { out.push('!'); }
+        out.append(p.text[p.tokens[check].start..p.tokens[check + 5].end]);
+        out.append(p.text[p.tokens[first + 7].end..p.tokens[check].start]);
+    }
     if row.negate {
         out.push('!');
     }

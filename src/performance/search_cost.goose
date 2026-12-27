@@ -398,11 +398,19 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
             row.evidence.metric = "candidate starts in the first search";
             row.evidence.minimum = 1;
             row.evidence.maximum = if result.starts < PERF_MAX { result.starts } else { -1 };
-            row.evidence.ceiling = PERF_SEARCH_LIMIT;
-            if result.starts > PERF_SEARCH_LIMIT {
+            // An adjacent predicate pair can eliminate find altogether.
+            // If that is impossible, retaining find for two booleans
+            // has lost even when the second start was a guaranteed hit.
+            let ceiling = if row.rule == "reuse-prefix-test" { 1 } else { PERF_SEARCH_LIMIT };
+            row.evidence.ceiling = ceiling;
+            if result.starts > ceiling {
                 row.evidence.blocker = result.limiting_call;
                 row.evidence.skipped = "search-window";
-                row.detail = "No edit. A long first search can dominate a cheap second test. Reuse was slower in measured examples. A short enough search was not established for every call.";
+                row.detail = if ceiling == 1 {
+                    "No edit. Keeping find for two prefix tests took longer even with a guaranteed hit at the second start. The scan could not be removed as part of this pair."
+                } else {
+                    "No edit. A long first search can dominate a cheap second test. Reuse was slower in measured examples. A short enough search was not established for every call."
+                };
                 return false;
             }
             if result.repeated {

@@ -100,6 +100,33 @@ def check(path, label, src, count, trap, *, witness=None, controls=()):
               "trap" if trap else "output", "WAT loops/selected calls", stats, after, flush=True)
 
 
+def check_kept_boundary(path):
+    # The first edit covers both adjacent initializers, preserving the
+    # comment, trailing semicolons and original CRLF between them.
+    body = b"""import std;
+fn run(s:const u8[:],t:const u8[:]){
+    let a=find(s,t)==0; // keep
+    let b=starts_with(s,t);
+    print(a,b);
+    let c=find(s,t)!=0;
+    let d=starts_with(s,t);
+    print(c,d);
+}
+""".replace(b"\n", b"\r\n")
+    program = body + br"""fn main(){
+    run("\x00ab","\0");run("a\xff","\xff");run("zz","b");
+    run("01234567890123456789","9");run("aaaaaaaa","aa");
+    var v:u8[>..]=[];v.resize(113,97);v[0]=42;
+    run(v[..113],v[1..39]);run(v[..113],v[..38]);
+}
+"""
+    check(path, "keep-boundary", program, 2, False)
+    check(path, "keep-boundary/exits", body + b"""fn main(){
+    run("","");run("a","");run("","a");run("a","abc");
+}
+""", 2, False, witness=program)
+
+
 def check_composed(path):
     # The number of initial pushes establishes a later removal count.
     # Check each edit on its own and check all three in one patch.
@@ -173,6 +200,7 @@ def main():
         check_enclosing_values(path)
         check_runtime_controls(path)
         check_composed(path)
+        check_kept_boundary(path)
         for name, count in EDITS.items():
             check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
         # Retain exact matches, early misses and a NUL in the original

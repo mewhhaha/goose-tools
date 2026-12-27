@@ -139,6 +139,48 @@ fn perf_question(q: PerfQuery) -> const u8[:] {
     return "";
 }
 
+// When find(...) == 0 comes first, reusing that result can keep
+// the expensive search and drop the cheap test. Keep the actual
+// boundary call instead. Both inferred lets must be adjacent in the
+// same live block, with the very same symbols in both argument slots.
+// The first binding is the only name introduced between the calls.
+fn perf_keep_boundary(
+    p: const Program&,
+    first: PerfQuery,
+    second: PerfQuery,
+    rows: LintRow[>..]&
+) -> bool {
+    if first.name != "find" ||
+        second.name != "starts_with" ||
+        second.binding != first.last + 3 ||
+        first.last != first.binding + 9 ||
+        token_is(p, first.binding, "starts_with") ||
+        rows.len == 0 { return false; }
+    var pair = rows[rows.len - 1];
+    if pair.rule != "prefix-test" || pair.evidence.query != first.call {
+        return false;
+    }
+    let a = p.nodes[first.call];
+    let b = p.nodes[second.call];
+    if !token_is(p, b.token, "starts_with") ||
+        p.tokens[a.token].source != p.tokens[b.token].source ||
+        p.tokens[first.last].end > p.tokens[b.token].start ||
+        p.nodes[a.first].symbol != p.nodes[b.first].symbol ||
+        p.nodes[p.nodes[a.first].next].symbol != p.nodes[p.nodes[b.first].next].symbol {
+        return false;
+    }
+    // Own the entire pair with one replacement. Never offer an edit to
+    // either initializer separately within this range.
+    pair.rule = "reuse-prefix-test";
+    pair.detail = "Only offset zero matters. The next binding already tests that exact prefix. Keep one starts_with call and reuse its boolean instead of scanning for an index.";
+    pair.d.end = p.tokens[second.last].end;
+    pair.reuse = first.binding;
+    pair.expression = second.call;
+    pair.negate = first.test < 0;
+    rows[rows.len - 1] = pair;
+    return true;
+}
+
 fn perf_boolean_pair(
     p: const Program&,
     first: PerfQuery,
@@ -150,6 +192,7 @@ fn perf_boolean_pair(
     var rule: const u8[:] = "reuse-byte-test";
     var why: const u8[:] = "The search repeats a byte membership check on unchanged inputs. Reuse its boolean, inverted if the tests have opposite polarity.";
     if kind == "prefix" {
+        if perf_keep_boundary(p, first, second, rows) { return true; }
         rule = "reuse-prefix-test";
         why = "The second query retests the same prefix. A first match at offset zero means starts_with, even for an empty needle. Reuse the earlier boolean.";
     } else if kind == "occurrence" {
@@ -374,11 +417,15 @@ fn perf_bindings(
                         arg = p.nodes[arg].next;
                     }
                 }
+                let combined = rows[rows.len - 1].rule == "reuse-prefix-test" &&
+                    rows[rows.len - 1].expression >= 0;
                 rows[rows.len - 1].evidence = PerfEvidence {
                     token: prev.binding,
-                    fact: "earlier result",
+                    fact: if combined {
+                        "same prefix predicate in consecutive bindings"
+                    } else { "earlier result" },
                     input: p.nodes[prev.call].first,
-                    search_direction: if prev.name == q.name { 0 }
+                    search_direction: if combined || prev.name == q.name { 0 }
                     else if prev.name == "find" { 1 }
                     else if prev.name == "rfind" { -1 }
                     else { 0 },

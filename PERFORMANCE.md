@@ -121,7 +121,7 @@ print(a, b, buf);
 | `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. |
 | `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. |
 | `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. |
-| `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Reuse the boolean, inverting it for the opposite question. |
+| `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Keep the boundary test for adjacent bindings where possible. Reuse the boolean with the correct polarity. |
 | `first-byte-test` | Byte `position` is compared to zero and the first four bytes exclude the needle | Guard the empty slice and compare one byte. |
 | `prefix-test` | A byte `find` tests offset zero with a 1–16 byte needle and must try at least five starts. | Guard length and the first byte before comparing the prefix. |
 | `repeat-trim` | An observed view comes from an inner trim covering the same boundary and removing at most four bytes. | Keep the inner call. |
@@ -199,7 +199,15 @@ for performance results without unrelated compiler warnings.
    search direction. A single-byte offset-zero test becomes `s.len > 0 && s[0] == q`, or
    `s.len == 0 || s[0] != q` for inequality. Short circuiting protects the empty slice. The direct
    edit requires immutable `const u8[:]` and `u8` parameters and introduces no function lookup.
-6. **Direct tests.** The whole initializer of an inferred `let`, the full condition of `if` or
+6. **Adjacent prefix predicates.** For consecutive inferred bindings such as
+   `let a = find(s, t) != 0; let b = starts_with(s, t);`, keep the cheaper operation.
+   One edit produces `let a = !starts_with(s, t); let b = !a;`. Both helpers have
+   already been checked on the same symbols. Keep the actual boundary call from
+   the second initializer. The first binding is the only name introduced between
+   the two and must not shadow the helper. The separator and second declaration
+   remain byte-for-byte, including comments and line endings. There is no separate
+   overlapping edit of `find`. This form removes the search even on a long miss.
+7. **Direct tests.** The whole initializer of an inferred `let`, the full condition of `if` or
    `while` and an explicit, single-value `return` can use the guarded byte test. For a byte slice
    needle, `find(s, t) == 0` becomes
    `t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)`.
@@ -237,7 +245,10 @@ The **cost checks** for these proofs are separate.
   unchanged const slice parameters. For literals, the checker supplies the
   decoded bytes of short patterns for an exact comparison. Take the largest bound
   over paired callers and flag the limiting call with `search-window`.
-  Equal queries and a leading `starts_with` do not require this bound. This
+  For two prefix predicates, if the edit has to keep `find`, the ceiling falls
+  to one. Keeping the scan for a guaranteed hit at the second position has
+  also lost time. An adjacent pair that eliminates `find`, equal queries
+  and a leading `starts_with` do not require this bound. This
   policy can miss profitable long scans, including searches in both directions
   that fail after checking the whole input.
 - For a search followed by a boundary test, also check whether a loop can repeat
