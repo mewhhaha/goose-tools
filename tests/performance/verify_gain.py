@@ -101,37 +101,60 @@ def checked_patch(src, original, changed):
     return patch
 
 
-def check(path, rounds, diff):
+def check(path, rounds, diff, inputs=()):
     original = path.read_bytes()
+    if any(not p.is_file() for p in inputs):
+        raise ValueError("each --input must be a regular file")
+    # Freeze input bytes before running any code. Compare every profile
+    # and edit combination with the same baseline output for that case.
+    cases = [p.read_bytes() for p in inputs] or [b""]
+    outputs = [None] * len(cases)
+    checks = []
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp).resolve() / path.name
         src.write_bytes(original)
         rows = read_edits(src)
-        checks = []
-        output = None
         for profile in ("-O0", "-O2"):
             before = executable(src, original, profile, "original")
             for indexes, changed in variants(original, rows):
                 after = executable(src, changed, profile, "edited")
-                stats, output = measure.collect(
-                    [before, after], rounds, wanted=output, program=lambda cmd: command(cmd, src.parent))
-                groups = consistent_gain(stats)
-                checks.append(dict(edits=indexes, profile=profile, after=digest(changed),
-                                   groups=groups, passed=all(g["passed"] for g in groups), **stats))
-        passed = all(check["passed"] for check in checks)
+                for i, payload in enumerate(cases):
+                    def run(cmd, data=payload):
+                        return command(cmd, src.parent, data=data)
+
+                    stats, outputs[i] = measure.collect(
+                        [before, after], rounds, wanted=outputs[i], program=run)
+                    groups = consistent_gain(stats)
+                    result = dict(edits=indexes, profile=profile, after=digest(changed),
+                                  groups=groups, passed=all(g["passed"] for g in groups), **stats)
+                    if inputs:
+                        result["input"] = i
+                    checks.append(result)
+        passed = all(result["passed"] for result in checks)
         patch = checked_patch(src, original, changed) if passed and diff else b""
         if path.read_bytes() != original:
             raise ValueError("benchmark changed during measurement")
-        return dict(file=path.name, machine=platform.machine(), source=digest(original),
-                    after=digest(changed), stdout_sha256=digest(output[0]), passed=passed,
-                    edits=[dict(rule=r["rule"], range=r["range"]) for r in rows],
-                    checks=checks), patch
+        if any(p.read_bytes() != data for p, data in zip(inputs, cases)):
+            raise ValueError("benchmark input changed during measurement")
+        report = dict(file=path.name, machine=platform.machine(), source=digest(original),
+                      after=digest(changed), passed=passed, checks=checks,
+                      edits=[dict(rule=r["rule"], range=r["range"]) for r in rows])
+        if inputs:
+            report["inputs"] = [dict(sha256=digest(data), bytes=len(data),
+                                     stdout_sha256=digest(output[0]))
+                                for data, output in zip(cases, outputs)]
+        else:
+            report["stdout_sha256"] = digest(outputs[0][0])
+        return report, patch
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", type=Path, help="Trusted .goose file. Compiled and executed.")
     parser.add_argument("--rounds", type=int, default=32, help="Even number of pairs, at least 32.")
+    parser.add_argument("--input", type=Path, action="append", default=[], metavar="FILE",
+                        help="Feed this file to stdin. Repeat for independent required cases. "
+                             "Default: empty stdin.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true", help="Include all samples and SHA-256 digests.")
     mode.add_argument("--diff", action="store_true",
@@ -142,7 +165,7 @@ def main():
     if args.benchmark.suffix != ".goose" or not args.benchmark.is_file():
         parser.error("expected a trusted .goose benchmark file")
     try:
-        report, patch = check(args.benchmark, args.rounds, args.diff)
+        report, patch = check(args.benchmark, args.rounds, args.diff, args.input)
     except (AssertionError, KeyError, OSError, subprocess.SubprocessError, ValueError) as err:
         parser.error(str(err) or "failed to verify the benchmark or edit set")
     if args.json:
@@ -151,6 +174,8 @@ def main():
         stream = sys.stderr if args.diff else sys.stdout
         for result in report["checks"]:
             names = ", ".join(f"{i+1} {report['edits'][i]['rule']}" for i in result["edits"])
+            if "input" in result:
+                names = f"input {result['input'] + 1} · " + names
             print(result["profile"], names, "elapsed %", result["paired_percent"][1],
                   "CPU %", result["cpu"]["paired_percent"][1],
                   "passed" if result["passed"] else "gain unconfirmed", file=stream)

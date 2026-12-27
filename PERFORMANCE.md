@@ -1066,8 +1066,8 @@ stores rise. Use the uninstrumented timing script for wall time.
 For a stronger test, use a **trusted** standalone Goose benchmark with fixed inputs and
 a printed checksum. The following command **compiles and runs the benchmark** on
 Linux x86-64. Normal lint never runs it. Use the same toolchain as above. The file is
-copied into a temporary directory, so use only the standard library, no sibling files,
-input, arguments or side effects. Include the same consumers, aliasing and proportions
+copied into a temporary directory. Use only the standard library. Avoid sibling
+files, arguments and side effects. Include the same consumers, aliasing and proportions
 of early exits as the workload you care about. Make each run long enough that startup
 is a small fraction of it.
 
@@ -1075,18 +1075,31 @@ is a small fraction of it.
 python3 -B tests/performance/verify_gain.py /path/to/bench.goose --rounds 48 --diff >build/bench.patch
 ```
 
+When the benchmark reads stdin, repeat `--input FILE` to require a gain on
+**each case**. For example, test a search on both early hits and misses.
+
+```sh
+python3 -B tests/performance/verify_gain.py /path/to/bench.goose \
+    --input early.bin --input misses.bin --rounds 48 --json
+```
+
+With no files the program gets empty stdin. Otherwise the harness reads each
+file once before the trials and checks for changes before returning a patch.
+Each case gets its own expected output. Timing includes process startup and
+input handling. Use up to 4096 bytes per `read_stdin` call.
+
 This command obtains actual CLI edits and measures each one in isolation, then their
 union, against the same original. For each comparison, in **each** profile (`-O0`, `-O2`),
 order (original first, edited first) and metric (elapsed, child CPU), it requires
 at least 75% of pairs to improve by at least 2% **and** at least 2% less total time.
 A single failure withholds the entire patch. The thresholds are a conservative
 decision rule for these data. They cannot establish a universal speedup or predict
-a different mix of inputs. All executions must exit successfully with the same
-nonempty stdout and empty stderr, including warm-ups. Matching a checksum cannot
+a different mix of inputs. All executions of a given case must exit successfully
+with identical nonempty stdout and empty stderr, including warm-ups. Matching a checksum cannot
 prove equivalence on untested inputs.
 
 Use `--json` instead of `--diff` to see individual samples, group totals, edit indexes
-(zero based), source hashes and a digest of stdout. The harness never applies edits to
+and input indexes (zero based), source and input hashes and a digest of each output. The harness never applies edits to
 the input. On exit 0, `--diff` has verified the patch against the measured bytes in
 scratch. Its paths are relative to the benchmark’s directory. Exit 1 means a gain
 was not established. Exit 2 means verification failed, for example because there was

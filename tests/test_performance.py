@@ -213,6 +213,58 @@ class Performance(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     measure.collect(["a", "b"], 32, wanted=(b"x", b""), program=lambda _: result)
 
+    def test_gain_gate_keeps_inputs_separate(self):
+        from unittest.mock import patch
+        from performance import verify_gain as gate
+
+        original = COSTS.with_name("resets.goose").read_bytes()
+        self.entry.write_bytes(original)
+        files = [self.entry.with_name(name) for name in ("early", "miss")]
+        payloads = [b"a", b"b"*4096+b"\x00"]
+        outputs = [(b"one", b""), (b"two", b"")]
+        real = gate.command
+        seen = []
+
+        def command(args, directory, codes=(0,), *, data=None):
+            if isinstance(args[0], tuple):
+                seen.append((args[0], data))
+                return outputs[payloads.index(data)]
+            return real(args, directory, codes, data=data)
+
+        def sample(pair, rounds, *, program, wanted):
+            i = len(seen)//2 % 2
+            self.assertEqual(wanted, outputs[i] if len(seen)>=4 else None)
+            for executable in pair:
+                self.assertEqual(program([executable]), outputs[i])
+                self.assertEqual(seen[-1][1], payloads[i])
+            if mutate and len(seen) == 2:
+                files[-1].write_bytes(b"changed")
+            cost = 101 if losing and len(seen)==20 else 90
+            rows = [(100, cost)]*rounds
+            return dict(rounds=rounds, samples_ms=rows, cpu=dict(samples_ms=rows)), outputs[i]
+
+        for losing, mutate in [(False,False), (True,False), (False,True)]:
+            for path, data in zip(files, payloads):
+                path.write_bytes(data)
+            seen.clear()
+            with patch.object(gate, "command", side_effect=command), \
+                    patch.object(gate, "executable", side_effect=lambda src, data, opt, name: (opt, name)), \
+                    patch.object(gate.measure, "collect", side_effect=sample):
+                if mutate:
+                    with self.assertRaisesRegex(ValueError, "input changed"):
+                        gate.check(self.entry,32,True,files)
+                    continue
+                report, diff = gate.check(self.entry,32,True,files)
+            self.assertEqual([x["input"] for x in report["checks"]], [0,1]*6)
+            self.assertEqual([x["bytes"] for x in report["inputs"]], [1,4097])
+            self.assertEqual([x["stdout_sha256"] for x in report["inputs"]],
+                             [gate.digest(x[0]) for x in outputs])
+            self.assertEqual([x["sha256"] for x in report["inputs"]], [gate.digest(p) for p in payloads])
+            self.assertEqual((report["passed"],bool(diff)), (not losing,not losing))
+            self.assertEqual(self.entry.read_bytes(),original)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            gate.check(self.entry,32,True,[self.entry.parent])
+
     def test_gain_gate_checks_each_edit_and_patch(self):
         # Use the real linter and patch. Only the binaries and samples are synthetic.
         from unittest.mock import patch
