@@ -154,6 +154,38 @@ fn perf_written_slot(p: const Program&, write: i64) -> PerfSlot {
     return PerfSlot { symbol: owner, write: write, field: n.symbol };
 }
 
+// Two simple assignments in sibling arms cannot overwrite each
+// other on the same invocation. Every other overwrite is a barrier.
+fn perf_alternative_write(
+    p: const Program&,
+    x: const PerfContext&,
+    first: i64,
+    second: i64
+) -> bool {
+    if p.nodes[first].kind != N_ASSIGN || p.nodes[second].kind != N_ASSIGN { return false; }
+    let left = x.links[first].parent;
+    let right = x.links[second].parent;
+    if left < 0 || right < 0 || left == right { return false; }
+    let branch = x.links[left].parent;
+    if branch < 0 || branch != x.links[right].parent { return false; }
+    let n = p.nodes[branch];
+    if n.kind != N_IF ||
+        n.type_id != TYPE_VOID ||
+        !(n.right == left && n.third == right || n.right == right && n.third == left) {
+        return false;
+    }
+    let a = p.nodes[left];
+    let b = p.nodes[right];
+    return a.kind == N_BLOCK &&
+        b.kind == N_BLOCK &&
+        a.first == first &&
+        b.first == second &&
+        a.right < 0 &&
+        b.right < 0 &&
+        p.nodes[first].next < 0 &&
+        p.nodes[second].next < 0;
+}
+
 // Index values can vary across a back edge. Check every element read
 // of the fixed array. For fields, use the resolved declaration. A borrow
 // of the aggregate is permitted only at the checked call into this path.
@@ -229,7 +261,9 @@ recursive fn perf_slot_reads(
         if use.kind == N_ASSIGN && use.left == at {
             // A second overwrite may kill the observed value. Compound
             // updates carry the dependency through to later reads.
-            if up != slot.write && (use.integer == T_ASSIGN || use.integer == T_DOTASSIGN) {
+            if up != slot.write &&
+                (use.integer == T_ASSIGN || use.integer == T_DOTASSIGN) &&
+                !perf_alternative_write(p, x, slot.write, up) {
                 return false;
             }
             if use.integer == T_MODEQ || use.integer == T_DIVEQ {

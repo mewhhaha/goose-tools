@@ -29,16 +29,92 @@ fn perf_value_formal(p: const Program&, call: i64, arg: i64, fuel: i64&) -> i64 
     return -1;
 }
 
-// A choice of two values is a dependency, not an observation. Follow
-// the result through its users. Only a statement with a nonempty arm
-// can itself supply a control use. This is not a test of arm purity.
-fn perf_branch_body(p: const Program&, n: Node) -> bool {
-    if n.right < 0 { return false; }
-    let yes = p.nodes[n.right];
-    if yes.kind != N_BLOCK || yes.first >= 0 || yes.right >= 0 { return true; }
-    if n.third < 0 { return false; }
-    let no = p.nodes[n.third];
-    return no.kind != N_BLOCK || no.first >= 0 || no.right >= 0;
+// The same slot analysis applies when a value controls a store and
+// when it supplies the stored value. Carry the exact call path. Only
+// later reads can witness demand. Also queue earlier reads for vetoes.
+fn perf_written_uses(
+    p: const Program&,
+    x: const PerfContext&,
+    v: PerfUse,
+    write: i64,
+    pending: PerfUse[>..]&,
+    fuel: i64&
+) -> bool {
+    var slot = perf_written_slot(p, write);
+    slot.path = v.path;
+    let before = pending.len;
+    if !perf_slot_reads(p, x, slot, -1, 12, pending, fuel) { return false; }
+    if !v.witness {
+        for i in before..pending.len { pending[i].witness = false; }
+    }
+    return true;
+}
+
+struct PerfChoice {
+    known: bool = false,
+    visible: bool = false,
+}
+
+// A condition can select a stored or returned scalar without using
+// the if as an expression. A nonempty arm alone does not establish
+// demand. Follow each simple arm, including compound assignments,
+// through the storage or return edge to its downstream consumers.
+fn perf_control_uses(
+    p: const Program&,
+    x: const PerfContext&,
+    v: PerfUse,
+    n: Node,
+    pending: PerfUse[>..]&,
+    fuel: i64&
+) -> PerfChoice {
+    var choice = PerfChoice { known: true };
+    var first = -1;
+    let start = pending.len;
+    for side in 2 {
+        let arm_id = if side == 0 { n.right } else { n.third };
+        if arm_id < 0 { continue; }
+        let arm = p.nodes[arm_id];
+        if arm.kind != N_BLOCK || arm.right >= 0 { return PerfChoice {}; }
+        if arm.first < 0 { continue; }
+        let id = arm.first;
+        let s = p.nodes[id];
+        if s.next >= 0 || (s.flags & (F_DISPATCH | F_LINEAR_MOVE | F_RETURN_MOVE)) != 0 {
+            return PerfChoice {};
+        }
+        if s.kind == N_ASSIGN {
+            if first >= 0 {
+                let other = p.nodes[first];
+                if other.kind == N_ASSIGN &&
+                    s.integer == other.integer &&
+                    perf_same_place(p, s.left, other.left) &&
+                    (s.right < 0 && other.right < 0 || perf_equal_value(p, s.right, other.right)) {
+                    pending.pop_n(pending.len - start);
+                    return PerfChoice { known: true };
+                }
+            }
+            if !perf_written_uses(p, x, v, id, pending, fuel) { return PerfChoice {}; }
+        } else if s.kind == N_RETURN {
+            if s.first < 0 || p.nodes[s.first].next >= 0 { return PerfChoice {}; }
+            let other = if first >= 0 { first } else if n.third < 0 { n.next } else { -1 };
+            if other >= 0 &&
+                p.nodes[other].kind == N_RETURN &&
+                perf_equal_value(p, s.first, p.nodes[other].first) {
+                pending.pop_n(pending.len - start);
+                return PerfChoice { known: true };
+            }
+            pending.push(perf_use(v, s.first));
+        } else if s.kind != N_VARIABLE && s.kind != N_EMPTY {
+            let call = if s.kind == N_EXPR_STMT { s.left } else { id };
+            if call < 0 ||
+                choice.visible ||
+                (!perf_builtin(p, call, 0) && !perf_builtin(p, call, 3)) {
+                return PerfChoice {};
+            }
+            choice.visible = true;
+        }
+        first = id;
+    }
+    return choice;
 }
 
 // A slice carries both a length and a base address. A load that chose
@@ -114,14 +190,9 @@ fn perf_consumer_cost(
             }
             if k == N_ASSIGN {
                 if n.left == at { continue; }
-                var slot = perf_written_slot(p, up);
-                slot.path = v.path;
                 let before = pending.len;
-                if !perf_slot_reads(p, x, slot, -1, 12, pending, fuel) { return unknown; }
+                if !perf_written_uses(p, x, v, up, pending, fuel) { return unknown; }
                 if pending.len == before { return "unused-result"; }
-                if !v.witness {
-                    for i in before..pending.len { pending[i].witness = false; }
-                }
                 continue;
             }
             pending.push(perf_use(v, up));
@@ -173,9 +244,15 @@ fn perf_consumer_cost(
             }
             continue;
         }
-        if k == N_IF && !perf_branch_body(p, n) { return "unused-result"; }
-        if k == N_IF ||
-            k == N_WHILE ||
+        if k == N_IF {
+            let before = pending.len;
+            let choice = perf_control_uses(p, x, v, n, pending, fuel);
+            if !choice.known { return unknown; }
+            if choice.visible && v.witness { observed = true; }
+            if !choice.visible && pending.len == before { return "unused-result"; }
+            continue;
+        }
+        if k == N_WHILE ||
             k == N_FOR ||
             perf_builtin(p, up, 0) ||
             perf_builtin(p, up, 3) {

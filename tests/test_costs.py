@@ -1646,6 +1646,72 @@ fn main(){var s:u8[>..]=[];s.resize(12,97);var t:u8[>..]=[];t.resize(3,98);"""
                 if reason == "possible-overlap":
                     self.assertIn("blocker", row["evidence"])
 
+    def test_controlled_assignments(self):
+        for label, pick, result, why in [
+            ("store", "var v=n;if ok{v=n+7;}", "v%128", ""),
+            ("divide", "var v=n;if ok{v=n+7;}", "v%251", "division-chain"),
+            ("relay", "var v=n;if ok{v=n+7;}", "pass(v)%251", "division-chain"),
+            ("unused", "var v=n;if ok{v=n+7;}", "n", "unused-result"),
+            ("ignored", "if ok{let dead=n+7;}", "n", "unused-result"),
+            ("both", "var v=n;if ok{v=n+7;}else{v=n+1;}", "v%128", ""),
+            ("both-divide", "var v=n;if ok{v=n+7;}else{v=n+1;}", "v%251", "division-chain"),
+            ("identical", "var v=n;if ok{v=7;}else{v=7;}", "v", "unused-result"),
+            ("overwrite", "var v=n;if ok{v=n+7;}v=n;", "v", None),
+            ("increment", "var v=n;if ok{v+=7;}", "v%128", ""),
+            ("op", "var v=n;if ok{v%=251;}", "v", "division-chain"),
+            ("op-after", "var v=n;if ok{v+=7;}v%=251;", "v", "division-chain"),
+            ("field", "var r=R{n,0};if ok{r.a=n+7;}", "r.a%128", ""),
+            ("field-divide", "var r=R{n,0};if ok{r.a=n+7;}", "r.a%251", "division-chain"),
+            ("other-field", "var r=R{n,0};if ok{r.a=n+7;}", "r.b%251", "unused-result"),
+            ("table", "var t:i64[2]=[n;2];if ok{t[0]=n+7;}", "t[0]%128", ""),
+            ("table-divide", "var t:i64[2]=[n;2];if ok{t[0]=n+7;}", "t[0]%251", "division-chain"),
+            ("other-cell", "var t:i64[2]=[n;2];if ok{t[0]=n+7;}", "t[1]%251", None),
+            ("return", "if ok{return n+7;}", "n", ""),
+            ("helper", "", "select(ok,n)%251", "division-chain"),
+            ("return-same", "if ok{return n;}", "n", "unused-result"),
+            ("print", "if ok{print(n);}", "n", ""),
+            ("opaque", "if ok{work(n);}", "n", None),
+        ]:
+            for word in (False,True):
+                with self.subTest(case=label, word=word):
+                    queries = ("let ok=(word(s)&1)==0;" if word else
+                               "let a=contains(s,q);let b=contains(s,q);let ok=a||b;")
+                    rule = "wide-byte-load" if word else "duplicate-membership"
+                    head = """import std;
+struct R{a:i64,b:i64}
+fn work(n:i64){print(n);}
+fn select(ok:bool,n:i64)->i64 {if ok{return n+7;}return n;}
+fn pass(x:i64)->i64{return x;}
+"""
+                    if word:
+                        head += ("fn word(b:const u8[:])->u16{if b.len<2{return 0;}"
+                                 "return b[0]+((b[1] as u16)<<8);}")
+                    src = (head + "fn run(s:const u8[:],q:u8,n:i64)->i64{"+queries
+                           +pick+"return "+result+";}"
+                           'fn main(){print(run("zzzzabcd",97,31));}')
+                    row = self.verify(src,rule,why=="",why)
+                    if why=="division-chain":
+                        where = row["evidence"]["blocker"]["range"]
+                        self.assertIn(src[slice(*span(src.encode(),where))],("%","%="))
+
+    def test_controlled_return(self):
+        for use, reason in [
+            ("print(read(b,3));", ""),
+            ("print(read(b,3)%128);", ""),
+            ("print(read(b,3)%251);", "division-chain"),
+            ("print(read(b,3));print(read(b,5)%251);", "division-chain"),
+            ("print(read(b,3));let dead=read(b,5);", "unused-result"),
+        ]:
+            with self.subTest(use=use):
+                src = """import std;
+fn read(s:const u8[:],q:u8)->i64{
+ let a=contains(s,q);let b=contains(s,q);
+ if a||b {return 31;}
+ return 19;
+}
+fn main(){let b:const u8[:]="abcd";USE}""".replace("USE",use)
+                self.verify(src,"duplicate-membership",not reason,reason)
+
     def test_query_division_consumers(self):
         for rule, first, second, numeric in [
             ("duplicate-membership", "contains(s,q)", "contains(s,q)", ""),

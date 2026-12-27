@@ -168,9 +168,15 @@ for performance results without unrelated compiler warnings.
    parameters. Match each return to the call that supplied the value. When a helper
    returns the result, require a use at every traced live call. One caller printing
    the result cannot rescue another caller discarding it. Follow the selected value
-   of a conditional expression and ignore empty statement branches. Apply the same
-   test to standalone prefix and first-byte checks. This is a necessary use check.
-   Optimization can still remove a local use.
+   of a conditional expression. For an `if` statement, follow each simple arm.
+   A branch that only assigns an unread local supplies no evidence. Track
+   a selected return or a conditional store to its uses, including resolved
+   fields, fixed cells and compound updates. Two assignments to the same slot
+   can be alternatives when each is the only statement in a sibling arm.
+   An unrelated overwrite still blocks the proof. A plain print or assertion
+   can witness demand directly. Decline unsupported arms such as opaque calls.
+   Apply the same test to standalone prefix and first-byte checks. This is
+   a necessary use check. Optimization can still remove a local use.
 2. **Effects and ownership.** The library source must equal the pinned file byte for byte. The checker’s
    mutation summaries and linear-effect lists veto candidates. An empty summary alone cannot prove
    purity. The pass also inspects the actual specialized helper graph and restricts it to the pinned
@@ -925,7 +931,9 @@ first-search bound deliberately withholds it too. `prefix-test/early` compares a
 successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
 away. Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the same two
 stores in a helper. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
-exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
+exercise expensive consumers. Compare `duplicate-scan/branch-mask` with
+`duplicate-scan/unread-branch`. They assign the same locals conditionally.
+Only the former reads those locals. `resize-zero/fresh` allocates inside the loop.
 `resize-zero/refill` makes 67 pushes before each reset. `resize-zero/one-byte` and
 `resize-zero/peer` isolate a single element and a separate buffer.
 `resize-zero/dependent` feeds the accumulator through a remainder on each iteration.

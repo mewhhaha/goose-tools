@@ -259,16 +259,6 @@ fn perf_needs_context(rule: const u8[:]) -> bool {
         rule == "remove-loop";
 }
 
-// Use the same overwrite and escape veto as the word consumer pass.
-// The value witness below additionally checks the order of the reads.
-fn perf_stored_local(p: const Program&, x: const PerfContext&, write: i64, fuel: i64&) -> i64 {
-    let slot = perf_written_slot(p, write);
-    if slot.symbol < 0 || slot.field >= 0 || slot.array { return -1; }
-    var reads: PerfUse[>..] = [];
-    if !perf_slot_reads(p, x, slot, -1, 1, reads, fuel) || reads.len == 0 { return -1; }
-    return slot.symbol;
-}
-
 // A chain of scalar lets is not itself a reason to keep a result live.
 // Follow a by-value argument to the exact formal. If it is returned,
 // resume at that same invocation, not at another caller that might
@@ -285,6 +275,7 @@ recursive fn perf_observed(
     depth: i64,
     fuel: i64&,
     lost: i64&,
+    pending: PerfUse[>..]&,
     view: bool
 ) -> bool {
     if depth <= 0 || fuel <= 0 || id < 0 { return false; }
@@ -313,6 +304,7 @@ recursive fn perf_observed(
                     depth - 1,
                     fuel,
                     lost,
+                    pending,
                     view
                 );
             }
@@ -334,6 +326,7 @@ recursive fn perf_observed(
                         depth - 1,
                         fuel,
                         reason,
+                        pending,
                         view
                     ) {
                     lost = if reason >= 0 { reason } else { p.nodes[site].token };
@@ -343,8 +336,41 @@ recursive fn perf_observed(
             }
             return observed && fuel > 0;
         }
-        if k == N_IF && n.left == at && n.type_id == TYPE_VOID {
-            return perf_branch_body(p, n);
+        if k == N_ASSIGN || k == N_IF && n.left == at && n.type_id == TYPE_VOID {
+            let v = PerfUse { id: at, path: path };
+            // A recursive step owns just the suffix it appended. Keep
+            // one scratch queue across all paths and restore it before
+            // returning to the other consumers of the enclosing store.
+            let start = pending.len;
+            var known = false;
+            var used = false;
+            if k == N_ASSIGN {
+                known = n.left != at && perf_written_uses(p, x, v, up, pending, fuel);
+            } else {
+                let choice = perf_control_uses(p, x, v, n, pending, fuel);
+                known = choice.known;
+                used = choice.visible;
+            }
+            while known && !used && pending.len > start && fuel > 0 {
+                fuel--;
+                let use = pending.pop();
+                used = use.witness &&
+                    perf_observed(
+                        p,
+                        scopes,
+                        x,
+                        use.path,
+                        use.id,
+                        depth - 1,
+                        fuel,
+                        lost,
+                        pending,
+                        view
+                    );
+            }
+            pending.pop_n(pending.len - start);
+            if (!known || !used) && lost < 0 { lost = n.token; }
+            return known && used;
         }
         if k == N_WHILE ||
             k == N_FOR ||
@@ -354,7 +380,7 @@ recursive fn perf_observed(
             at = up;
             continue;
         }
-        if k == N_CALL || k == N_VARIABLE || k == N_ASSIGN {
+        if k == N_CALL || k == N_VARIABLE {
             var inner = path;
             var symbol: i64 = n.symbol;
             if k == N_CALL {
@@ -362,11 +388,8 @@ recursive fn perf_observed(
                 if symbol < 0 || inner.count >= inner.calls.len { return false; }
                 inner.calls[inner.count] = up;
                 inner.count++;
-            } else if k == N_ASSIGN {
-                if n.left == at { return false; }
-                symbol = perf_stored_local(p, x, up, fuel);
             } else if n.first >= 0 { return false; }
-            if symbol < 0 || k != N_ASSIGN && x.changed[symbol] { return false; }
+            if symbol < 0 || x.changed[symbol] { return false; }
             let s = p.symbols[symbol];
             let scalar = (s.flags & ~(S_MUTABLE | S_PARAMETER)) == 0 &&
                 s.type_id >= TYPE_BOOL &&
@@ -379,7 +402,6 @@ recursive fn perf_observed(
                 fuel--;
                 let use = x.reads[edge].id;
                 if x.links[use].live &&
-                    (k != N_ASSIGN || perf_later_read(p, x, up, use, fuel)) &&
                     perf_observed(
                         p,
                         scopes,
@@ -389,6 +411,7 @@ recursive fn perf_observed(
                         depth - 1,
                         fuel,
                         lost,
+                        pending,
                         view
                     ) { return true; }
                 edge = x.reads[edge].next;
@@ -427,6 +450,7 @@ fn perf_result_read(
 ) -> bool {
     var fuel = 2048;
     var lost = -1;
+    var pending: PerfUse[>..] = [];
     if perf_observed(
         p,
         scopes,
@@ -436,8 +460,10 @@ fn perf_result_read(
         20,
         fuel,
         lost,
+        pending,
         view
-    ) && fuel > 0 {
+    ) &&
+        fuel > 0 {
         return true;
     }
     if lost >= 0 { blocker = lost; }

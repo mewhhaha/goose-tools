@@ -1135,6 +1135,50 @@ fn main() {
     print(total);
 }
 """, "let hit = rfind(s,t) >= 0;", "let hit = first >= 0;"),
+    "duplicate-scan/unread-branch": ("""
+import std;
+fn read(x: const u8[:], q: u8, s: i64) -> i64 {
+    let a = position(x,q);
+    let b = position(x,q);
+    var u = s;
+    if a == 0 { u = s+27; }
+    var v = s;
+    if b >= 0 { v = s+54; }
+    return s;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(256,2);
+    var total = 0;
+    for it in 524288 {
+        data[0] = (2+it%2) as! u8;
+        total += read(data[0..8],3,it);
+    }
+    print(total);
+}
+""", "let b = position(x,q);", "let b = a;"),
+    "duplicate-scan/branch-mask": ("""
+import std;
+fn read(x: const u8[:], q: u8, s: i64) -> i64 {
+    let a = position(x,q);
+    let b = position(x,q);
+    var u = s;
+    if a == 0 { u = s+27; }
+    var v = s;
+    if b >= 0 { v = s+54; }
+    return u%128 + v%256;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(256,2);
+    var total = 0;
+    for it in 524288 {
+        data[0] = (2+it%2) as! u8;
+        total += read(data[0..8],3,it);
+    }
+    print(total);
+}
+""", "let b = position(x,q);", "let b = a;"),
     "duplicate-scan": ("""
 import std;
 fn scan(s: const u8[:], t: const u8[:]) -> i64 {
@@ -1221,7 +1265,7 @@ CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/dependent", "resize-zero/conditional",
-    "duplicate-membership/selected-remainder",
+    "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
     "wide-byte-load/page-offset",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
