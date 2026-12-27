@@ -283,9 +283,14 @@ The **cost checks** for these proofs are separate.
   on every checked call. It takes the longer `hash_lanes` path. This is a measured
   reporting threshold, not a proof of speed. A positive power-of-two literal that the
   direct backend reduces to a mask or unsigned shift does not count as a divide.
-- Across stores, support duplicate queries and reversed comparisons on at least four bytes
-  per slice. The byte hash must take its longer `hash_lanes` path, above 24 bytes. A secondary
-  substring must fit. Other pairs across stores lack measurements and get no replacement.
+- Across stores, require at least four bytes per slice for supported duplicate
+  queries and reversed comparisons. A secondary substring must fit. Two exceptions
+  need more work to offset the cost of keeping a result live. The hash must take
+  its longer `hash_lanes` path, above 24 bytes. Require 16 bytes for `min` and
+  `max`. Both conditionally update the best value. A changing first comparison
+  in `min` lost time across calls at lengths up to eight bytes, so this check
+  leaves a margin. The four-byte limit still applies to `sum`. These limits
+  concern intervening stores. Other pairs across stores get no replacement.
 
 These arguments assume the pinned language and direct Wasm behavior in ordinary single-threaded code.
 Externally changing memory, observing resource exhaustion or relying on exact instruction counts is
@@ -987,7 +992,9 @@ and `reuse-prefix/distant` for asymmetric search costs. The `reuse-search-hit/lo
 control can save substantial time when both directions scan to the end. The
 first-search bound deliberately withholds it too. `prefix-test/early` compares a
 successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
-away. Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the same two
+away. `duplicate-reduction/short-min` and `duplicate-reduction/min-calls`
+vary the length of an input read across two disjoint helper calls.
+Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the same two
 stores in a helper. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. Compare `duplicate-scan/branch-mask` with
 `duplicate-scan/unread-branch`. They assign the same locals conditionally.

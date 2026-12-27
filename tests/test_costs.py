@@ -1697,7 +1697,8 @@ fn main(){var a:u8[10]=[3;10];go(a);}""".replace("IDX", str(i)).replace("ORDER",
                         self.verify(source, rule, True)
 
     def test_store_cost_thresholds(self):
-        for call, lower in (("hash(x)", 25), ("sum(x)", 4), ("position(x,q)", 4)):
+        for call, lower in (("hash(x)", 25), ("sum(x)", 4), ("min(x)", 16),
+                            ("max(x)", 16), ("position(x,q)", 4)):
             for width in (1, lower-1, lower, lower+1):
                 with self.subTest(call=call, width=width):
                     source = """import std;
@@ -1714,6 +1715,27 @@ fn main(){var data:u8[32]=[1;32];trial(data,9);}""".replace("CALL",call).replace
                         self.assertEqual(self.run_lint(source, 0), [])
                     else:
                         self.assertEqual(row["fix"]["newText"], "a")
+
+    def test_extrema_across_calls(self):
+        for name in ("min","max"):
+            for size in (4,7,8,9,12,15,16,24):
+                for update in ("", "put(z,q);", "put(z,q);put(z[1..],q);"):
+                    with self.subTest(method=name, size=size, update=update):
+                        src = f"""import std;
+fn put(s:u8[:],v:u8){{s[0]=v;}}
+fn run(z:u8[:],q:u8){{
+ let x:const u8[:]=z[2..{size+2}];
+ let a={name}(x);{update}let b={name}(x);
+ print(a,b,z);
+}}
+fn main(){{var a:u8[32]=[2;32];run(a,1);}}"""
+                        keep = not update or size>=16
+                        row = self.verify(src,"duplicate-reduction",keep,"short-input")
+                        if update:
+                            e = row["evidence"]
+                            self.assertEqual(e["minimum"],size)
+                            self.assertEqual(e["threshold"],16)
+                            self.assertEqual(e["storeCalls"],update.count("put"))
 
     def test_explicit_views_of_array_owners(self):
         for kind, before, during, after in [

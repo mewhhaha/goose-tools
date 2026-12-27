@@ -406,6 +406,38 @@ fn main() {
 """.replace("ACTION", original), original, alternative)
 
 
+def minimum_around_stores(length):
+    """Keep the saved value live across two helpers. Vary the first comparison."""
+    code = """
+import std;
+fn put(s: u8[:], c: u8) { s[0] = c; }
+fn idx(s: u8[:], k: i64, c: u8) { s[k+1] = c; }
+fn widen(x: u8) -> i64 { return x; }
+fn probe(z: u8[:], q: u8) -> i64 {
+    let x: const u8[:] = z[4..END];
+    let tail = z[1..];
+    let a = min(x);
+    put(tail, q);
+    idx(z, LAST, q);
+    let b = min(x);
+    return widen(a) + 3*widen(b);
+}
+fn main() {
+    var buf: u8[>..] = [];
+    buf.resize(64, 1);
+    var total = 0;
+    for it in 1048576 {
+        buf[4] = (1 + it%2) as! u8;
+        total += probe(buf, (1 + it%2) as! u8);
+        total += buf[0] + buf[1] + buf[2] + buf[3] + buf[END] + buf[AFTER];
+    }
+    print(total);
+}
+"""
+    src = code.replace("END", str(length+4)).replace("AFTER", str(length+5)).replace("LAST", str(length+3))
+    return src, "let b = min(x);", "let b = a;"
+
+
 def hash_around_stores(calls):
     helper = "fn stamp(a:u8[:],b:u8[:],q:u8){ a[0]=q; b[1]=q; }" if calls else ""
     stores = "stamp(data[1..],data[8193..],q);" if calls else "data[1]=q;\n    data[8194]=q;"
@@ -512,6 +544,8 @@ fn main() {
     "reuse-suffix/too-long": early_exit(False),
     "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
     "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
+    "duplicate-reduction/short-min": minimum_around_stores(7),
+    "duplicate-reduction/min-calls": minimum_around_stores(24),
     "duplicate-hash/disjoint": hash_around_stores(False),
     "duplicate-hash/calls": hash_around_stores(True),
     "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
@@ -1313,6 +1347,7 @@ CONTROLS = {
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
+    "duplicate-reduction/short-min",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",

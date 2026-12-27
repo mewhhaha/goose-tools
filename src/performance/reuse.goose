@@ -434,7 +434,8 @@ fn perf_bindings(
                     else { 0 },
                     ownership: if via_view { "identical checked byte ranges" } else { "" },
                     query: prev.call,
-                    also: q.call
+                    also: q.call,
+                    extremum: prev.name == "min" || prev.name == "max"
                 };
                 break;
             }

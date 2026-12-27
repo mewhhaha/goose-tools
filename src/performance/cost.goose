@@ -633,7 +633,11 @@ fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> boo
         return false;
     }
     var fuel = 4096;
-    let floor = if rule == "duplicate-hash" { 25 } else { 4 };
+    // min and max conditionally select a new best value. Alternating
+    // that decision on short inputs across calls has lost time. Leave
+    // room above the eight-byte regressions. sum has no such branch.
+    let floor = if rule == "duplicate-hash" { 25 }
+    else if row.evidence.extremum { 16 } else { 4 };
     var minimum = PERF_MAX;
     var at = row.evidence.input;
     row.evidence.threshold = floor;
@@ -664,7 +668,11 @@ fn perf_gap_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> boo
     row.evidence.minimum = minimum;
     if minimum >= floor { return true; }
     row.evidence.skipped = if fuel <= 0 { "analysis-limit" } else { "short-input" };
-    row.detail = "No edit. Keeping the earlier result across a write can cost more than repeating a short query. Sufficient input bytes were not established.";
+    row.detail = if row.evidence.extremum {
+        "No edit. Keeping a byte minimum or maximum across a write can cost more than repeating the small reduction. At least 16 input bytes were not established."
+    } else {
+        "No edit. Keeping the earlier result across a write can cost more than repeating a short query. Sufficient input bytes were not established."
+    };
     return false;
 }
 
