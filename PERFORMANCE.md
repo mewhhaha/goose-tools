@@ -338,15 +338,16 @@ resolve to array member builtins, which have priority over same-named functions 
   Withhold the edit if creation itself can repeat in a loop. A helper can still
   reset a preexisting buffer on each iteration.
   Check the innermost iteration containing the reset, including work after it.
-  A large refill can dominate a redundant reset. Limit writes that can reach
-  this owner to four requested elements. Count one per push or indexed store,
-  the input length of an append and the full requested length of a resize,
+  Removing a reset sometimes cost time even with a one-byte append or
+  when a different buffer took the writes. Require a zero upper bound on
+  element writes in the loop. Count one per push or indexed store, the
+  input length of an append and the full requested length of a resize,
   even when part of the buffer might already exist. These counts exclude
   internal relocation. Sum both arms of an unresolved branch and multiply
-  by bounded inner loop counts. A write through an unknown number of iterations
-  prevents an upper bound. A proven separate buffer incurs no charge. When
-  `refill-cost` blocks the change, inspect `evidence.blocker` for the relevant
-  write, call or loop.
+  by bounded inner loop counts. An unknown bound also blocks the edit.
+  `refill-cost` covers writes that could reach this owner. `competing-writes`
+  covers work on a proven separate buffer. Neither implies a stale read.
+  Inspect `evidence.blocker` for the relevant write, call or loop.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
   `resize(a.len - k)` calls on one receiver. Each count is a positive literal. The sum
   must fit at entry, proving every prefix fits, with no intervening observation of the
@@ -919,7 +920,8 @@ successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes
 away. Compare `duplicate-hash/disjoint` with `duplicate-hash/calls` to put the same two
 stores in a helper. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
-`resize-zero/refill` makes 67 pushes before each reset. `repeat-trim/whitespace`
+`resize-zero/refill` makes 67 pushes before each reset. `resize-zero/one-byte` and
+`resize-zero/peer` isolate a single element and a separate buffer. `repeat-trim/whitespace`
 and `reuse-suffix/literal` exercise short operations with mixed results.
 `reuse-prefix-test/adjacent` checks the single edit covering both initializers.
 `guarded-pop/rare` checks a

@@ -3,7 +3,9 @@
 // capacity change, allocation or the number of machine instructions.
 import performance.probes;
 
-let PERF_REFILL_LIMIT: i64 = 4;
+// Even the one-element append control has lost time. Shrinking
+// operations have no payload. Price both sides of any alias test.
+let PERF_REFILL_LIMIT: i64 = 0;
 
 fn perf_product(count: i64, units: i64) -> i64 {
     if units == 0 || count == 0 { return 0; }

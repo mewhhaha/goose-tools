@@ -624,10 +624,18 @@ fn perf_refill_path(
                 perf_store_clear(p, x, current, read, n.right, 40, scan);
             audit.fuel = scan.fuel;
             if !ok {
-                audit.reason = "refill-cost";
+                audit.reason = if scan.competing < 0 { "competing-writes" } else { "refill-cost" };
                 audit.requested = -1;
+                audit.competing = scan.competing;
                 audit.blocker = if scan.blocker >= 0 { scan.blocker } else { n.token };
+                if scan.competing < 0 {
+                    audit.other_blocker = scan.other_blocker;
+                }
                 return false;
+            }
+            if scan.competing > audit.competing {
+                audit.competing = scan.competing;
+                audit.other_blocker = scan.other_blocker;
             }
             if scan.requested > audit.requested {
                 audit.requested = scan.requested;
@@ -702,15 +710,29 @@ fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
         row.evidence.ownership = "owner declared outside repeated code on all traced paths";
         if audit.requested < 0 { return true; }
     }
-    if traced || audit.reason == "refill-cost" {
-        row.evidence.metric = "elements requested by buffer writes per iteration";
+    if traced || audit.reason == "refill-cost" || audit.reason == "competing-writes" {
+        let peer = if traced {
+            audit.requested <= PERF_REFILL_LIMIT && audit.competing > PERF_REFILL_LIMIT
+        } else {
+            audit.reason == "competing-writes"
+        };
+        row.evidence.metric = if peer {
+            "elements requested by other buffers per iteration"
+        } else {
+            "elements requested by buffer writes per iteration"
+        };
         row.evidence.minimum = 0;
-        row.evidence.maximum = audit.requested;
+        row.evidence.maximum = if peer { audit.competing } else { audit.requested };
         row.evidence.ceiling = PERF_REFILL_LIMIT;
-        if traced && audit.requested <= PERF_REFILL_LIMIT { return true; }
-        row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { "refill-cost" };
-        row.evidence.blocker = audit.blocker;
-        row.detail = "No edit. A large refill in the same loop can dominate both versions of this reset. Removing it had mixed timings. A small enough write volume was not established for every call.";
+        if traced && !peer && audit.requested <= PERF_REFILL_LIMIT { return true; }
+        row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" }
+        else if peer { "competing-writes" } else { "refill-cost" };
+        row.evidence.blocker = if peer { audit.other_blocker } else { audit.blocker };
+        row.detail = if peer {
+            "No edit. A different buffer receives writes in this loop. Removing the reset had mixed timings even with separate storage."
+        } else {
+            "No edit. The loop may write elements to this buffer. Removing a reset lost time even with a single-byte append."
+        };
         return false;
     }
     row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };

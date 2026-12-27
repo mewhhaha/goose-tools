@@ -444,17 +444,20 @@ fn main(){cut("word");}""".replace("USE",use)
             ("both", "a.resize(4,3);a.push(4);", 5),
             ("larger", "a.resize(256,2);", 256),
             ("append", "a.append(seed);", 9),
-            ("unused-other", "b.resize(100,2);", 0),
+            ("unused-other", "b.resize(100,2);", 100),
+            ("no-payload", "b.append(seed[..0]);", 0),
+            ("peer-empty", "b.clear();", 0),
+            ("first-append", "a.append(seed[..1]);", 1),
             ("dead", "if false{a.resize(100,2);}", 0),
             ("helper", "prepare(a);", 9),
-            ("helper-other", "prepare(b);", 0),
+            ("helper-other", "prepare(b);", 9),
             ("alias", "let dst=&a;prepare(dst);", 9),
-            ("alias-other", "let dst=&b;prepare(dst);", 0),
+            ("alias-other", "let dst=&b;prepare(dst);", 9),
             ("nested", "for j in 3{for k in 2{a.push(4);}}", 6),
             ("interval", "for j in 11..15{a.push(3);}", 4),
             ("repeated-call", "for j in 3{prepare(a);}", 27),
             ("unbounded", "while a.len<8{a.push(4);}", None),
-            ("other-loop", "while b.len<8{b.push(4);}", 0),
+            ("other-loop", "while b.len<8{b.push(4);}", None),
             ("index", "a.push(4);a[0]=3;", 2),
         ]:
             for site in ("before","after"):
@@ -469,18 +472,21 @@ fn main(){
  for i in 12{BODY total+=a.len;}
  print(total);
 }""".replace("BODY",body)
-                    allowed = amount is not None and amount <= 4
-                    row = self.verify(source, "resize-zero", allowed, "refill-cost")
+                    allowed = amount == 0
+                    peer = "other" in label
+                    reason = "competing-writes" if peer else "refill-cost"
+                    row = self.verify(source, "resize-zero", allowed, reason)
                     e = row["evidence"]
                     self.assertEqual(e["minimum"],0)
                     self.assertEqual(e.get("maximum"),amount)
-                    self.assertEqual(e["ceiling"],4)
-                    self.assertEqual(e["metric"],"elements requested by buffer writes per iteration")
+                    self.assertEqual(e["ceiling"],0)
+                    self.assertEqual(e["metric"], "elements requested by other buffers per iteration"
+                                     if peer else "elements requested by buffer writes per iteration")
                     if not allowed:
                         self.assertIn("blocker",e)
 
     def test_reset_loop_in_callee(self):
-        for args, take in [
+        for args, separate in [
             ("run(a,b);",True), ("run(a,a);",False),
             ("run(a,b);run(b,a);",True), ("run(a,b);run(b,b);",False),
             ("run(a,b);if false{run(a,a);}",True),
@@ -490,9 +496,12 @@ fn main(){
  for i in 6{y.resize(10,4);x.clear();x.resize(0);print(x.len);}
 }
 fn main(){var a:u8[>..]=[];var b:u8[>..]=[];ARGS}""".replace("ARGS",args)
-                row = self.verify(source,"resize-zero",take,"refill-cost")
+                reason = "competing-writes" if separate else "refill-cost"
+                row = self.verify(source,"resize-zero",False,reason)
                 e = row["evidence"]
-                self.assertEqual(e["maximum"],0 if take else 10)
+                self.assertEqual(e["maximum"],10)
+                self.assertEqual("other buffers" in e["metric"],separate)
+                self.assertIn("blocker", e)
 
     def test_reset_owner_lifetime(self):
         for label, body, take in [
@@ -506,7 +515,10 @@ fn main(){var a:u8[>..]=[];var b:u8[>..]=[];ARGS}""".replace("ARGS",args)
             with self.subTest(case=label):
                 source = ("fn reset(b:u8[>..]&){b.clear();b.resize(0);b.push(2);}"
                           "fn use(v:u8[>..]&){reset(v);}fn main(){" + body + "}")
-                row = self.verify(source, "resize-zero", take, "repeated-setup")
+                repeated = label in ("outside", "two-loops")
+                self.verify(source, "resize-zero", take and not repeated,
+                            "refill-cost" if repeated else "repeated-setup")
+                row = self.verify(source.replace("b.push(2);",""), "resize-zero", take, "repeated-setup")
                 if take:
                     self.assertIn("outside repeated code", row["evidence"]["ownership"])
                 else:

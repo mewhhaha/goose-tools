@@ -26,6 +26,28 @@ struct PerfAudit {
     store_end: i64 = -1,
     carried: bool = false,
     requested: i64 = -1,
+    competing: i64 = 0,
+    other_blocker: i64 = -1,
+}
+
+// A disjoint store cannot clobber the receiver. Its cost still
+// competes with the reset. Keep these two vetoes distinguishable.
+fn perf_count_write(
+    p: const Program&,
+    read: PerfRead,
+    dst: PerfRegion,
+    count: i64,
+    token: i64,
+    audit: PerfAudit&
+) -> bool {
+    if !perf_separate(p, read.region, dst) {
+        return perf_requested(read.visits, count, token, audit.requested, audit.blocker);
+    }
+    if perf_requested(read.visits, count, token, audit.competing, audit.other_blocker) {
+        return true;
+    }
+    audit.competing = -1;
+    return false;
 }
 
 fn perf_literal_arm(p: const Program&, n: Node) -> i64 {
@@ -70,11 +92,11 @@ recursive fn perf_call_clear(
         if s.index == 0 { return perf_print_values(p, n); }
         if n.first < 0 || s.index < 24 || s.index > 29 { return false; }
         let dst = perf_region(p, x, path, n.first, audit.fuel);
-        if perf_separate(p, read.region, dst) { return true; }
         if read.visits >= 0 {
             let count = perf_transfer_size(p, x, id, s.index, audit.fuel);
-            return perf_requested(read.visits, count, n.token, audit.requested, audit.blocker);
+            return perf_count_write(p, read, dst, count, n.token, audit);
         }
+        if perf_separate(p, read.region, dst) { return true; }
         // A byte search only needs the known contents of its first
         // four bytes. A wide load also needs to avoid short scalar
         // stores. Only skip the exact initializer proved for a search.
@@ -122,11 +144,10 @@ fn perf_target_clear(
     }
     let dst = perf_region(p, x, path, id, audit.fuel);
     if read.visits >= 0 {
-        if perf_separate(p, read.region, dst) { return true; }
         if target.kind != N_INDEX ||
             target.type_id < TYPE_BOOL ||
             target.type_id > TYPE_F64 { return false; }
-        return perf_requested(read.visits, 1, target.token, audit.requested, audit.blocker);
+        return perf_count_write(p, read, dst, 1, target.token, audit);
     }
     let byte = target.type_id == TYPE_U8 ||
         target.type_id >= 0 &&

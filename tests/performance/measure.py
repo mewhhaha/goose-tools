@@ -613,6 +613,38 @@ fn main(){
     print(total);
 }
 """, "clear(); data.resize(0);", "clear();"),
+    "resize-zero/one-byte": ("""
+fn main() {
+    var data: u8[>..] = [];
+    var source: u8[1] = [7];
+    var total = 0;
+    for it in 1048576 {
+        source[0] = it as! u8;
+        data.append(source);
+        total += data[0];
+        data.clear(); data.resize(0);
+        total += data.len + it;
+    }
+    print(total);
+}
+""", "clear(); data.resize(0);", "clear();"),
+    "resize-zero/peer": ("""
+fn main() {
+    var data: i64[>..] = [];
+    var source: i64[4] = [7; 4];
+    var separate: i64[>..] = [];
+    var total = 0;
+    for it in 1048576 {
+        source[0] = it;
+        separate.clear();
+        separate.append(source);
+        total += separate[3];
+        data.clear(); data.resize(0);
+        total += data.len + it;
+    }
+    print(total);
+}
+""", "clear(); data.resize(0);", "clear();"),
     "resize-zero/fresh": ("""
 fn main() {
     var total = 0;
@@ -1165,7 +1197,7 @@ fn main() {
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
-    "resize-zero/fresh", "resize-zero/refill",
+    "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "duplicate-membership/selected-remainder",
     "wide-byte-load/page-offset",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
