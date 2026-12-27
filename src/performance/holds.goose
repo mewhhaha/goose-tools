@@ -1,7 +1,7 @@
 // The lifetime checker keeps values that have already been evaluated
 // across a later call (life_hold and life_shrink). These can have no
 // named binding, e.g. take(a[..], grow(a)) or a[0] = grow(a).
-import performance.transfers;
+import performance.origin;
 
 recursive fn perf_temporary_loan(
     p: const Program&,
@@ -244,7 +244,6 @@ fn perf_completed_use(
 // formal, require a scalar or void result and reject captured views.
 recursive fn perf_consuming_call(
     p: const Program&,
-    scopes: const Scopes&,
     x: const PerfContext&,
     arg: i64,
     depth: i64,
@@ -256,7 +255,7 @@ recursive fn perf_consuming_call(
     let call = p.nodes[id];
     let ret = call.type_id;
     if ret != TYPE_VOID && (ret < TYPE_BOOL || ret > TYPE_F64) { return false; }
-    let formal = perf_const_slice_formal(p, scopes, x, id, arg, fuel);
+    let formal = perf_slice_formal(p, x, id, arg, false, fuel);
     if formal < 0 { return false; }
     let fn_node = p.nodes[p.symbols[formal].owner];
     let ty = p.types[p.symbols[formal].type_id];
@@ -281,14 +280,13 @@ recursive fn perf_consuming_call(
                 n.next < 0 &&
                 ret == ty.element { continue; }
         }
-        if !perf_consuming_call(p, scopes, x, use, depth - 1, fuel) { return false; }
+        if !perf_consuming_call(p, x, use, depth - 1, fuel) { return false; }
     }
     return fuel > 0;
 }
 
 recursive fn perf_ended(
     p: const Program&,
-    scopes: const Scopes&,
     x: const PerfContext&,
     symbol: i64,
     site: i64,
@@ -348,13 +346,13 @@ recursive fn perf_ended(
                 continue;
             }
             if ty.kind != TY_SLICE && !holder { return false; }
-            let at = perf_transferred_value(p, scopes, x, id, depth - 1, fuel);
+            let at = perf_transferred_value(p, x, id, depth - 1, fuel);
             if at < 0 { return false; }
             if !(at != id && perf_observed_projection(p, x, at, fuel)) &&
-                !perf_consuming_call(p, scopes, x, at, depth - 1, fuel) {
+                !perf_consuming_call(p, x, at, depth - 1, fuel) {
                 let other = perf_local_transfer(p, x, at);
                 if other < 0 ||
-                    !perf_ended(p, scopes, x, other, site, depth - 1, fuel) { return false; }
+                    !perf_ended(p, x, other, site, depth - 1, fuel) { return false; }
             }
         }
         edge = x.reads[edge].next;

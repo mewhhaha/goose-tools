@@ -16,6 +16,7 @@ struct PerfLink {
     bounded_growth: bool = false,
     live: bool = false,
     exposed: bool = false,
+    no_mutation: bool = false,
 }
 
 root struct PerfContext {
@@ -119,6 +120,9 @@ fn perf_context(p: const Program&, scopes: const Scopes&, walked: const bool[:],
             }
         }
         if k == N_FUNCTION || k == N_FUNCTION_VALUE {
+            // A necessary filter for tracing a returned view. Still
+            // inspect the exact checked body of each forwarding call.
+            x.links[id].no_mutation = id < scopes.effects.len && !scopes.effects[id];
             // A capture can be read under a different symbol. A last
             // use or a constant inferred from the outer name is unsafe.
             var capture = node_captures(p, id);

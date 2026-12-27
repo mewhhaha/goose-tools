@@ -664,6 +664,13 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   Earlier offsets, separate storage and disjoint checked fields can pass. A table of
   descriptors, a dynamic list of individual byte stores, an opaque call or a possible
   overlap blocks the edit.
+- A helper returning just its slice parameter or a literal subview preserves
+  the owner. Accumulate the offset through chained calls for both reads
+  and writes. Keep the actual calls and all bounds checks in place. If
+  `part(s)` returns `s[4..]`, the first four bytes of `part(a[7..])`
+  are bytes 11 through 14 of `a`. A store to byte 10 can pass. A store to
+  byte 11 blocks the edit. Unknown offsets, additional statements and
+  functions choosing between two inputs do not supply this proof.
 - Even disjoint accesses can have matching offsets within 4 KiB pages. In the measured
   x86-64 workload, widening a two-byte read at 4095 after a byte store at 8191 lost
   time. The `page-offset` veto checks for overlap modulo 4096 in the same owner.
@@ -972,6 +979,8 @@ compares a manual change with the original on the same input. Both must be lint-
 Try `wide-byte-load/field-mask` and `wide-byte-load/field-divide` to move a costly
 operation between two callers of one helper. `wide-byte-load/narrow-choice`
 tests a field assignment controlled by two bytes widened to `u32`.
+`wide-byte-load/returned-overlap` and `wide-byte-load/returned-adjacent`
+move the store relative to the read through two returned slices.
 `reuse-suffix/too-long` and
 `reuse-byte-test/early` isolate the cheap exit paths. Compare `reuse-suffix/overlap`
 and `reuse-prefix/distant` for asymmetric search costs. The `reuse-search-hit/long`

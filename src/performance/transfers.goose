@@ -1,6 +1,6 @@
 // A copied view can outlive the name used to construct it. Trace it
 // into the next checked value. Never treat a transfer as a last use.
-import performance.origin;
+import performance.context;
 import performance.views;
 
 fn perf_fixed_holder(ty: const Type&) -> bool {
@@ -9,12 +9,12 @@ fn perf_fixed_holder(ty: const Type&) -> bool {
         (ty.kind == TY_STRUCT || ty.kind == TY_ARRAY && ty.array_kind == A_FIXED);
 }
 
-fn perf_const_slice_formal(
+fn perf_slice_formal(
     p: const Program&,
-    scopes: const Scopes&,
     x: const PerfContext&,
     id: i64,
     arg: i64,
+    writable: bool,
     fuel: i64&
 ) -> i64 {
     let formal = perf_value_formal(p, id, arg, fuel);
@@ -23,12 +23,11 @@ fn perf_const_slice_formal(
     if s.flags != S_PARAMETER ||
         s.owner < 0 ||
         s.type_id < 0 ||
-        s.owner >= scopes.effects.len ||
-        scopes.effects[s.owner] { return -1; }
+        !x.links[s.owner].no_mutation { return -1; }
     let fn_node = p.nodes[s.owner];
     let ty = p.types[s.type_id];
     if ty.kind != TY_SLICE ||
-        ty.flags != TF_CONST ||
+        (ty.flags != TF_CONST && (!writable || ty.flags != 0)) ||
         ty.element < TYPE_BOOL ||
         ty.element > TYPE_F64 ||
         ty.storage != 0 ||
@@ -43,53 +42,58 @@ fn perf_const_slice_formal(
 // chain of such returns. A returned descriptor still carries the
 // loan. Neither a shared owner nor an empty effect list proves this
 // shape. Check the entire body, down to the actual bound symbol.
-recursive fn perf_returns_view(
+// Return the displacement in elements. Only byte arrays can convert
+// this directly into an offset for the load and store analysis.
+recursive fn perf_return_offset(
     p: const Program&,
-    scopes: const Scopes&,
     x: const PerfContext&,
     call: i64,
     arg: i64,
+    writable: bool,
     depth: i64,
     fuel: i64&
-) -> bool {
-    if depth <= 0 || fuel <= 0 { return false; }
+) -> i64 {
+    if depth <= 0 || fuel <= 0 || arg < 0 { return -1; }
     fuel--;
     let n = p.nodes[call];
-    if n.first != arg || p.nodes[arg].next >= 0 { return false; }
-    let formal = perf_const_slice_formal(p, scopes, x, call, arg, fuel);
-    if formal < 0 || n.type_id != p.symbols[formal].type_id { return false; }
+    if n.first != arg || p.nodes[arg].next >= 0 { return -1; }
+    let formal = perf_slice_formal(p, x, call, arg, writable, fuel);
+    if formal < 0 || n.type_id != p.symbols[formal].type_id { return -1; }
     let f = p.nodes[p.symbols[formal].owner];
     let body = p.nodes[f.right];
-    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return false; }
+    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return -1; }
     let ret = p.nodes[body.first];
     if ret.kind != N_RETURN ||
         ret.next >= 0 ||
         ret.first < 0 ||
         ret.symbol != f.symbol ||
-        p.nodes[ret.first].next >= 0 { return false; }
+        p.nodes[ret.first].next >= 0 { return -1; }
     let value = p.nodes[ret.first];
     if value.type_id != n.type_id ||
         (value.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
-            F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC)) != F_CHECKED { return false; }
+            F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC | F_FROM_END |
+            F_TO_END | F_INCLUSIVE)) != F_CHECKED { return -1; }
     var base = ret.first;
+    var offset = 0;
     if value.kind == N_SLICE {
+        if value.right >= 0 {
+            offset = perf_endpoint(p, value.right);
+        }
         if value.left < 0 ||
-            value.right >= 0 &&
-            perf_endpoint(p, value.right) < 0 ||
+            offset < 0 ||
             value.third >= 0 &&
-            perf_endpoint(p, value.third) < 0 { return false; }
+            perf_endpoint(p, value.third) < offset { return -1; }
         base = value.left;
     } else if value.kind == N_CALL {
-        if value.first < 0 ||
-            !perf_returns_view(p, scopes, x, ret.first, value.first, depth - 1, fuel) {
-            return false;
-        }
+        offset = perf_return_offset(p, x, ret.first, value.first, writable, depth - 1, fuel);
+        if offset < 0 { return -1; }
         base = value.first;
     }
     let v = p.nodes[base];
-    return v.kind == N_NAME &&
-        v.symbol == formal &&
-        (v.flags & (F_CHECKED | F_DISPATCH | F_LINEAR_MOVE | F_SYNTHETIC)) == F_CHECKED;
+    if v.kind != N_NAME ||
+        v.symbol != formal ||
+        (v.flags & (F_CHECKED | F_DISPATCH | F_LINEAR_MOVE | F_SYNTHETIC)) != F_CHECKED { return -1; }
+    return offset;
 }
 
 // A constructor, a read-only projection, a subview and a validated
@@ -98,7 +102,6 @@ recursive fn perf_returns_view(
 // element write or unrecognized call must not terminate the proof.
 fn perf_transferred_value(
     p: const Program&,
-    scopes: const Scopes&,
     x: const PerfContext&,
     id: i64,
     depth: i64,
@@ -112,7 +115,7 @@ fn perf_transferred_value(
         if up < 0 { return -1; }
         let n = p.nodes[up];
         if n.kind == N_CALL {
-            if !perf_returns_view(p, scopes, x, up, at, depth, fuel) { return at; }
+            if perf_return_offset(p, x, up, at, false, depth, fuel) < 0 { return at; }
             at = up;
             continue;
         }

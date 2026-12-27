@@ -1,6 +1,7 @@
 // Resolve the storage, separately from the checked place used for edits.
 // Two different names can designate the same byte, even in different frames.
 import performance.extent;
+import performance.transfers;
 
 struct PerfPath {
     calls: i64[12] = [0; 12],
@@ -128,6 +129,27 @@ fn perf_region(
         }
         if n.kind == N_UNARY && (n.integer == T_MUL || n.integer == T_BITAND) {
             cursor = n.left;
+            continue;
+        }
+        if n.kind == N_CALL && ty.kind == TY_SLICE {
+            let delta = perf_return_offset(p, x, cursor, n.first, true, 12, fuel);
+            if delta < 0 { return unknown; }
+            let actual = perf_receiver(p, n.first);
+            if actual < 0 { return unknown; }
+            let input = p.types[actual];
+            if (input.kind != TY_ARRAY && input.kind != TY_SLICE) ||
+                input.element != ty.element ||
+                input.storage != 0 { return unknown; }
+            // The one validated argument is in this frame, even when
+            // the forwarding helper itself delegates to a second one.
+            if ty.element != TYPE_U8 || r.field >= 0 || delta > 2147483647 - r.high {
+                r.axis = -2;
+            } else {
+                r.offset += delta;
+                r.low += delta;
+                r.high += delta;
+            }
+            cursor = n.first;
             continue;
         }
         if n.kind == N_SLICE || n.kind == N_INDEX {

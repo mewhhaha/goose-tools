@@ -138,6 +138,7 @@ fn main(){var a:u8[>..]=[];a.resize(32,0);var b:u8[>..]=[];b.resize(32,1); BODY 
 fn fill(out:u8[>..]&,n:i64){for i in n{out.push(42);}}
 fn consume(x:const u8[:]){print(x.len);}
 fn tail(x:const u8[:])->const u8[:]{return x[1..];}
+fn identity(x:const u8[:])->const u8[:]{return x;}
 fn step(out:u8[>..]&)->i64 {fill(out,24);return 123;}
 fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,0);
 BODY print(a.len);}"""
@@ -164,6 +165,10 @@ BODY print(a.len);}"""
         ("subref", "let v=a[..];let q=&v[0];fill(a,24);print(q);", False, False),
         ("element", "let q=&a[0];print(q);fill(a,24);", True, True),
         ("same-statement", "let v=a[..];print(v,step(a));", False, False),
+        ("returned-arg", "let v=a[..];print(identity(v),step(a));", False, False),
+        ("separate-arg", "let v=b[..];print(identity(v),step(a));", True, True),
+        ("borrowed-tail", "let w=tail(a);defer{print(w);}fill(a,24);", False, False),
+        ("separate-tail", "let w=tail(b);defer{print(w);}fill(a,24);", True, True),
         ("different", "let v=b[..];print(v);fill(a,24);print(v);", True, True),
         ("future", "let v=a[..];fill(a,24);if a.len>1{print(v);}", False, False),
         ("length-chain", "let v=a[..];let x=v.len;fill(a,24);print(x);", True, True),
@@ -1146,6 +1151,62 @@ fn main(){{print((word("1234") as u64)%251);}}"""
                 if accepted:
                     self.assertGreaterEqual(row["evidence"]["checkedPaths"], 1)
 
+    def test_returned_regions(self):
+        head = """fn word(b:const u8[:])->u32{
+ if b.len<4{return 0;}
+ return b[0]+((b[1] as u32)<<8)+((b[2] as u32)<<16)+((b[3] as u32)<<24);
+}
+fn part(b:const u8[:])->const u8[:]{return b[4..];}
+fn trim(b:const u8[:])->const u8[:]{return b[2..31];}
+fn relay(b:const u8[:])->const u8[:]{return part(b);}
+fn write(b:u8[:])->u8[:]{return b[2..];}
+fn set(b:u8[:],idx:i64){b[idx]=3;}
+fn noisy(b:const u8[:])->const u8[:]{print(b.len);return b[4..];}
+fn alt(b:const u8[:],c:const u8[:])->const u8[:]{return if b.len==0{c}else{b};}
+fn main(){
+ var a:u8[>..]=[];a.resize(8192,31);
+ var b:u8[>..]=[];b.resize(8192,43);
+"""
+        for label, src, gap, keep in [
+            ("tail","part(a)",4,True),
+            ("bounded","trim(a)",2,True),
+            ("relay","relay(a)",4,True),
+            ("nested","part(trim(a))",6,True),
+            ("shift","part(a[7..])",11,True),
+            ("repeated","part(part(a))",8,True),
+            ("op","write(a)",2,True),
+            ("extra","noisy(a)",4,False),
+            ("second","alt(a,b)",4,False),
+        ]:
+            for delta, reason in [(-1,""), (0,"possible-overlap"), (3,"possible-overlap"),
+                                  (4,""), (4096,"page-offset")]:
+                with self.subTest(case=label, delta=delta):
+                    at = gap+delta
+                    code = head + f"let v={src};a[{at}]=7;print(word(v));}}"
+                    row = self.verify(code,"wide-byte-load",keep and not reason,reason if keep else None)
+                    if reason and keep:
+                        e = row["evidence"]
+                        self.assertEqual(e["readBytes"], {"start":gap, "end":gap+4})
+                        self.assertEqual(e["storeBounds"], {"start":at, "end":at+1})
+        for label, line, allow in [
+            ("prior", "w[1]=7;print(word(v));", True),
+            ("same", "w[2]=7;print(word(v));", False),
+            ("after", "print(word(v));w[2]=7;", True),
+            ("next", "print(word(v));w[3]=7;", False),
+            ("call-prior", "set(w,1);print(word(v));", True),
+            ("call-same", "set(w,2);print(word(v));", False),
+            ("call-across", "print(word(v));set(w,3);", False),
+            ("far", "w[4098]=7;print(word(v));", False),
+            ("other", "set(write(b[i..]),2);print(word(v));", True),
+        ]:
+            with self.subTest(case=label):
+                code = head + "for i in 64{let v=part(a[i..]);let w=write(a[i..]);" + line + "}}"
+                row = self.verify(code,"wide-byte-load",allow)
+                if label in ("next","call-across"):
+                    self.assertTrue(row["evidence"]["backEdge"])
+                if label=="far":
+                    self.assertEqual(row["evidence"]["skipped"],"page-offset")
+
     def test_false_page_dependencies(self):
         for width in (2, 4, 8):
             ty = f"u{8*width}"
@@ -1419,9 +1480,14 @@ fn main(){
             ("subview-other", "let v=b[3..];copy_into(a,v);", True),
             ("forwarded", "relay(a,b);relay(b,a);", True),
             ("forwarded-alias", "relay(a,b);relay(b,b);", False),
+            ("tail", "copy_into(a,tail(b));", True),
+            ("tail-alias", "copy_into(a,tail(a));", False),
+            ("tail-pair", "copy_into(a,tail(b));copy_into(b,tail(a));", True),
+            ("tail-pair-mixed", "copy_into(a,tail(b));copy_into(b,tail(b));", False),
             ("opaque", "let s=if a.len>0{a[..]}else{b[..]};copy_into(b,s);", False),
         ]:
             source = """fn copy_into(out:u8[>..]&,src:const u8[:]){for x in src{out.push(x);}}
+fn tail(s:const u8[:])->const u8[:]{return s[2..];}
 fn relay(a:u8[>..]&,b:const u8[:]){copy_into(a,b);}
 fn main(){var a:u8[>..]=[];a.resize(64,0);var b:u8[>..]=[];b.resize(64,1);
 """ + calls + "print(a.len,b.len);}"
