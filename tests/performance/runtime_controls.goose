@@ -24,6 +24,12 @@ fn first(s: const u8[:], q: u8) -> bool {
     return position(s, q) == 0;
 }
 
+fn suffix(s: const u8[:], t: const u8[:]) {
+    let a = rfind(s, t);
+    let b = ends_with(s, t);
+    print(a, b);
+}
+
 fn word(b: const u8[:]) -> u16 {
     if b.len < 2 { return 0; }
     return b[0] + ((b[1] as u16) << 8);
@@ -40,6 +46,8 @@ fn main() {
     tail[0] = 3;
     print(word(data[4095..]));
     changed(data, 7);
+    data[5] = 92;
+    suffix(data[..113], data[2..11]);
 
     for i in 12 {
         var fresh: u8[>..] = [];

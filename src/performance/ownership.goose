@@ -192,6 +192,13 @@ fn perf_loan(
         if r.root != -1 && ty.element >= 0 && !life_holds(p, ty.element) {
             return !perf_separate_inputs(p, x, dst, r, 13, fuel);
         }
+        let init = p.nodes[d.right];
+        if ty.kind == TY_SLICE &&
+            (init.kind == N_IF || init.kind == N_CALL && perf_direct_call(p, d.right)) &&
+            (init.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+                F_REUSABLE | F_SYNTHETIC)) == F_CHECKED {
+            return !perf_holder_roots(p, x, symbol, dst, fuel);
+        }
     }
     return true;
 }

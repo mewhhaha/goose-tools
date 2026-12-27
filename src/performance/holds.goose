@@ -125,37 +125,59 @@ fn perf_statement(
     return -1;
 }
 
-fn perf_consumed(p: const Program&, x: const PerfContext&, id: i64) -> bool {
-    let n = p.nodes[id];
-    let up = x.links[id].parent;
-    if up < 0 ||
-        (n.flags & (F_CHECKED | F_LINEAR_MOVE | F_DISPATCH | F_SYNTHETIC)) != F_CHECKED {
+// Follow the base of a checked field or element selection. Every
+// projection must end in a builtin observation or a scalar copied
+// by value. Neither retains a loan.
+// Using the reference as an index, rebinding a field, passing a holder
+// to another call or saving any projected view stops this proof.
+fn perf_observed_projection(
+    p: const Program&,
+    x: const PerfContext&,
+    id: i64,
+    fuel: i64&
+) -> bool {
+    if (p.nodes[id].flags & (F_CHECKED | F_LINEAR_MOVE | F_DISPATCH | F_SYNTHETIC)) != F_CHECKED {
         return false;
     }
-    // Scalar length/capacity observations and a completed builtin print
-    // retain no reference. Arbitrary calls, implicit borrows, copied
-    // descriptors and aggregate construction are not in this set.
-    if perf_builtin(p, up, 0) || perf_builtin(p, up, 21) || perf_builtin(p, up, 22) {
-        return true;
+    var at = id;
+    while fuel > 0 {
+        fuel--;
+        let up = x.links[at].parent;
+        if up < 0 { return false; }
+        if perf_builtin(p, up, 0) || perf_builtin(p, up, 21) || perf_builtin(p, up, 22) {
+            return true;
+        }
+        let n = p.nodes[up];
+        if n.kind == N_VARIABLE {
+            let item = p.nodes[at];
+            return item.kind == N_INDEX &&
+                item.type_id >= TYPE_BOOL &&
+                item.type_id <= TYPE_F64 &&
+                n.right == at &&
+                n.first < 0 &&
+                n.type_id == item.type_id &&
+                n.symbol >= 0 &&
+                p.symbols[n.symbol].type_id == n.type_id &&
+                (n.flags & (F_REFERENCE | F_MULTI | F_SYNTHETIC)) == 0;
+        }
+        if n.left != at ||
+            n.kind != N_MEMBER &&
+            n.kind != N_INDEX ||
+            (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+                F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC)) != F_CHECKED {
+            return false;
+        }
+        if n.kind == N_MEMBER &&
+            (n.symbol < 0 || p.nodes[n.symbol].kind != N_FIELD) { return false; }
+        at = up;
     }
-    let expr = p.nodes[up];
-    if expr.kind != N_INDEX ||
-        expr.left != id ||
-        expr.type_id < TYPE_BOOL ||
-        expr.type_id > TYPE_F64 ||
-        (expr.flags & (F_REFERENCE | F_DISPATCH | F_SYNTHETIC)) != 0 {
-        return false;
-    }
-    let decl = x.links[up].parent;
-    if decl < 0 { return false; }
-    let d = p.nodes[decl];
-    return d.kind == N_VARIABLE &&
-        d.right == up &&
-        d.first < 0 &&
-        d.type_id == expr.type_id &&
-        d.symbol >= 0 &&
-        p.symbols[d.symbol].type_id == d.type_id &&
-        (d.flags & (F_REFERENCE | F_MULTI | F_SYNTHETIC)) == 0;
+    return false;
+}
+
+fn perf_fixed_holder(ty: const Type&) -> bool {
+    return ty.storage == 0 &&
+        !ty.holds_linear &&
+        (ty.kind == TY_STRUCT || ty.kind == TY_ARRAY && ty.array_kind == A_FIXED);
 }
 
 fn perf_ended(
@@ -169,13 +191,18 @@ fn perf_ended(
     if (s.flags & ~S_PARAMETER) != 0 ||
         x.changed[symbol] ||
         s.node < 0 ||
-        !life_is_ref(p, s.type_id) {
-        return false;
-    }
+        s.type_id < 0 { return false; }
     let ty = p.types[s.type_id];
     let d = p.nodes[s.node];
-    if ty.element < TYPE_BOOL ||
-        ty.element > TYPE_F64 ||
+    let simple = life_is_ref(p, s.type_id) &&
+        ty.element >= TYPE_BOOL &&
+        ty.element <= TYPE_F64;
+    let holder = s.flags == 0 &&
+        perf_fixed_holder(ty) &&
+        life_holds(p, s.type_id) &&
+        s.provenance != -1;
+    if !simple &&
+        !holder ||
         d.symbol != symbol ||
         (d.flags & (F_VAR | F_MULTI | F_SYNTHETIC | F_REUSABLE | F_LINEAR_MOVE)) != 0 {
         return false;
@@ -196,7 +223,7 @@ fn perf_ended(
     while edge >= 0 && fuel > 0 {
         fuel--;
         let id = x.reads[edge].id;
-        if !perf_consumed(p, x, id) { return false; }
+        if !perf_observed_projection(p, x, id, fuel) { return false; }
         let used = perf_statement(p, x, id, container_id, fuel);
         if used < 0 { return false; }
         var prev = x.links[current].previous;
@@ -212,7 +239,7 @@ fn perf_ended(
 
 // A let freezes its binding, not its fields. A final lifetime proof
 // cannot describe the contents at an earlier call if the aggregate was
-// ever updated. Accept only simple field/element reads by builtins.
+// ever updated. Require read-only field and element selections.
 fn perf_stable_holder(
     p: const Program&,
     x: const PerfContext&,
@@ -223,20 +250,8 @@ fn perf_stable_holder(
     var edge = x.first_read[symbol];
     while edge >= 0 && fuel > 0 {
         fuel--;
-        let at = x.reads[edge].id;
+        if !perf_observed_projection(p, x, x.reads[edge].id, fuel) { return false; }
         edge = x.reads[edge].next;
-        var up = x.links[at].parent;
-        if up < 0 { return false; }
-        let parent = p.nodes[up];
-        if (parent.kind == N_MEMBER || parent.kind == N_INDEX) &&
-            parent.left == at &&
-            (parent.flags & (F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE)) == 0 {
-            up = x.links[up].parent;
-        }
-        if up < 0 ||
-            !perf_builtin(p, up, 0) &&
-            !perf_builtin(p, up, 21) &&
-            !perf_builtin(p, up, 22) { return false; }
     }
     return fuel > 0;
 }
@@ -254,6 +269,17 @@ fn perf_holder_roots(
     let s = p.symbols[symbol];
     let ty = p.types[s.type_id];
     let decl = p.nodes[s.node];
+    // For a conditional or returned slice, there may be several
+    // alternative backing arrays. Demand a positive, exact list of
+    // local owners and an immutable binding with only read-only uses.
+    let view = s.flags == 0 &&
+        ty.kind == TY_SLICE &&
+        ty.element >= TYPE_BOOL &&
+        ty.element <= TYPE_F64 &&
+        ty.storage == 0 &&
+        ty.length_storage < 0 &&
+        (ty.flags & ~TF_CONST) == 0 &&
+        s.provenance >= 0;
     if (s.flags & ~S_MUTABLE) != 0 ||
         decl.kind != N_VARIABLE ||
         decl.first >= 0 ||
@@ -261,10 +287,8 @@ fn perf_holder_roots(
         decl.right < 0 ||
         p.nodes[decl.right].next >= 0 ||
         (decl.flags & (F_REFERENCE | F_MULTI | F_SYNTHETIC | F_REUSABLE | F_LINEAR_MOVE)) != 0 ||
-        ty.kind != TY_STRUCT &&
-        !(ty.kind == TY_ARRAY && ty.array_kind == A_FIXED) ||
-        ty.storage != 0 ||
-        ty.holds_linear ||
+        !view &&
+        !perf_fixed_holder(ty) ||
         s.provenance == -1 ||
         !perf_stable_holder(p, x, symbol, fuel) { return false; }
     var at = s.provenance;

@@ -736,6 +736,13 @@ fn perf_screen(
                 for &candidate in rows {
                     let e = candidate.evidence;
                     if e.query >= 0 { x.links[e.query].query = true; }
+                    // perf_bounded has already matched one push on
+                    // every visit, a fixed trip count and enough room.
+                    // Record that fact even if its own edit is vetoed.
+                    if candidate.site >= 0 &&
+                        (candidate.rule == "bounded-fill" || candidate.rule == "bounded-append") {
+                        x.links[candidate.site].bounded_growth = true;
+                    }
                     if e.also >= 0 { x.links[e.also].query = true; }
                 }
             }

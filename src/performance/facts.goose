@@ -17,12 +17,20 @@ struct PerfEvidence {
     iterations: i64 = -1,
     element_bytes: i64 = -1,
     operations: i64 = -1,
+    // Source payload if the run completes. Never a count of physical
+    // writes, newly allocated bytes or bytes saved by a replacement.
+    appended_bytes: i64 = -1,
+    chunk_min: i64 = -1,
+    chunk_max: i64 = -1,
     room: i64 = -1,
     extend: bool = false,
     paths: i64 = -1,
     minimum: i64 = -1,
     maximum: i64 = -1,
     threshold: i64 = -1,
+    ceiling: i64 = -1,
+    // +1 for find, -1 for rfind when a different test follows.
+    search_direction: i64 = 0,
     metric: const u8[:] = "",
     skipped: const u8[:] = "",
     // Optional source token that blocked the edit, possibly in an importing caller.

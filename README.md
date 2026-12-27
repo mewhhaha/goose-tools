@@ -138,11 +138,15 @@ through a different view of the same bytes. Even when two queries read identical
 bytes, sharing a result can slow down later divisions. Check the effect on your actual workload.
 `python3 -B tests/performance/measure.py wide-byte-load --rounds 32 --json` compares
 the CLI edits with the originals and shows counterexamples that lint leaves alone.
+Add `--require-gain` to flag CLI edits that lack a majority of faster pairs in
+either execution order for elapsed time or CPU time in either profile.
 See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
 
 Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
 Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.
 When available, `evidence.blocker` points to the store, use or call that stopped the edit.
+A lower bound can have a `threshold` and an upper bound can have a `ceiling`, both in
+the units of `evidence.metric`.
 Add `--advice` to see the same checks for optional suggestions. Unrecognized or unsafe
 patterns can be silent in both modes.
 

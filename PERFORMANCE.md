@@ -29,7 +29,11 @@ Simple paths can supply `receiver` and `input`. For example, on
 `for i in 1440000 { pixels.push(255); }` the loop supplies `iterations: 1440000` and
 `elementBytes: 1`. A variable trip count stays absent. These are counts if the loop completes.
 When space is proven, `spaceFor` is a lower bound in elements on the room available before the loop.
-Adjacent calls can show `operations` and the end of the run. No count estimates time or hotness.
+Adjacent calls can show `operations` and the end of the run. For byte pushes and literal
+appends, `appendedBytes` counts the payload if the run completes. `chunkBytesMin` and
+`chunkBytesMax` bound each operation in bytes. For example, appending `"é"` then `"\n"`
+contributes three bytes. Combining these into one literal still copies three bytes.
+The counts say nothing about allocation, elapsed time or hotness.
 
 ## When lint withholds an edit
 
@@ -46,6 +50,8 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
 
 - `minimum`, `metric` and `threshold` give the lower bound and the reporting cutoff in the
   same units. Growth loops can also report `maximum` when the known upper bound differs.
+  A search can instead have a `ceiling`. In that case the upper bound must fit under
+  that ceiling on every path. An unknown or larger upper bound blocks the edit.
   A missing minimum is unknown. A capacity gives only an upper bound on length.
 - `checkedPaths` counts successful paths through direct calls or storage checks. An edit
   requiring multiple checks can inspect the same call more than once.
@@ -62,7 +68,7 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   the haystack at the same call before combining the results across callers.
 
 Try `bin/goose-tools lint --performance-only --explain-skipped tests/performance/runtime_controls.goose`.
-The [six examples](tests/performance/runtime_controls.goose) exit with status 0 and produce
+The [seven examples](tests/performance/runtime_controls.goose) exit with status 0 and produce
 no patch. Each explains a different reason to leave the code alone.
 
 | Reason | Evidence in this example |
@@ -71,6 +77,7 @@ no patch. Each explains a different reason to leave the code alone.
 | **division-chain** | Sharing a three-byte hash gives two remainders a common dependency. |
 | **overlapping-store** | A store to byte 28 changes a key spanning bytes 0 through 31. |
 | **unused-result** | One invocation prints the result and another discards it. |
+| **search-window** | The first reverse search may take 103 candidate starts before the witnessed match. The cost ceiling is two. |
 | **page-offset** | An earlier byte write and a disjoint two-byte load start 4096 bytes apart. |
 | **repeated-setup** | Every iteration creates a new buffer before resetting it. |
 
@@ -107,8 +114,8 @@ print(a, b, buf);
 | `duplicate-comparison` | Same lexicographic byte comparison twice | Reuse the first i64. |
 | `duplicate-membership` | Same byte `contains` twice | Reuse the first boolean. |
 | `reuse-membership` | `position(s,q)` then `contains(s,q)` with four initial nonmatching bytes | Test `index >= 0`. |
-| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a nonempty needle that fits | Test `first == 0`. |
-| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a nonempty needle that fits | Test `last >= 0 && last + t.len == s.len`. |
+| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a bounded first search | Test `first == 0`. |
+| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a bounded first search | Test `last >= 0 && last + t.len == s.len`. |
 | `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. |
 | `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. |
 | `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. |
@@ -131,8 +138,8 @@ print(a, b, buf);
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
 | `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. |
 
-With immutable byte slices `s` and `t`, if every caller supplies a nonempty `t` that fits
-and both results are read, the second initializer can use `first == 0`.
+With immutable byte slices `s` and `t` of the same nonzero length, `find` has only one
+possible start. If both results have eligible uses, the second initializer can use `first == 0`.
 
 ```goose
 let first = find(s, t);
@@ -217,6 +224,20 @@ The **cost checks** for these proofs are separate.
   19 decoded bytes and protect the required portion of **both** inputs against writes
   through aliases, helper calls and previous iterations. Keep the general expression's
   guards for empty and oversized needles.
+- When a forward or reverse search comes first and a **different** query follows,
+  require at most two candidate starts in the first search. Making a cheap second
+  check depend on a long first search has cost time. For a fitting pattern the
+  initial bound is `s.len - t.len + 1`. Two views can give a tighter bound. In
+  `scan(v[..64], v[1..9])`, the eight pattern bytes must match at offset 1.
+  A forward scan stops by its second candidate. A reverse scan could visit 56.
+  The same offsets in two different buffers establish no match. The proof needs
+  direct views of one stable binding within a call, forwarded only through
+  unchanged const slice parameters. For literals, the checker supplies the
+  decoded bytes of short patterns for an exact comparison. Take the largest bound
+  over paired callers and flag the limiting call with `search-window`.
+  Equal queries and a leading `starts_with` do not require this bound. This
+  policy can miss profitable long scans, including searches in both directions
+  that fail after checking the whole input.
 - Follow both results in a pair through their scalar consumers, including a boolean
   selecting a number, direct returns and simple stores. A divide or remainder can
   make two independent queries faster than sharing one result. Withhold the edit on an
@@ -298,6 +319,11 @@ resolve to array member builtins, which have priority over same-named functions 
   that rarely executes has made the enclosing loop slower on x64.
 - `drain-loop` changes `while` to `if` and `pop` to `clear`. It keeps the initial guard so an empty array
   receives no write. Even a multiline replacement preserves every comment and line break.
+  When a checked bounded fill or append loop completes, it has pushed exactly its
+  trip count onto the same owner. Carry that length forward even when the fill itself
+  is too short to change. A later drain can then qualify in the same patch. A break,
+  conditional push, possible change through a reference or different owner cannot
+  supply this proof.
 - `counted-pop` checks the same lower bound for a literal count or uses a length snapshot.
   `for i in 4 { a.pop(); }` becomes `a.pop_n(4);` only where four elements are available.
   For `for i in k..a.len`, a nonnegative literal `k` and the single length snapshot give
@@ -353,6 +379,11 @@ provenance. Check aggregate holders, earlier arguments, partially built expressi
 assignment targets and active iteration views. For example, `consume(a[..], grow(a))`
 may hold the slice during `grow`. A completed scalar read or print can end a local
 view's use, but a deferred read or a later iteration can keep it alive.
+A nested record or fixed array can hold several loans. Follow read-only field and
+element selections through to the builtin that consumes them or a scalar copied by value. To claim separation
+for a returned or conditional slice, require an immutable binding and check **every**
+local owner in goosew's exact provenance list. An overwritten field or an escaped
+projection cannot establish separation from the final list alone.
 Unknown holders veto the resize suggestion. Both inputs to a concatenation must
 be separate from its destination. The input slices may overlap each other.
 
@@ -594,7 +625,7 @@ The mutation rules require review of all intermediate states and failure points.
 | `byte-pushes` | Adjacent byte pushes publish length separately. A fixed append of two to eight bytes has a specialized `-O2` path. Argument setup can cost more at `-O0`. |
 | `literal-byte-loop` | The loop pushes a short fixed list of literal bytes. A fixed append has shown opposite costs across profiles. |
 | `packed-bytes` | Fixed shifts extract two to eight bytes, including in big-endian order. A fixed append can cost more at `-O0`. Preserve shifts, conversions and failure order. |
-| `literal-appends` | Each literal append extends the same buffer. Combining literals changes copy costs, alignment and the order of partial writes. |
+| `literal-appends` | Each nonempty literal append publishes a length. Compare the number of operations with the decoded byte count. Preserve failure order. |
 | `contiguous-appends` | Adjacent slices touch at the same checked endpoint. Consider a single append. |
 | `resize-tail` | A length minus a positive constant uses general resize code. A single `pop_n` has mixed measured cost. |
 | `resize-push` | General resize and fill add one scalar. A single `push` can still run slower. |
@@ -827,7 +858,10 @@ For the excluded store-before-read order, use
 compares a manual change with the original on the same input. Both must be lint-clean.
 Try `wide-byte-load/field-mask` and `wide-byte-load/field-divide` to move a costly
 operation between two callers of one helper. `reuse-suffix/too-long` and
-`reuse-byte-test/early` isolate the cheap exit paths. `prefix-test/early` compares a
+`reuse-byte-test/early` isolate the cheap exit paths. Compare `reuse-suffix/overlap`
+and `reuse-prefix/distant` for asymmetric search costs. The `reuse-search-hit/long`
+control can save substantial time when both directions scan to the end. The
+first-search bound deliberately withholds it too. `prefix-test/early` compares a
 successful 16-byte prefix. `wide-byte-load/page-offset` isolates disjoint writes one page
 away. `duplicate-hash/tiny-remainder` and `duplicate-membership/selected-remainder`
 exercise expensive consumers. `resize-zero/fresh` allocates inside the loop.
@@ -836,7 +870,19 @@ removal branch that succeeds once in 32 iterations. Compare `byte-pushes/pair` a
 both optimization levels. `dictionary-seen/hits` and `dictionary-insert-missing/hits`
 time an all-hit table at the growth boundary. Those last two timing samples compare
 logical output and omit slot counts. These are control experiments.
-Wall-clock times are never test thresholds.
+Normal builds and unit tests have no timing thresholds.
+
+To check the timings on the current machine, run
+`python3 -B tests/performance/measure.py --rounds 32 --require-gain --json`.
+This optional benchmark checks **only exact CLI edits** to the supplied workloads.
+Choose an even number of at least 32 pairs. Each build and execution order needs a
+strict majority of faster pairs in **both** elapsed and child CPU time. Ties do not
+count as wins. For each CLI edit, `gain_issues` lists the groups that fell short,
+including wins and pair counts. Every record identifies the original and changed
+source bytes by SHA-256 in `source` and `after`. The process exits 1 after the run
+if any edit fell short, or 2 if the selection contained no CLI edit. Manual and
+withheld alternatives cannot earn a pass. A failure can reflect noise. A pass is
+evidence for the sampled inputs and environment only.
 
 `measure_lint.py` accepts
 `--baseline path/to/previous/bin/goose-tools`. Use the same input paths for both versions.

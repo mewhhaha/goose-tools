@@ -100,14 +100,38 @@ def check(path, label, src, count, trap, *, witness=None, controls=()):
               "trap" if trap else "output", "WAT loops/selected calls", stats, after, flush=True)
 
 
+def check_composed(path):
+    # The number of initial pushes establishes a later removal count.
+    # Check each edit on its own and check all three in one patch.
+    source = b"""fn main(){
+    var data:u8[>..]=[];
+    var source:u8[19]=[3;19];
+    for it in 4{
+        source[1]=it as! u8;
+        data.clear();
+        data.resize(0);
+        data.resize(32,2);
+        data.clear();
+        ACTION
+        print(data[1],data[data.len-1],data.len);
+        while data.len>0{data.pop();}
+        print(data.len);
+    }
+}"""
+    for mode, body in [("fill", b"for i in 16{data.push(97);}"),
+                       ("copy", b"for c in source{data.push(c);}")]:
+        check(path, "composed-"+mode, source.replace(b"ACTION",body), 3, False)
+
+
 def check_runtime_controls(path):
-    # These five substitutions are semantically sound on this input.
-    # Lint still withholds them. The sixth changes a value on this input.
+    # Six manual changes keep the output on this input. Lint withholds
+    # all six. Sharing the remaining hash would change a printed value.
     src = COSTS.with_name("runtime_controls.goose").read_bytes()
-    check(path, "runtime-cost-vetoes", src, 5, False, controls=[
+    check(path, "runtime-cost-vetoes", src, 6, False, controls=[
         (b"find(s, t) == 0", "t.len == 0 || (t.len <= s.len && s[0] == t[0] && s[..t.len] == t)"),
         (b"let b = hash(s);", "let b = a;"),
         (b"position(s, q) == 0", "s.len > 0 && s[0] == q"),
+        (b"ends_with(s, t)", "a >= 0 && a + t.len == s.len"),
         (b"b[0] + ((b[1] as u16) << 8)", "b[0] | ((b[1] as u16) << 8)"),
         (b"fresh.resize(0);", ""),
     ])
@@ -146,10 +170,25 @@ def main():
         path = Path(directory).resolve() / "case.goose"
         check_enclosing_values(path)
         check_runtime_controls(path)
+        check_composed(path)
         for name, count in EDITS.items():
             check(path, name, COSTS.with_name(name + ".goose").read_bytes(), count, False)
         # Retain exact matches, early misses and a NUL in the original
         # fixture even though those calls no longer pass the cost gate.
+        # Reuse the checked edits with earlier inputs that can take
+        # more search steps. The cost ceiling does not prove equivalence.
+        relations = COSTS.with_name("relations.goose").read_bytes()
+        prior = relations.split(b"fn main()")[0] + rb"""fn main() {
+    answer("ababa", "aba", 'q');
+    answer("abcde", "b", 'e');
+    answer("abcde", "abc", 'e');
+    answer("cbaad", "ad", 'z');
+    answer("abcx\0", "\0", 0);
+    answer("a\0bzz", "a\0b", 'x');
+    answer("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzx", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzy", 'y');
+}
+"""
+        check(path, "relations-wide", prior, EDITS["relations"], False, witness=relations)
         heads = COSTS.with_name("heads.goose").read_bytes()
         prior = heads.split(b"fn main()")[0] + rb"""fn main() {
     answer("ababa", "aba", 'x');

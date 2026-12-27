@@ -4,6 +4,7 @@ With no arguments, measure every warning rule and selected manual alternatives.
 Pass a rule ID for all of its workloads or a label such as shift-right/short for one.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+if not __debug__:
+    raise RuntimeError("The benchmark requires Python assertions to check edits and output.")
 
 TOOL = Path("bin/goose-tools").resolve()
 GOOSEW = os.environ.get("GOOSEW", "goosew")
@@ -931,7 +935,63 @@ fn main() {
     print(n,check("abcdef",2));
 }
 """, "let hit = position(s, q) == 0;", "let hit = s.len > 0 && s[0] == q;"),
+    # A hit at one end need not be cheap to find from the other.
+    "reuse-suffix/overlap": ("""
+import std;
+fn widen(value: u8) -> i64 { return value; }
+fn read_pair(s: const u8[:], t: const u8[:], q: u8) -> i64 {
+    let a = rfind(s,t);
+    let b = ends_with(s,t);
+    return a + (if b { 3 } else { 0 });
+}
+fn main(){
+    var buf:u8[>..]=[];buf.resize(122,97);
+    var total=0;
+    for it in 131072 {
+        buf[7]=(95+it%4) as! u8;
+        total+=read_pair(buf[2..115],buf[4..13],96);
+    }
+    print(total);
+}
+""", "let b = ends_with(s,t);", "let b = a >= 0 && a + t.len == s.len;"),
+    "reuse-prefix/distant": ("""
+import std;
+fn pair(s:const u8[:],t:const u8[:])->i64{
+    let a=find(s,t);
+    let b=starts_with(s,t);
+    return a+(if b {3}else{0});
+}
+fn main(){
+    var buf:u8[>..]=[];buf.resize(122,97);
+    var pat:u8[>..]=[];pat.resize(9,97);
+    var total=0;
+    for it in 40329{
+        buf[106]=(98+it%2) as! u8;pat[0]=98;
+        total+=pair(buf[2..115],pat);
+    }
+    print(total);
+}
+""", "let b=starts_with(s,t);", "let b=a == 0;"),
     "reuse-search-hit": ("""
+import std;
+fn scan(s: const u8[:], t: const u8[:]) -> i64 {
+    let first = find(s,t);
+    let known = first >= 0;
+    let hit = rfind(s,t) >= 0;
+    return if hit && known { first } else { -1 };
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(10,97);
+    var total = 0;
+    for i in 524288 {
+        data[4] = (96+i%3) as! u8;
+        total += scan(data,"aaaaaaaaaa");
+    }
+    print(total);
+}
+""", "let hit = rfind(s,t) >= 0;", "let hit = first >= 0;"),
+    "reuse-search-hit/long": ("""
 import std;
 fn scan(s: const u8[:], t: const u8[:]) -> i64 {
     let first = find(s,t);
@@ -1034,6 +1094,7 @@ fn main() {
 # Keep measured counterexamples in the same runner. These alternatives
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
+    "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh",
     "duplicate-membership/selected-remainder",
     "wide-byte-load/page-offset",
@@ -1120,7 +1181,27 @@ def paired_stats(rows):
                 samples_ms=[[round(a, 6), round(b, 6)] for a, b in rows])
 
 
-def compare(pair, report, rounds, machine):
+def gain_issues(report):
+    """Treat a tie or inconsistent order as insufficient evidence.
+
+    Each order needs its own majority in both metrics. A long pause
+    in one sample cannot buy a pass on the other observations.
+    """
+    if report["category"] != "cli":
+        return None
+    issues = []
+    for metric, series in (("elapsed", report), ("cpu", report["cpu"])):
+        rows = series["samples_ms"]
+        assert len(rows) == report["rounds"] and len(rows) >= 32 and len(rows) % 2 == 0
+        for offset, order in enumerate(("original-first", "edited-first")):
+            pairs = rows[offset::2]
+            wins = sum(b < a for a, b in pairs)
+            if 2*wins <= len(pairs):
+                issues.append(dict(metric=metric, order=order, wins=wins, pairs=len(pairs)))
+    return issues
+
+
+def compare(pair, report, rounds, machine, *, require_gain=False):
     samples, cpu = [], []
     wanted = None
     for i in range(-3, rounds):
@@ -1140,6 +1221,10 @@ def compare(pair, report, rounds, machine):
             cpu.append(work)
     report.update(rounds=rounds, stdout=wanted[0].decode().strip(),
                   cpu=paired_stats(cpu), **paired_stats(samples))
+    if require_gain:
+        issues = gain_issues(report)
+        if issues is not None:
+            report["gain_issues"] = issues
     if machine:
         print(json.dumps(report), flush=True)
     else:
@@ -1158,6 +1243,9 @@ def main():
                         help="Alternating pairs per build after three warmup pairs (default 9).")
     parser.add_argument("--json", action="store_true",
                         help="One JSON record per workload and build, including elapsed and child CPU times.")
+    parser.add_argument("--require-gain", action="store_true",
+                        help="Require a majority of faster pairs in each order and metric for every "
+                             "CLI edit in both profiles. Needs an even --rounds of at least 32.")
     controls = parser.add_mutually_exclusive_group()
     controls.add_argument("--store-control", action="store_true",
                           help="Measure the excluded write-before-read order for wide-byte-load.")
@@ -1168,6 +1256,8 @@ def main():
     args = parser.parse_args()
     if args.rounds < 2:
         parser.error("--rounds must be at least 2")
+    if args.require_gain and (args.rounds < 32 or args.rounds % 2):
+        parser.error("--require-gain needs an even --rounds of at least 32")
     selected = args.workload
     workloads = PAIRS
     excluded = False
@@ -1196,6 +1286,8 @@ def main():
             parser.error("--store-control requires wide-byte-load")
         workloads = {selected + "/store-control": store_control()}
         excluded = True
+    checked = 0
+    failed = []
     with tempfile.TemporaryDirectory(dir="build") as directory:
         root = Path(directory).resolve()
         for label, (source, old, new) in workloads.items():
@@ -1207,11 +1299,25 @@ def main():
                 control = excluded or label in CONTROLS
                 expected_rule = None if control else rule
                 replacement = source.replace(old, new).encode()
-                report = dict(label=label, profile=opt)
+                report = dict(label=label, profile=opt,
+                              source=hashlib.sha256(source.encode()).hexdigest(),
+                              after=hashlib.sha256(replacement).hexdigest())
                 original = compile_one(root / "before", source.encode(), opt, expected_rule,
                                        replacement, report=report)
                 proposed = compile_one(root / "after", replacement, opt, None)
-                compare([original, proposed], report, args.rounds, args.json)
+                compare([original, proposed], report, args.rounds, args.json, require_gain=args.require_gain)
+                if "gain_issues" in report:
+                    checked += 1
+                    if report["gain_issues"]:
+                        failed.append((label, opt, report["gain_issues"]))
+    if args.require_gain and not checked:
+        parser.error("--require-gain needs at least one measured CLI edit")
+    for label, opt, issues in failed:
+        for i in issues:
+            print(f"{label} {opt} gain unconfirmed for {i['metric']} {i['order']} "
+                  f"({i['wins']}/{i['pairs']} faster)", file=sys.stderr)
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

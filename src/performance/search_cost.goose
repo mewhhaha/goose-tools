@@ -143,7 +143,106 @@ fn perf_search_owner(
     return -1;
 }
 
+// A search and a second, cheaper test can execute independently.
+// Limit how much work can precede a dependency on the search result.
+// Count possible starts, not byte comparisons or machine cycles.
+let PERF_SEARCH_LIMIT: i64 = 2;
+
+// Only forward checked, unchanged const slice parameters. A by-value
+// array in an intermediate frame can have its own, modified contents.
+fn perf_search_actual(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    input: i64
+) -> i64 {
+    var id = input;
+    var level = path.count;
+    while level > 0 {
+        if id < 0 { return -1; }
+        let n = p.nodes[id];
+        if n.kind != N_NAME ||
+            n.symbol < 0 ||
+            n.type_id < 0 ||
+            x.changed[n.symbol] ||
+            p.symbols[n.symbol].flags != S_PARAMETER { return -1; }
+        let ty = p.types[n.type_id];
+        if ty.kind != TY_SLICE ||
+            ty.flags != TF_CONST ||
+            ty.element != TYPE_U8 ||
+            ty.storage != 0 ||
+            ty.length_storage >= 0 { return -1; }
+        level--;
+        id = perf_actual(p, path.calls[level], n.symbol);
+    }
+    return id;
+}
+
+fn perf_immediate_base(p: const Program&, input: i64) -> i64 {
+    let n = p.nodes[input];
+    let base = if n.kind == N_SLICE { n.left } else { input };
+    if base < 0 || p.nodes[base].kind != N_NAME { return -1; }
+    return p.nodes[base].symbol;
+}
+
+// Equal bytes guarantee a match by that start, possibly earlier.
+// A may-alias result would be insufficient. Require two direct views
+// of one stable binding in one frame, or compare decoded literals.
+fn perf_search_work(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    input: i64,
+    s: PerfBounds,
+    t: PerfBounds,
+    direction: i64,
+    fuel: i64&
+) -> i64 {
+    let all = if s.high == PERF_MAX { PERF_MAX } else { s.high - t.low + 1 };
+    if all <= 1 { return all; }
+    let a = perf_search_actual(p, x, path, input);
+    let b = perf_search_actual(p, x, path, p.nodes[input].next);
+    if a < 0 || b < 0 { return all; }
+    let left = perf_region(p, x, PerfPath {}, a, fuel);
+    let right = perf_region(p, x, PerfPath {}, b, fuel);
+    let base = perf_immediate_base(p, a);
+    if base >= 0 &&
+        base == perf_immediate_base(p, b) &&
+        !x.changed[base] &&
+        left.root >= 0 &&
+        left.root == right.root &&
+        left.field == right.field &&
+        left.axis != -2 &&
+        left.axis == right.axis {
+        let start = right.offset - left.offset;
+        if start >= 0 && start <= s.low - t.high {
+            if direction > 0 { return start + 1; }
+            if all < PERF_MAX { return all - start; }
+        }
+    }
+    if left.literal < 0 ||
+        right.literal < 0 ||
+        s.low != s.high ||
+        t.low != t.high ||
+        t.low > 16 { return all; }
+    var needle = PerfSeed {};
+    if !perf_seed(p, x, right, t.low, needle, fuel) { return all; }
+    for k in min(all, PERF_SEARCH_LIMIT) {
+        var candidate = left;
+        candidate.offset += if direction > 0 { k } else { all - 1 - k };
+        var bytes = PerfSeed {};
+        if !perf_seed(p, x, candidate, t.low, bytes, fuel) { break; }
+        var i = 0;
+        while i < t.low && bytes.bytes[i] == needle.bytes[i] { i++; }
+        if i == t.low { return k + 1; }
+    }
+    return all;
+}
+
 struct PerfSearch {
+    direction: i64 = 0,
+    starts: i64 = 0,
+    limiting_call: i64 = -1,
     minimum: i64 = 9223372036854775807,
     maximum: i64 = 0,
     gap: i64 = 9223372036854775807,
@@ -207,6 +306,22 @@ recursive fn perf_fits_on(
             return false;
         }
     }
+    if result.direction != 0 {
+        let work = perf_search_work(
+            p,
+            x,
+            path,
+            input,
+            s.span,
+            t.span,
+            result.direction,
+            result.audit.fuel
+        );
+        if work > result.starts {
+            result.starts = work;
+            result.limiting_call = result.audit.blocker;
+        }
+    }
     result.audit.blocker = -1;
     result.audit.reason = "needle-size";
     result.minimum = min(result.minimum, t.span.low);
@@ -247,7 +362,7 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
         row.evidence.metric = "excluded initial candidate positions";
         row.evidence.threshold = 4;
     }
-    var result = PerfSearch {};
+    var result = PerfSearch { direction: row.evidence.search_direction };
     if perf_fits_on(p, x, PerfPath {}, site, prefix, result) && result.paths > 0 {
         if prefix {
             row.evidence.minimum = 4;
@@ -258,6 +373,18 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
         row.evidence.needle_min = result.minimum;
         row.evidence.needle_max = result.maximum;
         row.evidence.paths = result.paths;
+        if result.direction != 0 {
+            row.evidence.metric = "candidate starts in the first search";
+            row.evidence.minimum = 1;
+            row.evidence.maximum = if result.starts < PERF_MAX { result.starts } else { -1 };
+            row.evidence.ceiling = PERF_SEARCH_LIMIT;
+            if result.starts > PERF_SEARCH_LIMIT {
+                row.evidence.blocker = result.limiting_call;
+                row.evidence.skipped = "search-window";
+                row.detail = "No edit. A long first search can dominate a cheap second test. Reuse was slower in measured examples. A short enough search was not established for every call.";
+                return false;
+            }
+        }
         return true;
     }
     perf_store_evidence(result.audit, row.evidence);

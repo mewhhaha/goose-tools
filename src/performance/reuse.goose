@@ -378,6 +378,10 @@ fn perf_bindings(
                     token: prev.binding,
                     fact: "earlier result",
                     input: p.nodes[prev.call].first,
+                    search_direction: if prev.name == q.name { 0 }
+                    else if prev.name == "find" { 1 }
+                    else if prev.name == "rfind" { -1 }
+                    else { 0 },
                     ownership: if via_view { "identical checked byte ranges" } else { "" },
                     query: prev.call,
                     also: q.call

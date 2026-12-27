@@ -79,6 +79,17 @@ fn perf_push_byte(p: const Program&, id: i64) -> bool {
             perf_bits(p, n.left, 5));
 }
 
+// Use the checked literal's decoded bytes. A raw empty string has six
+// delimiter bytes in source. It contributes no payload to an append.
+fn perf_literal_chunk(p: const Program&, arg: i64) -> i64 {
+    let n = p.nodes[arg];
+    if n.kind != N_STRING ||
+        n.token < 0 ||
+        p.tokens[n.token].kind != T_STRLIT ||
+        (n.flags & F_SYNTHETIC) != 0 { return -1; }
+    return p.tokens[n.token].text_len;
+}
+
 fn perf_batch_kind(
     p: const Program&,
     a: i64,
@@ -95,20 +106,13 @@ fn perf_batch_kind(
         j < 0 ||
         p.nodes[i].next >= 0 ||
         p.nodes[j].next >= 0 { return 0; }
-    let x = p.nodes[i];
-    let y = p.nodes[j];
     if perf_builtin(p, a, 24) &&
         perf_builtin(p, b, 24) &&
         perf_byte_builder(p, ty) &&
         perf_push_byte(p, i) &&
         perf_push_byte(p, j) { return 1; }
     if perf_builtin(p, a, 25) && perf_builtin(p, b, 25) {
-        if x.kind == N_STRING &&
-            y.kind == N_STRING &&
-            x.token >= 0 &&
-            y.token >= 0 &&
-            token_text(p, x.token).len > 2 &&
-            token_text(p, y.token).len > 2 {
+        if perf_literal_chunk(p, i) > 0 && perf_literal_chunk(p, j) > 0 {
             return 2;
         }
         if perf_contiguous(
@@ -144,7 +148,7 @@ fn perf_batch(
             rows,
             a.token,
             "literal-appends",
-            "Each literal append extends the same buffer. Combining literals can change copy costs, partial writes and failure order. Measure the actual lengths and alignment."
+            "Each literal append publishes a new length. Combining literals copies the same payload. Measure the separate copies and alignment, preserving partial writes and failure order."
         );
     } else {
         perf_note(
@@ -162,12 +166,30 @@ fn perf_batch(
         run++;
         end = p.nodes[end].next;
     }
-    rows[rows.len - 1].evidence = PerfEvidence {
+    var e = PerfEvidence {
         token: p.nodes[end].token,
         fact: "end of run",
         receiver: a.first,
         operations: run
     };
+    if kind == 1 {
+        e.appended_bytes = run;
+        e.chunk_min = 1;
+        e.chunk_max = 1;
+    } else if kind == 2 {
+        // The run contains only nonempty literals, each checked above.
+        // All lengths are in the same unit, including embedded NULs.
+        var at = step.id;
+        e.appended_bytes = 0;
+        for i in run {
+            let bytes = perf_literal_chunk(p, perf_second(p, at));
+            e.appended_bytes += bytes;
+            if i == 0 || bytes < e.chunk_min { e.chunk_min = bytes; }
+            e.chunk_max = max(e.chunk_max, bytes);
+            at = p.nodes[at].next;
+        }
+    }
+    rows[rows.len - 1].evidence = e;
 }
 
 // A resize growth still initializes the new slots even if cg_bulk_loop

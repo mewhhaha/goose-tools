@@ -2,6 +2,7 @@
 // admission tests only. Safety of every emitted edit is proved separately.
 // Empty intervals, unresolved aliases and exhausted budgets mean "unknown".
 import performance.context;
+import performance.evidence;
 import performance.shrink;
 import performance.right;
 
@@ -343,6 +344,20 @@ recursive fn perf_prior_width(
                     }
                     let b = perf_width(p, x, prev.right, at, depth - 1, fuel);
                     return perf_plus_count(b, added);
+                }
+                // On fallthrough the original loop and any checked
+                // bulk replacement add exactly the same count. Use the
+                // receiver's binding and field chain, never its spelling.
+                if prev.kind == N_FOR && x.links[at].bounded_growth {
+                    let push = p.nodes[prev.right].first;
+                    let count = perf_iterations(p, prev.left);
+                    if count > 0 &&
+                        count <= PERF_MAX - added &&
+                        perf_same_place(p, id, p.nodes[push].first) {
+                        added += count;
+                        at = x.links[at].previous;
+                        continue;
+                    }
                 }
                 if prev.kind == N_CALL && perf_same_place(p, id, prev.first) {
                     if perf_builtin(p, at, 29) { return perf_exact(added); }

@@ -27,10 +27,10 @@ fn answer(
 
 fn main() {
     answer("ababa", "aba", 'q');
-    answer("abcde", "b", 'e');
-    answer("abcde", "abc", 'e');
-    answer("cbaad", "ad", 'z');
-    answer("abcx\0", "\0", 0);
-    answer("a\0bzz", "a\0b", 'x');
+    answer("abcde", "bcde", 'e');
+    answer("abcde", "abcd", 'e');
+    answer("cbaad", "baad", 'z');
+    answer("abcx\0", "bcx\0", 0);
+    answer("a\0bzz", "a\0bz", 'x');
     answer("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzx", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzy", 'y');
 }

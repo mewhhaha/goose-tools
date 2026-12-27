@@ -13,6 +13,7 @@ struct PerfLink {
     parent: i32 = -1,
     previous: i32 = -1,
     query: bool = false,
+    bounded_growth: bool = false,
     live: bool = false,
 }
 

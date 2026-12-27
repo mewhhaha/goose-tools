@@ -76,6 +76,10 @@ fn lint_json_facts(
     if e.operations >= 0 {
         format(out, ",\"operations\":", e.operations);
     }
+    if e.appended_bytes >= 0 {
+        format(out, ",\"appendedBytes\":", e.appended_bytes);
+        format(out, ",\"chunkBytesMin\":", e.chunk_min, ",\"chunkBytesMax\":", e.chunk_max);
+    }
     if e.element_bytes > 0 {
         format(out, ",\"elementBytes\":", e.element_bytes);
     }
@@ -114,6 +118,9 @@ fn lint_json_facts(
         }
         if e.threshold >= 0 {
             format(out, ",\"threshold\":", e.threshold);
+        }
+        if e.ceiling >= 0 {
+            format(out, ",\"ceiling\":", e.ceiling);
         }
     }
     if e.room >= 0 {
@@ -183,6 +190,12 @@ fn lint_evidence(
                 " operations"
             );
         }
+        if e.appended_bytes >= 0 {
+            format(out, ", ", e.appended_bytes, " bytes appended if completed");
+            if e.chunk_min != e.chunk_max {
+                format(out, ", chunks of ", e.chunk_min, "..", e.chunk_max, " bytes");
+            }
+        }
         if e.needle_min >= 0 {
             format(out, ", needle ", e.needle_min, "..", e.needle_max, " bytes");
         }
@@ -200,7 +213,9 @@ fn lint_evidence(
             format(out, ", checked storage paths ", e.paths);
         }
         if e.metric.len > 0 {
-            if e.maximum >= 0 {
+            if e.maximum >= 0 && e.maximum == e.minimum {
+                format(out, ", ", e.maximum, " ", e.metric);
+            } else if e.maximum >= 0 {
                 format(out, ", between ", e.minimum, " and ", e.maximum, " ", e.metric);
             } else if e.minimum >= 0 {
                 format(out, ", at least ", e.minimum, " ", e.metric);
@@ -209,6 +224,9 @@ fn lint_evidence(
             }
             if e.threshold >= 0 {
                 format(out, " (threshold ", e.threshold, ")");
+            }
+            if e.ceiling >= 0 {
+                format(out, " (ceiling ", e.ceiling, ")");
             }
         }
         if e.skipped.len > 0 {

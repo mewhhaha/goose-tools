@@ -160,6 +160,29 @@ class Performance(unittest.TestCase):
         inner, = evidence("costs", 1, "repeat-trim")
         self.assertEqual(inner, ("trim", False, {"input": "s", "fact": "inner trim covers this boundary"}))
 
+    def test_gain_check_requires_both_metrics_and_orders(self):
+        # Only deterministic synthetic samples belong in the unit suite.
+        from performance.measure import gain_issues
+
+        good = [(10, 9)] * 32
+        tie = [(10, 10)] * 32
+        half = [(10, 9), (10, 11)] * 16
+        pauses = [(20, 1), (10, 11)] * 8 + [(10, 10), (10, 9)] * 8
+        report = {"category":"cli", "rounds":32, "samples_ms":good, "cpu":{"samples_ms":good}}
+        self.assertEqual(gain_issues(report), [])
+        report["cpu"]["samples_ms"] = half
+        self.assertEqual(gain_issues(report), [
+            {"metric":"cpu", "order":"edited-first", "wins":0, "pairs":16}])
+        report["samples_ms"] = pauses
+        self.assertEqual(gain_issues(report), [
+            {"metric":"elapsed", "order":"original-first", "wins":8, "pairs":16},
+            {"metric":"elapsed", "order":"edited-first", "wins":8, "pairs":16},
+            {"metric":"cpu", "order":"edited-first", "wins":0, "pairs":16}])
+        report["cpu"]["samples_ms"] = tie
+        self.assertEqual(len(gain_issues(report)), 4)
+        for category in ("withheld", "manual"):
+            self.assertIsNone(gain_issues({"category":category}))
+
     def test_timing_inputs_match_the_cli(self):
         # Exercise the actual commands and byte ranges even on machines without
         # a compiler on PATH. The optional script times binaries separately.
@@ -1158,14 +1181,25 @@ class Performance(unittest.TestCase):
                         continue
                     negate = a and ((a in hit) != (b in hit))
                     expected.append((i + 1, ("!" if negate else "") + f"a{i}"))
-        self.entry.write_text("import std; fn f(s: const u8[:], t: const u8[:]) {\n" +
-                              "\n".join(body) + '\n} fn main(){f("bbbba","a");}')
-        rows = self.rows(self.entry, 1)
-        self.assertEqual([(r["range"]["start"]["line"], r["fix"]["newText"]) for r in rows], expected)
-        self.assertEqual(set(r["rule"] for r in rows), {"reuse-search-hit", "prefix-test"})
-        self.assertEqual(sum(r["rule"] == "prefix-test" for r in rows), 14)
-        self.entry.write_bytes(edit(self.entry.read_bytes(), [r["fix"] for r in rows]))
-        self.assertEqual(self.rows(self.entry, 0), [])
+        # A first search at either edge can be short. Check the same
+        # predicates on a miss, an immediate hit and a hit at the end.
+        source = "import std; fn f(s: const u8[:], t: const u8[:]) {\n" + "\n".join(body)
+        for text, forward, reverse, heads in [
+            ("aaaaa", True, True, 0), ("xxxxx", False, False, 14),
+            ("bbbba", False, True, 14),
+        ]:
+            with self.subTest(text=text):
+                self.entry.write_text(source + '\n} fn main(){f("' + text + '","a");}')
+                rows = self.rows(self.entry, 1)
+                want = [(line, replacement) for line, replacement in expected
+                        if (heads if "t.len" in replacement else
+                            forward if line <= len(body)//2 else reverse)]
+                self.assertEqual([(r["range"]["start"]["line"], r["fix"]["newText"])
+                                  for r in rows], want)
+                self.assertEqual(sum(r["rule"] == "prefix-test" for r in rows), heads)
+                self.assertEqual(sum(r["rule"] == "reuse-search-hit" for r in rows), len(want)-heads)
+                self.entry.write_bytes(edit(self.entry.read_bytes(), [r["fix"] for r in rows]))
+                self.assertEqual(self.rows(self.entry, 0), [])
 
     def test_query_window_and_shadow_barriers(self):
         def query(gap, status=0):

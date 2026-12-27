@@ -230,6 +230,8 @@ BODY print(a.len,b.len);}}"""
     # provenance alone says nothing about an earlier point after a write.
     base = """struct Hold{v:const u8[:]}
 struct Pair{x:const u8[:],y:const u8[:]}
+struct Group{h:Hold}
+fn project(x:const u8[:])->const u8[:]{return x[1..];}
 struct Span{lo:i64,hi:i64}
 fn fill(out:u8[>..]&,n:i64){for i in n{out.push(42);}}
 fn save(h:Hold&,s:const u8[:]){h.v=s;}
@@ -248,9 +250,42 @@ var c:u8[>..]=[];c.resize(64,3); BODY print(a.len,b.len);}"""
         ("right", "let h=Pair{b[..],a[..]};fill(a,24);print(h.x,h.y);", False),
         ("array", "let h:const u8[:][2]=[b[..],c[..]];fill(a,24);print(h[1]);", True),
         ("element", "let h:const u8[:][2]=[b[..],a[..]];fill(a,24);print(h[1]);", False),
+        ("nested", "let h=Group{Hold{b[1..]}};fill(a,24);print(h.h.v.len);", True),
+        ("nested-live", "let h=Group{Hold{a[1..]}};fill(a,24);print(h.h.v.len);", False),
+        ("nested-defer", "let h=Group{Hold{a[1..]}};defer {print(h.h.v.len);}fill(a,24);", False),
+        ("nested-ended", "let h=Group{Hold{a[1..]}};print(h.h.v.len);fill(a,24);", True),
+        ("nested-carried", "let h=Group{Hold{a[1..]}};for i in 2{print(h.h.v.len);fill(a,24);}", False),
+        ("nested-fresh", "for i in 2{let h=Group{Hold{a[1..]}};print(h.h.v.len);fill(a,24);}", True),
+        ("nested-rebound", "let g=Group{Hold{b[..]}};g.h.v=a[..];fill(a,24);print(g.h.v.len);g.h.v=c[..];", False),
+        ("nested-saved", "let g=Group{Hold{b[..]}};save(g.h,a[..]);fill(a,24);print(g.h.v.len);save(g.h,c[..]);", False),
+        ("nested-escape", "let g=Group{Hold{a[..]}};let k=project(g.h.v);fill(a,24);print(k.len);", False),
+        ("nested-copy", "let g=Group{Hold{a[..]}};let h=g.h;g.h.v=c[..];fill(a,24);print(h.v.len);", False),
+        ("nested-closure", "let g=Group{Hold{a[..]}};fn get()->i64{return g.h.v.len;}fill(a,24);print(get());", False),
+        ("nested-fresh-backedge", "let g=Group{Hold{b[..]}};for i in 2{fill(a,24);print(g.h.v.len);g.h.v=a[..];}g.h.v=c[..];", False),
+        ("fixed-rebound", "let g=[Hold{b[..]},Hold{c[..]}];g[1].v=a[..];fill(a,24);print(g[1].v.len);g[1].v=c[..];", False),
+        ("fixed-alias-copy", "let g=[Hold{b[..]},Hold{a[..]}];let h=g[1];g[1].v=c[..];fill(a,24);print(h.v.len);", False),
+        ("fixed-shifted", "let g=[Hold{b[..]},Hold{c[..]}];let i=a.len%2;g[i].v=a[..];fill(a,24);print(g[i].v.len);g[i].v=c[..];", False),
+        ("fixed-disjoint", "let g=[Hold{b[..]},Hold{c[..]}];let i=a.len%2;fill(a,24);print(g[i].v.len);", True),
+        ("if-escape", "let v=if a.len>2{a[..]}else{c[..]};let h=keep(v);fill(a,24);print(h.v.len);", False),
+        ("projected-consumed", "let g=Group{Hold{a[..]}};let u=g.h.v[0];fill(a,24);print(u);", True),
+        ("projected-held", "let g=Group{Hold{a[..]}};let u=&g.h.v[0];fill(a,24);print(u);", False),
+        ("fixed-consumed", "let g=[Hold{a[..]}];let u=g[0].v[1];fill(a,24);print(u);", True),
+        ("fixed-held", "let g=[Hold{a[..]}];let u=&g[0].v[1];fill(a,24);print(u);", False),
+        ("fixed-record", "let h=[Hold{c[..]},Hold{b[..]}];fill(a,24);print(h[1].v.len);", True),
+        ("fixed-alias", "let h=[Hold{c[..]},Hold{a[..]}];fill(a,24);print(h[1].v.len);", False),
+        ("fixed-ended", "let h=[Hold{a[..]}];print(h[0].v.len);fill(a,24);", True),
+        ("choose", "let v=if a.len>2{b[..]}else{c[..]};fill(a,24);print(v.len);", True),
+        ("choose-left", "let v=if a.len>2{a[..]}else{c[..]};fill(a,24);print(v.len);", False),
+        ("choose-right", "let v=if a.len>2{b[..]}else{a[..]};fill(a,24);print(v.len);", False),
+        ("returned-view", "let v=project(b);fill(a,24);print(v.len);", True),
+        ("returned-same", "let v=project(a);fill(a,24);print(v.len);", False),
+        ("prior-projection", "let q=a[..];print(q[0]);fill(a,24);", True),
+        ("later-projection", "let q=a[..];fill(a,24);print(q[0]);", False),
         ("copied", "var h=Hold{a[..]};let q=h;h.v=c[..];fill(a,24);print(q.v);", False),
     ]:
         yield "aggregate-"+label, base.replace("BODY", body), ok, ok
+    body = "let h=Group{Hold{b[..]}};let k=project(h.h.v);fill(a,24);print(k.len);"
+    yield "projected-to-helper", base.replace("BODY", body), True, False
     for mutation in ("h.v=a[..];", "save(h,a[..]);", "let r=&h;r.v=a[..];"):
         for late in ('h.v="str";', 'save(h,"str");', 'h.v=b[..];'):
             body = 'let h=Hold{"init"};'+mutation+'fill(a,24);print(h.v);'+late
@@ -304,6 +339,7 @@ class Costs(unittest.TestCase):
             ("duplicate-hash","division-chain"),
             ("duplicate-hash","overlapping-store"),
             ("first-byte-test","unused-result"),
+            ("reuse-suffix","search-window"),
             ("wide-byte-load","page-offset"),
             ("resize-zero","repeated-setup"),
         ])
@@ -311,6 +347,7 @@ class Costs(unittest.TestCase):
         status, patch, details = lint("--diff", "--performance-only", "--explain-skipped", self.path)
         self.assertEqual((status,patch), (0,""))
         self.assertIn("page-offset", details)
+        self.assertIn("between 1 and 103 candidate starts", details)
         self.assertEqual(self.path.read_text(), src)
 
     def test_reset_owner_lifetime(self):
@@ -586,6 +623,43 @@ fn main(){var a:u8[>..]=[];BODY print(a);}""".replace("BODY",calls)
                     self.assertIn("short runs",row["message"])
                     self.assertNotIn("Consider",row["message"])
 
+    def test_batch_byte_counts(self):
+        for label, body, rule, chunks in [
+            ("escapes", r'a.append("\0\xff");a.append("a\nb");', "literal-appends", [2,3]),
+            ("utf8", 'a.append("é");a.append("🪿");a.append("Z");', "literal-appends", [2,4,1]),
+            ("raw", 'a.append("""\\n""");a.append("abc");', "literal-appends", [2,3]),
+            ("push", "a.push(1);a.push(2);a.push(3);", "byte-pushes", [1,1,1]),
+        ]:
+            with self.subTest(case=label):
+                source = "fn main(){var a:u8[>..]=[];" + body + "print(a.len);}"
+                row = self.verify(source, rule, True, manual=True)
+                evidence = row["evidence"]
+                counts = {k:evidence.get(k) for k in
+                          ("operations","appendedBytes","chunkBytesMin","chunkBytesMax")}
+                self.assertEqual(list(counts.values()), [len(chunks),sum(chunks),min(chunks),max(chunks)])
+                status, text, err = lint("--performance-only", "--advice", self.path)
+                self.assertEqual((status, err), (0, ""))
+                self.assertIn(f"{sum(chunks)} bytes appended if completed", text)
+                status, text, err = lint("--performance-only", "--advice", "--sarif", self.path)
+                self.assertEqual((status, err), (0, ""))
+                result = json.loads(text)["runs"][0]["results"][0]
+                facts = result["properties"]["evidence"]
+                self.assertEqual({k:facts[k] for k in counts}, counts)
+
+    def test_empty_chunks_and_different_owners(self):
+        for body in [
+            'a.append("");a.append("first");',
+            'a.append("first");a.append("""""");',
+            'a.append("first");b.append("second");',
+            'a.append("first");a.clear();a.append("second");',
+            'a.append("first");a.append("");a.append("second");',
+        ]:
+            with self.subTest(body=body):
+                source = ("fn main(){var a:u8[>..]=[];var b:u8[>..]=[];"
+                          + body + "print(a.len,b.len);}")
+                rows = self.run_lint(source, 0, "--advice")
+                self.assertNotIn("literal-appends", [r["rule"] for r in rows])
+
     def test_advice_names_the_measured_risk(self):
         for rule, body, marker in [
             ("byte-pushes", "a.push(121);a.push(122);", "-O0"),
@@ -614,6 +688,53 @@ fn main(){var a:u8[>..]=[];BODY print(a);}""".replace("BODY",calls)
                 self.assertIn(risk, row["message"])
                 self.assertIn("hit", row["message"])
                 self.assertNotIn("Consider", row["message"])
+
+    def test_completed_growth_contributes_once(self):
+        main = """fn erase(a:u8[>..]&){a.clear();}
+fn main(){
+ var a:u8[>..]=[];var b:u8[>..]=[];
+ var values:u8[19]=[9;19];
+ a.resize(48,3);a.clear();
+ ACTION
+ while a.len>0{a.pop();}
+ print(a.len,b.len);
+}"""
+        fill = "for i in 16{a.push(7);}"
+        copy = "for c in values{a.push(c);}"
+        for tag, action, bulk, amount in [
+            ("fill", fill, "bounded-fill", 16),
+            ("copy", copy, "bounded-append", 19),
+            ("small-fill", "for i in 8{a.push(7);}", None, 8),
+            ("surplus", fill+"a.push(22);", "bounded-fill", 17),
+            ("observe", copy+"print(a[1]);", "bounded-append", 19),
+            ("cleared", fill+"a.clear();", "bounded-fill", 0),
+            ("callee", copy+"erase(a);", "bounded-append", 0),
+            ("through-reference", fill+"let v=&a;v.clear();", "bounded-fill", 0),
+            ("other", "b.resize(36,4);b.clear();for i in 16{b.push(7);}", "bounded-fill", 0),
+            ("conditional", "if b.len>0{"+fill+"}", None, 0),
+            ("break", "for i in 16{if i==2{break;}a.push(7);}", None, 0),
+            ("continue", "for i in 16{if i<15{continue;}a.push(7);}", None, 0),
+            ("unknown", "for i in b.len{a.push(7);}", None, 0),
+        ]:
+            with self.subTest(case=tag):
+                source = main.replace("ACTION",action)
+                expected = ([bulk] if bulk else []) + (["drain-loop"] if amount else [])
+                status = int(bool(expected))
+                rows = self.run_lint(source, status)
+                self.assertEqual([r["rule"] for r in rows], expected)
+                self.assertEqual(self.run_lint(source, status, "--no-fixes"),
+                                 [{k:v for k,v in r.items() if k!="fix"} for r in rows])
+                full = self.run_lint(source, status, "--explain-skipped", "--advice")
+                last, = [r for r in full if r["rule"]=="drain-loop"]
+                if amount:
+                    self.assertEqual(last["evidence"]["minimum"], amount)
+                else:
+                    self.assertEqual(last["evidence"]["skipped"], "trip-count")
+                changes = [r["fix"] for r in rows]
+                for i, change in enumerate(changes):
+                    more = self.run_lint(edit(source.encode(),[change]).decode(), int(len(rows)>1))
+                    self.assertEqual([r["rule"] for r in more], expected[:i]+expected[i+1:])
+                self.assertEqual(self.run_lint(edit(source.encode(),changes).decode(),0), [])
 
     def test_enclosing_values(self):
         for label, src, _, offer in enclosing_values():
@@ -1265,7 +1386,7 @@ fn main(){var s:u8[>..]=[];s.resize(12,97);var t:u8[>..]=[];t.resize(3,98);"""
                     source = ("import std;fn through(v:i64)->i64{return v%257;}"
                               "fn run(s:const u8[:],t:const u8[:],q:u8){"
                               f"let a={first};let b={second};{use}"
-                              '}fn main(){run("zzzzabcd","ab",97);}')
+                              '}fn main(){run("zzzzabcd","zzzzabcd",97);}')
                     row = self.verify(source, rule, take, "division-chain")
                     if not take:
                         self.assertIn("blocker", row["evidence"])
@@ -1599,6 +1720,111 @@ fn run(n:i64,s:const u8[:],t:const u8[:])->bool{ return find(s,t)==0; }
 fn main(){var s:u8[>..]=[];s.resize(64,97);var t:u8[>..]=[];t.resize(4,98);
  print(run(ARG,s,t));}""".replace("ARG", arg)
                 self.verify(source, "prefix-test", allow, "needle-size")
+
+    def test_first_search_window(self):
+        for rule, before, after in [
+            ("reuse-prefix", "find(s,t)", "starts_with(s,t)"),
+            ("reuse-suffix", "rfind(s,t)", "ends_with(s,t)"),
+            ("reuse-prefix-test", "find(s,t)==0", "starts_with(s,t)"),
+            ("reuse-search-hit", "find(s,t)", "rfind(s,t)>=0"),
+            ("reuse-search-hit", "rfind(s,t)", "find(s,t)>=0"),
+        ]:
+            reverse = before.startswith("rfind")
+            near = 55 if reverse else 1
+            far = 0 if reverse else 56
+            for label, inputs, maximum in [
+                ("fit", 'run("abcd","xxxx");', 1),
+                ("small", 'run("abcde","wxyz");', 2),
+                ("miss", 'run("abcdef","wxyz");', 3),
+                ("aliases", f"run(v[..64],v[{near}..{near+8}]);", 2),
+                ("wrong-edge", f"run(v[..64],v[{far}..{far+8}]);", 57),
+                ("different", f"run(v[..64],w[{near}..{near+8}]);", 57),
+                ("near-literal", (r'run("abcdefg\0z","\0");' if reverse else
+                                  r'run("a\x00cdefghz","\0");'), 2),
+                ("long-literal", 'run("abcdeffff","q");', 9),
+                ("mixed", 'run("abc","def");run("abcdex","xy");', 5),
+                ("dead", 'if false {run("abcdef","x");} run("abc","def");', 1),
+            ]:
+                source = """import std;
+fn pair(s:const u8[:],t:const u8[:]){
+    let a=FIRST;let b=SECOND;print(a,b);
+}
+fn run(a:const u8[:],b:const u8[:]){pair(a,b);}
+fn main(){
+ var v:u8[>..]=[];v.resize(80,97);var w:u8[>..]=[];w.resize(80,97);
+ INPUTS
+}""".replace("FIRST",before).replace("SECOND",after).replace("INPUTS",inputs)
+                with self.subTest(rule=rule, before=before, case=label):
+                    if rule == "reuse-prefix-test":
+                        # The earlier find == 0 has its own independent proof.
+                        # A long known miss can qualify for that edit alone.
+                        rc = int(maximum <= 2 or label == "long-literal")
+                        first, row = self.run_lint(source, rc, "--explain-skipped")
+                        self.assertEqual((first["rule"],row["rule"]), ("prefix-test",rule))
+                        self.assertEqual("fix" in first, label == "long-literal")
+                        self.assertEqual("fix" in row, maximum <= 2)
+                        if maximum > 2:
+                            self.assertEqual(row["evidence"]["skipped"], "search-window")
+                    else:
+                        row = self.verify(source, rule, maximum <= 2, "search-window")
+                    evidence = row["evidence"]
+                    self.assertEqual(evidence.get("ceiling"), 2)
+                    self.assertEqual(evidence.get("maximum"), maximum)
+                    self.assertEqual(evidence["minimum"], 1)
+                    if maximum>2:
+                        pos = evidence["blocker"]["range"]["start"]
+                        self.assertEqual(pos["line"], 7)
+                        self.assertEqual(pos["character"], 1+inputs.rindex("run("))
+
+    def test_search_window_location(self):
+        module = self.path.with_name("probe.goose")
+        module.write_text("""import std;
+fn suffix(s:const u8[:],t:const u8[:]){
+    let a=rfind(s,t);let b=ends_with(s,t);print(a,b);
+}
+""")
+        prefix = "    /* π 🪿 */ "
+        source = ('import probe;\r\nfn main(){\r\n    suffix("aaa","aa");\r\n'
+                  + prefix + 'suffix("aaaaa","x");\r\n    suffix("abc","c");\r\n}\r\n')
+        row = self.verify(source, "reuse-suffix", False, "search-window")
+        self.assertEqual(row["path"], str(module))
+        proof = row["evidence"]
+        col = len(prefix.encode())
+        self.assertEqual(proof["blocker"], {
+            "path": str(self.path),
+            "range": {"start":{"line":3,"character":col}, "end":{"line":3,"character":col+6}},
+        })
+        expected = {"minimum":1, "maximum":5, "ceiling":2, "checkedPaths":3}
+        for key, value in expected.items():
+            self.assertEqual(proof[key], value)
+        options = ["--performance-only", "--explain-skipped"]
+        status, text, err = lint(*options, self.path)
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("between 1 and 5 candidate starts in the first search (ceiling 2)", text)
+        status, text, err = lint(*options, "--sarif", self.path)
+        self.assertEqual((status, err), (0, ""))
+        result, = json.loads(text)["runs"][0]["results"]
+        self.assertNotIn("fixes", result)
+        for key, value in expected.items():
+            self.assertEqual(result["properties"]["evidence"][key], value)
+        blocker = result["relatedLocations"][1]
+        self.assertEqual(blocker["message"]["text"], "search-window")
+        where = blocker["physicalLocation"]
+        self.assertEqual(where["artifactLocation"]["uri"], self.path.as_uri())
+        self.assertEqual(where["region"]["startColumn"], 1 + len(prefix.encode("utf-16-le"))//2)
+
+    def test_search_cost_is_directional(self):
+        for left, right, rule in [
+            ("starts_with(s,t)", "find(s,t)==0", "reuse-prefix-test"),
+            ("rfind(s,t)", "rfind(s,t)", "duplicate-scan"),
+        ]:
+            source = """import std;
+fn run(s:const u8[:],t:const u8[:]){
+    let a=FIRST;let b=SECOND;print(a,b);
+}
+fn main(){run("abcdefghijklmnop","k");}""".replace("FIRST",left).replace("SECOND",right)
+            row = self.verify(source, rule, True)
+            self.assertNotIn("ceiling",row["evidence"])
 
     def test_late_search_exits(self):
         for label, calls, allow in [
