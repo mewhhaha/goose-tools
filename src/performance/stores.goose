@@ -31,6 +31,7 @@ struct PerfAudit {
     other_blocker: i64 = -1,
     variable_path: i64 = -1,
     competing_work: i64 = -1,
+    feedback: i64 = -1,
 }
 
 // A disjoint store cannot clobber the receiver. Its cost still
@@ -273,6 +274,7 @@ recursive fn perf_store_clear(
     let k = n.kind;
     if read.visits > 0 {
         perf_iteration_cost(p, n, x.links[id].query, audit);
+        if audit.feedback < 0 && perf_feedback(p, x, id) { audit.feedback = n.token; }
     }
     if k == N_INTEGER ||
         k == N_BOOL ||

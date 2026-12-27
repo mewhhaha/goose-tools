@@ -357,7 +357,12 @@ resolve to array member builtins, which have priority over same-named functions 
   short-circuit conditions and early loop exits block a recommendation
   (`variable-path`). Also withhold it for competing work such as inner loops
   that might run twice, output, queries, or a division the backend does not
-  reduce to a mask or shift (`competing-work`). Inspect `evidence.blocker`
+  reduce to a mask or shift (`competing-work`). Even a mask can create a
+  dependency between iterations. Reject explicit reads of a potentially
+  changing scalar, scalar references and compound updates other than
+  integer addition or subtraction (`scalar-feedback`). The independent
+  increment `total += i % 128` passes this check. The recurrence
+  `total += total % 128` fails it. Inspect `evidence.blocker`
   for the relevant expression, write, call or loop. These checks descend
   into direct helper calls on the same path.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
@@ -965,6 +970,7 @@ exercise expensive consumers. Compare `duplicate-scan/branch-mask` with
 Only the former reads those locals. `resize-zero/fresh` allocates inside the loop.
 `resize-zero/refill` makes 67 pushes before each reset. `resize-zero/one-byte` and
 `resize-zero/peer` isolate a single element and a separate buffer.
+`resize-zero/feedback` uses three dependent masks with no integer division.
 `resize-zero/dependent` feeds the accumulator through a remainder on each iteration.
 `resize-zero/conditional` performs one reset per 1,024 iterations. `repeat-trim/whitespace`
 and `reuse-suffix/literal` exercise short operations with mixed results.

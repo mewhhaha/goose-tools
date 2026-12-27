@@ -78,3 +78,30 @@ fn perf_divides(p: const Program&, n: Node) -> bool {
     return (v & (v - 1)) != 0 ||
         (v > 1 && signed && (op == T_DIV || op == T_DIVEQ));
 }
+
+// Even a mask can be on the critical path. Distinguish an independent
+// increment from an explicit read of a changing value. A capture or
+// borrow counts as possible change. This is a conservative cost signal,
+// not a claim that the current iteration necessarily feeds the next.
+fn perf_feedback(p: const Program&, x: const PerfContext&, id: i64) -> bool {
+    let n = p.nodes[id];
+    if n.kind == N_ASSIGN {
+        let target = p.nodes[n.left];
+        if target.kind != N_NAME || n.integer == T_ASSIGN { return false; }
+        // Only ordinary integer additions and subtractions may carry
+        // a result implicitly. Inspect the right-hand side separately.
+        return target.type_id < TYPE_I8 ||
+            target.type_id > TYPE_U64 ||
+            (n.integer != T_PLUSEQ && n.integer != T_MINUSEQ);
+    }
+    if n.kind != N_NAME || n.symbol < 0 { return false; }
+    let ty = p.symbols[n.symbol].type_id;
+    if ty < 0 { return true; }
+    if p.types[ty].kind == TY_REF {
+        let inner = p.types[ty].element;
+        return inner >= TYPE_BOOL && inner <= TYPE_F64;
+    }
+    if ty < TYPE_BOOL || ty > TYPE_F64 || !x.changed[n.symbol] { return false; }
+    let up = x.links[id].parent;
+    return up < 0 || p.nodes[up].kind != N_ASSIGN || p.nodes[up].left != id;
+}

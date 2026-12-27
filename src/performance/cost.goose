@@ -801,6 +801,7 @@ fn perf_refill_path(
             if audit.competing_work < 0 {
                 audit.competing_work = scan.competing_work;
             }
+            if audit.feedback < 0 { audit.feedback = scan.feedback; }
             if scan.competing > audit.competing {
                 audit.competing = scan.competing;
                 audit.other_blocker = scan.other_blocker;
@@ -903,6 +904,12 @@ fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 row.evidence.skipped = "competing-work";
                 row.evidence.blocker = audit.competing_work;
                 row.detail = "No edit. Other work in the iteration can dominate this reset. Removing it sometimes costs time even without competing writes.";
+                return false;
+            }
+            if audit.feedback >= 0 {
+                row.evidence.skipped = "scalar-feedback";
+                row.evidence.blocker = audit.feedback;
+                row.detail = "No edit. A scalar update or read may feed the next operation. Removing a reset lost time even when the dependency used only a mask and addition.";
                 return false;
             }
             return true;

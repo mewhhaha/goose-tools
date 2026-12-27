@@ -437,7 +437,20 @@ fn main(){cut("word");}""".replace("USE",use)
     def test_reset_iteration(self):
         for label, work, reason, token in [
             ("ordinary", "RESET total+=i+a.len;", "", ""),
-            ("mask", "RESET total+=(total%128)+i;", "", ""),
+            ("mask", "RESET total+=i%128;", "", ""),
+            ("assign", "RESET total=i*13;", "", ""),
+            ("negative", "RESET total-=i;", "", ""),
+            ("local", "RESET let v=(i+1)&511;total+=v;", "", ""),
+            ("masked-feedback", "RESET total+=(total%128)+i;", "scalar-feedback", "total"),
+            ("shift-feedback", "RESET total=(total>>1)^i;", "scalar-feedback", "total"),
+            ("index-feedback", "RESET total+=source[(i+total)&63];", "scalar-feedback", "total"),
+            ("call-feedback", "RESET total=fold(total+i);", "scalar-feedback", "total"),
+            ("copy-feedback", "let x=total;RESET total+=x&31;", "scalar-feedback", "total"),
+            ("late-feedback", "RESET total+=i;total=total&511;", "scalar-feedback", "total"),
+            ("silent-feedback", "RESET total%=128;", "scalar-feedback", "%="),
+            ("shift-update", "RESET total>>=1;", "scalar-feedback", ">>="),
+            ("xor-update", "RESET total^=i;", "scalar-feedback", "^="),
+            ("dead-read", "if false{total+=total;}RESET total+=i;", "", ""),
             ("shift", "RESET total+=((i as! u64)/8) as! i64;", "", ""),
             ("static", "if true{RESET}else{total+=i%17;}", "", ""),
             ("dead", "if false{total+=i%17;}RESET", "", ""),
@@ -464,7 +477,9 @@ fn main(){cut("word");}""".replace("USE",use)
                     if label=="guarded-call":
                         defs+="fn sometimes(b:u8[>..]&,j:i64){if j%32==0{release(b);}}"
                     src = defs + """fn mix(x:i64)->i64{return x%231+5;}
+fn fold(x:i64)->i64{return (x<<2)^((x>>3)&255);}
 fn main(){
+ let source:i64[64]=[7;64];
  var a:u8[>..]=[];var total=7;
  for i in 4096{BODY total+=a.len;}
  print(total);
