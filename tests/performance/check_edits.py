@@ -511,6 +511,19 @@ fn run(s:u8[:]){
 }
 fn main(){var data:u8[32]=[1;32];print("before");run(data);}
 """, 1, b"index out of bounds")
+        # The free-space proof is conditional on both pops succeeding.
+        # Neither the first pop nor the intervening push can disappear.
+        check(path, "trapping-pop-credit", b"""
+fn append(a:u8[>..]&){
+    a.pop_n(8);a.push(3);a.pop_n(9);
+    for i in 16{a.push(7);}
+    print(a);
+}
+fn main(){
+    var a:u8[>..]=[];a.resize(14,9);
+    print("before");append(a);
+}
+""", 1, b"pop count out of bounds")
         check(path, "trapping-view-chain", b"""
 fn cut(s:const u8[:])->const u8[:]{return s[2..];}
 fn at(s:const u8[:])->const u8[:]{let x=cut(s);return cut(x);}

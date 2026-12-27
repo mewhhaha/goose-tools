@@ -428,6 +428,12 @@ fn main(){{
     return src, old, f"s.resize(s.len + {n}, 71);"
 
 
+def net_fill():
+    src, old, new = spent_fill(64)
+    return (src.replace("s.pop_n(65);s.push(1);",
+                        "s.pop_n(32);s.push(1);s.pop_n(33);"), old, new)
+
+
 def partial_append():
     old = "for x in input { out.push(x); }"
     src = f"""
@@ -602,6 +608,7 @@ fn main() {
 }
 """, "dst.push(121); dst.push(122);", "dst.append([121,122]);"),
     "bounded-fill/spent": spent_fill(65),
+    "bounded-fill/net-pops": net_fill(),
     "bounded-fill/spent-short": spent_fill(9),
     "bounded-append/partial": partial_append(),
     "wide-byte-load/narrow-choice": ("""

@@ -46,7 +46,7 @@ fn trial(
         b.push(x);
     }
     b.clear();
-    b.push(5);
+    b.push(observe(5));
     for x in input {
         b.push(x);
     }

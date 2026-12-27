@@ -459,14 +459,25 @@ established the bound, including any trap.
   With an intervening `a.resize(8, 1);`, only 32 are available. The edit extends the
   existing prefix. The same subtraction works on a limited array with fixed capacity.
   A variable reservation does not establish a literal capacity.
-- A growable array that just held 64 elements can hold 64 again after `clear()`. This
-  requires an immediately preceding successful resize to a known size. A clear alone
-  proves nothing about available capacity.
-- A successful `a.pop_n(k)` on a growable array proves that `a.len + n` for `n <= k`
-  fits the old length and byte extent. One intervening literal push spends one of
-  those slots. The pinned lowering rewinds the region without shrinking its allocation.
+- A growable array that just held 64 elements can hold 64 again after `clear()`.
+  A completed resize to 64 followed by one to 12 leaves at least 52 free slots.
+  A clear alone proves nothing about a growable array's capacity.
+- A successful `a.pop_n(k)` proves that `a.len + n` for `n <= k` fits the earlier
+  live length and byte extent. The pinned lowering checks the count and rewinds the
+  region without shrinking its allocation. A single discarded pop releases one slot.
 
-See [reserved.goose](tests/performance/reserved.goose) and
+Walk back at most 16 adjacent statements on the same checked receiver, within one
+block. Add slots released by pops and subtract literal pushes, fixed-array appends
+and the decoded byte counts of string literals. Thus `pop_n(8)`, a push and
+`pop_n(9)` leave room for 16 more elements. The original pops stay in place,
+including either bounds failure. An intervening resize or clear ends this relative
+calculation. From there require a separate capacity bound and subtract the
+established live length, including any later changes. Stop on opaque arguments,
+a different receiver, branching or an unrecognized statement. A count is useful
+only if the independent ownership and runtime checks also pass.
+
+See [reserved.goose](tests/performance/reserved.goose),
+[headroom.goose](tests/performance/headroom.goose) and
 [fields.goose](tests/performance/fields.goose). A nonempty fill uses
 `a.resize(a.len + n, value)`. A copy uses `a.append(input)`. Both publish the final
 length once. Neither can grow the allocation or expose a partial result. An unknown

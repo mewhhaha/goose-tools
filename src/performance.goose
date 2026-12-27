@@ -200,12 +200,7 @@ fn performance_checks(
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library {
                 possible = true;
-            } else if n.kind == N_VARIABLE &&
-                n.next >= 0 &&
-                p.nodes[n.next].kind == N_FOR &&
-                n.right >= 0 &&
-                p.nodes[n.right].kind == N_ARRAY &&
-                p.nodes[n.right].third >= 0 {
+            } else if n.kind == N_VARIABLE && perf_reserved_loop(p, n) {
                 // A direct [..N] reservation can justify a bulk push
                 // without an earlier resize, clear or pop in the program.
                 possible = true;
@@ -411,7 +406,7 @@ fn performance_checks(
                         reduced = perf_shrink(p, perf_after_shift(p, step), seen, rows);
                     }
                     if n.kind == N_FOR && visits > 1 {
-                        reduced = perf_bounded(p, step, rows) ||
+                        reduced = perf_bounded(p, step, work, rows) ||
                             perf_counted_pop(p, step, rows) ||
                             perf_shift(
                                 p,

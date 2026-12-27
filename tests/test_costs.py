@@ -812,6 +812,63 @@ fn main(){var a:u8[..32]=[];fill(a);print(a);}"""
                                      [{k: v for k, v in row.items() if k != "fix"}])
                     self.assertEqual(source[slice(*span(source.encode(), row["evidence"]["range"]))], "16")
 
+    def test_capacity_after_buffer_operations(self):
+        # The input always has 16 bytes. Compare a fill with a bulk
+        # append at exactly the same capacity and prefix length.
+        for kind, body, room, empty in [
+            ("..18", "a.push(1);a.push(2);", 16, False),
+            ("..17", "a.push(1);a.push(2);", None, False),
+            ("..", "a.push(1);a.push(2);", 22, False),
+            (">..", "a.push(1);a.push(2);", 22, False),
+            (">..", "a.resize(24,7);a.pop_n(18);a.push(1);a.push(2);", 16, False),
+            (">..", "a.resize(24,7);a.pop_n(8);a.push(2);a.pop_n(9);", 16, False),
+            (">..", "a.resize(24,7);a.pop_n(15);a.pop();", 16, False),
+            (">..", "a.resize(32,7);a.resize(12,5);a.push(3);", 19, False),
+            (">..", "a.resize(32,7);a.clear();a.append(data);", 16, False),
+            (">..", "a.resize(32,7);a.clear();a.append(data);a.push(1);", None, False),
+            (">..", "a.resize(32,7);a.clear();a.push(4);a.pop();", 32, True),
+            ("..19", r'a.append("é\n");', 16, False),
+            ("..18", r'a.append("é\n");', None, False),
+            ("..19", r'a.append("a\0b");', 16, False),
+            ("..32", "a.push(7);"*15, 17, False),
+            ("..32", "a.push(7);"*16, None, False),
+        ]:
+            for rule, loop in [("bounded-fill","for i in 16{a.push(42);}"),
+                               ("bounded-append","for x in data{a.push(x);}")]:
+                with self.subTest(kind=kind, ops=body, rule=rule):
+                    init = "[..24]" if kind in ("..", ">..") else "[]"
+                    src = f"""fn run(data:u8[16]){{
+    var a:u8[{kind}]={init};{body}
+    {loop}print(a,a.len,data[0]);
+}}
+fn main(){{run([3;16]);}}"""
+                    if room is None:
+                        self.assertEqual(self.run_lint(src,0),[])
+                        continue
+                    row = self.verify(src,rule,True)
+                    self.assertEqual(row["evidence"]["spaceFor"], room)
+                    expected = "a.append(data);" if rule=="bounded-append" else (
+                        "a.resize(16, 42);" if empty else "a.resize(a.len + 16, 42);")
+                    self.assertEqual(row["fix"]["newText"], expected)
+
+    def test_history_barriers(self):
+        for body in [
+            "a.push(bump(a));a.push(1);", "a.push(1);a.push(bump(a));",
+            "a.resize(8,bump(a));a.push(7);", "a.resize(n,7);a.push(9);",
+            "b.push(7);a.push(1);", "a.push(1);print(a.len);a.push(2);",
+            "a.push(1);if n>0{a.push(8);}a.push(2);",
+            "a.push(1);a.append(t);", "a.push(1);a.pop_n(n);",
+            "let ref=&a;ref.push(7);a.push(2);",
+        ]:
+            with self.subTest(ops=body):
+                src = f"""fn bump(a:u8[>..]&)->u8{{a.push(5);return 1;}}
+fn run(n:i64,t:const u8[:]){{
+    var b:u8[>..]=[];var a:u8[>..]=[..48];{body}
+    for i in 16{{a.push(2);}}print(a,b);
+}}
+fn main(){{run(1,"abc");}}"""
+                self.assertEqual(self.run_lint(src,0),[])
+
     def test_reservation_barriers(self):
         for init in (
             "var a:u8[..]=[..15];", "var a:u8[>..]=[..15];",
@@ -822,7 +879,7 @@ fn main(){var a:u8[..32]=[];fill(a);print(a);}"""
             "var a:u8[>..]=[];a.resize(n,1);a.clear();",
             "var a:u8[>..]=[];a.resize(24,1);a.pop_n(16);a.push(9);",
             "var a:u8[>..]=[];a.resize(24,1);a.pop_n(18);a.push(bump(a));",
-            "var a:u8[>..]=[];a.resize(24,1);a.pop_n(18);a.push(1);a.push(2);",
+            "var a:u8[>..]=[];a.resize(24,1);a.pop_n(17);a.push(1);a.push(2);",
             "var a:u8[>..]=[];var b:u8[>..]=[];b.resize(24,1);a.clear();",
             "var a:u8[>..]=[..64];a.resize(2,1);print(a.len);",
         ):

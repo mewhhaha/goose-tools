@@ -67,9 +67,28 @@ fn perf_reserved(p: const Program&, decl: i64, target: i64) -> i64 {
     return perf_small_count(p, a.third);
 }
 
+// The cheap candidate scan must include literal reservations even
+// when a few statements consume part of the capacity before the loop.
+fn perf_reserved_loop(p: const Program&, d: Node) -> bool {
+    if d.right < 0 || p.nodes[d.right].kind != N_ARRAY || p.nodes[d.right].third < 0 {
+        return false;
+    }
+    var at = d.next;
+    for _i in 16 {
+        if at < 0 { return false; }
+        let n = p.nodes[at];
+        if n.kind != N_CALL {
+            return p.nodes[perf_statement(p, at)].kind == N_FOR;
+        }
+        at = n.next;
+    }
+    return false;
+}
+
 fn perf_room(
     p: const Program&,
     step: PerfStep,
+    history: const PerfStep[:],
     target: i64,
     count: i64
 ) -> PerfEvidence {
@@ -107,91 +126,138 @@ fn perf_room(
         return none;
     }
     let declared = if member || s.flags == S_PARAMETER { -1 } else { s.node };
-    let before = p.nodes[prev];
     let t = p.types[kind];
+    let limited = perf_limited(p, kind);
+    let reserved = perf_dynamic_limit(p, kind);
+    if !limited && !reserved && !perf_plain_buffer(p, target) { return none; }
     var e = PerfEvidence {
-        token: before.token,
         receiver: target,
         iterations: count,
         element_bytes: p.types[t.element].size
     };
-    let limited = perf_limited(p, kind);
-    if declared == prev && before.right >= 0 {
-        let init = p.nodes[before.right];
-        if init.kind != N_ARRAY || init.first >= 0 || init.right >= 0 { return none; }
-        if limited && init.third < 0 && t.count >= count {
-            e.fact = "empty limited array";
-            e.room = t.count;
-            return e;
-        }
-        let room = perf_reserved(p, declared, target);
-        if room < count { return none; }
-        e.fact = "empty array with reserved capacity";
-        e.token = p.nodes[init.third].token;
-        e.room = room;
-        return e;
-    }
-    if before.kind != N_CALL || !perf_same_place(p, target, before.first) { return none; }
-    let grow = perf_plain_buffer(p, target);
-    let prior = step.prior;
-    let adjacent = prior >= 0 && p.nodes[prior].next == prev;
-    if perf_builtin(p, prev, 29) {
-        if limited && t.count >= count {
-            e.fact = "empty limited array";
-            e.room = t.count;
-            return e;
-        }
-        // Clearing alone proves nothing about growable capacity. A
-        // completed resize immediately before the clear establishes
-        // the earlier extent. Neither operation drops the reservation.
-        if !grow ||
-            !adjacent ||
-            !perf_builtin(p, prior, 28) ||
-            !perf_same_place(p, target, p.nodes[prior].first) { return none; }
-        let room = perf_small_count(p, perf_second(p, prior));
-        if room < count { return none; }
-        e.fact = "previous live length before clear";
-        e.token = p.nodes[prior].token;
-        e.room = room;
-        return e;
-    }
-    // A nonempty limited array needs an upper bound on the used slots.
-    // Keep the resize and all its effects, including a possible failure.
-    if perf_builtin(p, prev, 28) {
-        let size = perf_second(p, prev);
-        if size < 0 || p.nodes[size].next >= 0 && !perf_scalar(p, p.nodes[size].next) { return none; }
-        let used = perf_small_count(p, size);
-        let cap = if limited { t.count } else if adjacent && prior == declared {
-            perf_reserved(p, declared, target)
-        } else { -1 };
-        if used < 0 || cap - used < count { return none; }
-        e.room = cap - used;
-        e.fact = "reserved capacity minus established length";
-        e.extend = used > 0;
-        return e;
-    }
-    if !grow { return none; }
-    // One following literal push consumes one of the slots. Never
-    // carry free space past an argument that could touch this buffer.
-    var released = prev;
+    // perf_children queues a block in forward order. The unvisited
+    // suffix ends at our predecessor. Verify the links and block at
+    // each step, including when a tail loop has an implicit return.
+    //
+    // spent = pushes and appends minus successful pops since the
+    // nearest length setter. Before seeing a setter, negative spent
+    // proves free slots relative to an earlier live length. Once used
+    // is known, only an independent capacity bound can prove room.
+    var next = prev;
     var spent = 0;
-    if perf_builtin(p, prev, 24) && adjacent {
-        let item = perf_second(p, prev);
-        if item < 0 || p.nodes[item].kind != N_INTEGER || p.nodes[item].next >= 0 { return none; }
-        released = prior;
-        spent = 1;
+    var used = -1;
+    for i in 16 {
+        if i >= history.len || next < 0 { return none; }
+        let prior = history[history.len - 1 - i];
+        if prior.id != next || prior.parent != step.parent { return none; }
+        let at = next;
+        next = prior.previous;
+        let before = p.nodes[at];
+        e.token = before.token;
+        if declared == at {
+            if before.right < 0 { return none; }
+            let init = p.nodes[before.right];
+            if init.kind != N_ARRAY || init.first >= 0 || init.right >= 0 { return none; }
+            let cap = if limited && init.third < 0 { t.count } else {
+                perf_reserved(p, declared, target)
+            };
+            if used < 0 { used = spent; }
+            if used < 0 || cap - used < count { return none; }
+            if init.third >= 0 {
+                e.token = p.nodes[init.third].token;
+            }
+            e.room = cap - used;
+            e.extend = used > 0;
+            e.fact = if e.extend {
+                "reserved capacity minus established length"
+            }
+            else if limited { "empty limited array" } else {
+                "empty array with reserved capacity"
+            };
+            return e;
+        }
+        if before.kind != N_CALL || !perf_same_place(p, target, before.first) { return none; }
+        let arg = perf_second(p, at);
+        let clear = perf_builtin(p, at, 29);
+        if clear || perf_builtin(p, at, 28) {
+            let size = if clear { 0 } else { perf_small_count(p, arg) };
+            if size < 0 ||
+                clear &&
+                arg >= 0 ||
+                !clear &&
+                p.nodes[arg].next >= 0 &&
+                !perf_scalar(p, p.nodes[arg].next) {
+                return none;
+            }
+            if used < 0 {
+                used = size + spent;
+                if used < 0 || used > 2147483647 { return none; }
+            }
+            // A completed resize witnesses its requested length even
+            // if a later resize or clear rewound the write cursor.
+            let cap = if limited { t.count } else { size };
+            if cap - used >= count {
+                e.room = cap - used;
+                e.extend = used > 0;
+                e.fact = if limited && used == 0 { "empty limited array" }
+                else if limited {
+                    "reserved capacity minus established length"
+                }
+                else if used == 0 {
+                    "previous live length before clear"
+                }
+                else {
+                    "previous live length minus established length"
+                };
+                return e;
+            }
+            continue;
+        }
+        let delta = perf_size_change(p, at, arg, t.element);
+        if delta < -2147483647 { return none; }
+        if used >= 0 { continue; }
+        // Each magnitude is bounded, and the walk has at most 16
+        // terms. Never advertise more than a signed Wasm32 extent.
+        spent += delta;
+        if spent < -2147483647 || spent > 2147483647 { return none; }
+        if spent <= -count {
+            e.fact = if i == 0 { "released buffer space" } else {
+                "net space released by checked buffer operations"
+            };
+            e.room = -spent;
+            e.extend = true;
+            return e;
+        }
     }
-    if !perf_builtin(p, released, 27) ||
-        !perf_same_place(p, target, p.nodes[released].first) { return none; }
-    let slots = perf_small_count(p, perf_second(p, released));
-    if slots - spent < count { return none; }
-    e.token = p.nodes[released].token;
-    e.fact = if spent == 0 { "released buffer space" } else {
-        "released buffer space minus one push"
-    };
-    e.room = slots - spent;
-    e.extend = true;
-    return e;
+    return none;
+}
+
+// Only literal counts, decoded string payloads and plain fixed arrays.
+// Unknown calls, mutable size expressions, and potentially effectful
+// push arguments are barriers, even when the expected net change is zero.
+fn perf_size_change(p: const Program&, at: i64, arg: i64, elem: i64) -> i64 {
+    let unknown = -2147483648;
+    if perf_builtin(p, at, 26) && arg < 0 { return -1; }
+    if arg < 0 || p.nodes[arg].next >= 0 { return unknown; }
+    let item = p.nodes[arg];
+    if perf_builtin(p, at, 27) {
+        let n = perf_small_count(p, arg);
+        return if n < 0 { unknown } else { -n };
+    }
+    if perf_builtin(p, at, 24) && item.kind == N_INTEGER && item.type_id == elem { return 1; }
+    if perf_builtin(p, at, 25) {
+        if item.kind == N_STRING && elem == TYPE_U8 && item.token >= 0 {
+            let text = p.tokens[item.token];
+            if text.kind == T_STRLIT && text.text_len >= 0 {
+                return text.text_len;
+            }
+        }
+        if perf_fixed_source(p, item, elem) {
+            let n = p.types[item.type_id].count;
+            if n >= 0 && n <= 2147483647 { return n; }
+        }
+    }
+    return unknown;
 }
 
 // The public fix keeps both gaps inside the braces, including CRLF.
@@ -258,6 +324,7 @@ fn perf_fixed_source(p: const Program&, seq: Node, elem: i64) -> bool {
 fn perf_bounded(
     p: const Program&,
     step: PerfStep,
+    history: const PerfStep[:],
     rows: LintRow[>..]&
 ) -> bool {
     let n = p.nodes[step.id];
@@ -298,6 +365,7 @@ fn perf_bounded(
     var e = perf_room(
         p,
         step,
+        history,
         op.first,
         count
     );
