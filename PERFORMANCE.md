@@ -339,12 +339,17 @@ The **cost checks** for these proofs are separate.
   above it. A repeated call on a different buffer need not block a straight-line
   call on two literals. An unresolved pair can be constant. The same loop walk
   checks where the program creates a buffer for `resize-zero`.
-- For two identical `starts_with` or `ends_with` calls, repeat that caller
-  check. In a loop, require a nonempty pattern that fits and at least one
-  identifiable buffer on **each** repeated path. Two literal arguments have
-  cost time after reuse even with fewer Wasm loads. An empty or oversized
-  pattern can finish without a byte comparison. See `repeated-input` and
-  `needle-size` with `--explain-skipped`.
+- For two identical `find`, `rfind`, `starts_with` or `ends_with` calls,
+  repeat that caller check. In a loop, require a nonempty pattern that
+  fits on **each** repeated path. An empty or oversized pattern can finish
+  without a byte comparison. For boundary tests also require at least one
+  identifiable buffer. Two literal arguments have cost time after reuse even
+  with fewer Wasm loads. A matched integer parameter of zero or one can
+  rule out repetition within one counted loop. Keep checking outer frames.
+  See `repeated-input` and `needle-size` with `--explain-skipped`. The
+  CLI reports needle lengths across all checked paths when each one has
+  a known fit. A one-off call can prevent that count without vetoing
+  reuse elsewhere.
 - Follow both results in a pair through their scalar consumers, including a boolean
   selecting a number, direct returns and simple stores. A divide or remainder can
   make two independent queries faster than sharing one result. Withhold the edit on an

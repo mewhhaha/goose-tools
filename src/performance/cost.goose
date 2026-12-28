@@ -928,10 +928,7 @@ fn perf_cost(
     if e.also >= 0 && !perf_pair_cost(p, scopes, x, row) { return false; }
     if e.disjoint > 0 { return true; }
     if rule == "duplicate-boundary" || rule == "duplicate-scan" {
-        let next = if e.input >= 0 { p.nodes[e.input].next } else { -1 };
-        if rule == "duplicate-boundary" || next >= 0 && p.nodes[next].type_id == TYPE_U8 {
-            return perf_repeated_query_cost(p, x, row);
-        }
+        return perf_repeated_query_cost(p, x, row);
     }
     if rule == "repeat-trim" {
         return perf_trim_cost(p, x, row);

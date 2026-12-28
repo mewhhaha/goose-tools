@@ -331,7 +331,7 @@ recursive fn perf_fits_on(
     var right = PerfRegion {};
     var t = PerfSize {};
     var target = PerfByteSource {};
-    let bytes = prefix || result.boundary || result.position;
+    let bytes = prefix || result.boundary || result.duplicate;
     let a = perf_search_owner(p, x, path, input, bytes, left, s, result.audit.fuel);
     var b = -1;
     if result.position {
@@ -377,12 +377,11 @@ recursive fn perf_fits_on(
         result.paths++;
         return result.audit.fuel > 0;
     }
-    // Identical starts_with or ends_with calls can still cost more
-    // after reuse on a repeated pair of literals, even when the Wasm
-    // executes fewer loads. Empty or oversized needles can avoid byte
-    // comparisons entirely. Do not mix straight and repeated paths.
+    // An empty or oversized needle can finish without a comparison.
+    // On repeated boundary tests even fitting literal pairs have
+    // regressed. Do not mix straight and repeated paths.
     if result.duplicate {
-        let constants = left.root < 0 && right.root < 0;
+        let constants = result.boundary && left.root < 0 && right.root < 0;
         let fits = s.span.high >= s.span.low &&
             t.span.high >= t.span.low &&
             t.span.low > 0 &&
@@ -391,6 +390,12 @@ recursive fn perf_fits_on(
             result.audit.reason = if constants { "repeated-input" } else { "needle-size" };
             result.audit.blocker = result.repeated_at;
             return false;
+        }
+        // Only publish bounds if every path contributes. A separate
+        // one-off use can have a needle of unknown size.
+        result.minimum = if fits { min(result.minimum, t.span.low) } else { 0 };
+        if fits {
+            result.maximum = max(result.maximum, t.span.high);
         }
         result.audit.blocker = -1;
         result.paths++;
@@ -489,12 +494,18 @@ fn perf_repeated_query_cost(p: const Program&, x: const PerfContext&, row: LintR
     let site = row.evidence.query;
     var check = PerfAudit {};
     if perf_outside_loops(p, x, PerfPath {}, site, 12, check) { return true; }
-    let position = row.rule == "duplicate-scan";
+    let input = row.evidence.input;
+    let next = if input >= 0 { p.nodes[input].next } else { -1 };
+    let position = next >= 0 && p.nodes[next].type_id == TYPE_U8;
     if position {
         row.evidence.threshold = 4;
         row.evidence.metric = "initial nonmatching bytes on repeated paths";
     }
-    var result = PerfSearch { boundary: !position, duplicate: true, position: position };
+    var result = PerfSearch {
+        boundary: row.rule == "duplicate-boundary",
+        duplicate: true,
+        position: position
+    };
     if check.fuel > 0 &&
         perf_fits_on(p, x, PerfPath {}, site, false, result) &&
         result.paths > 0 {
@@ -502,6 +513,9 @@ fn perf_repeated_query_cost(p: const Program&, x: const PerfContext&, row: LintR
         if position && result.repeated {
             row.evidence.minimum = 4;
             row.evidence.ownership = "fixed target and stable bytes through the hit or end on each repeated path";
+        } else if !position && result.minimum > 0 && result.maximum < PERF_MAX {
+            row.evidence.needle_min = result.minimum;
+            row.evidence.needle_max = result.maximum;
         }
         return true;
     }
@@ -517,9 +531,9 @@ fn perf_repeated_query_cost(p: const Program&, x: const PerfContext&, row: LintR
     } else if position {
         "No edit. Sharing an index can cost more on mixed hits and misses in a loop. A fixed target and stable bytes through the first hit or end were not established on every repeated path."
     } else if reason == "repeated-input" {
-        "No edit. Reusing the first boundary test has cost time inside loops on two literals. The analysis could not exclude that case on every path."
+        "No edit. Reusing the first result has cost time inside loops on two literal inputs. The analysis could not exclude that case on every path."
     } else {
-        "No edit. A repeated boundary test can exit without comparing any bytes. A nonempty fit was not established on every repeated path."
+        "No edit. This query can exit without comparing any bytes. A nonempty fit was not established on every repeated path."
     };
     return false;
 }

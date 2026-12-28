@@ -3563,23 +3563,30 @@ fn main(){{
                         if ok:
                             self.assertEqual(row["evidence"]["checkedPaths"],1+int(dual))
 
-    def test_duplicate_boundary_caller_pairs(self):
-        for op in ("starts_with","ends_with"):
-            for calls,reason in (
-                ('total+=relay("x","xyz");',""),
-                ('for i in 32{total+=relay("x","xyz");}',"repeated-input"),
-                ('for i in 32{total+=relay(y,x);}',""),
-                ('for i in 32{total+=relay(y,"xyz");}',"needle-size"),
-                ('for i in 32{total+=relay(x,y);}',"needle-size"),
-                ('for i in 32{total+=relay("",x);}',"needle-size"),
-                ('for i in 32{total+=relay("x",x);}',""),
-                ('for i in 32{total+=relay(y,"abcdefgh");}',""),
-                ('total+=relay("x","xyz");for i in 32{total+=relay(y,x);}',""),
-                ('total+=relay(y,x);for i in 32{total+=relay("x","xyz");}',"repeated-input"),
-                ('for i in 32{total+=relay(y,x);if false{total+=relay("x","xyz");}}',""),
-                ('for i in 32{total+=fixed();}',"repeated-input"),
-                ('total+=nested("x","xyz");',"repeated-input"),
-                ('total+=nested(y,x);',""),
+    def test_duplicate_slice_caller_pairs(self):
+        for op in ("starts_with","ends_with","find","rfind"):
+            search=op in ("find","rfind")
+            rule="duplicate-scan" if search else "duplicate-boundary"
+            calc="a+b*3" if search else "(if a{1}else{0})+(if b{3}else{0})"
+            constant="" if search else "repeated-input"
+            for calls,reason,stats in (
+                ('for i in 32{total+=relay("x","xyz");total+=relay(y,x);}',constant,(2,1,4)),
+                ('for i in 32{total+=relay("a",x);total+=relay(y,x);}',"",(2,1,4)),
+                ('total+=relay("","xyz");for i in 32{total+=relay(y,x);}',"",(2,None,None)),
+                ('total+=relay("x","xyz");',"",None),
+                ('for i in 32{total+=relay("x","xyz");}',constant,(1,1,1)),
+                ('for i in 32{total+=relay(y,x);}',"",(1,4,4)),
+                ('for i in 32{total+=relay(y,"xyz");}',"needle-size",None),
+                ('for i in 32{total+=relay(x,y);}',"needle-size",None),
+                ('for i in 32{total+=relay("",x);}',"needle-size",None),
+                ('for i in 32{total+=relay("x",x);}',"",(1,1,1)),
+                ('for i in 32{total+=relay(y,"abcdefgh");}',"",(1,4,4)),
+                ('total+=relay("x","xyz");for i in 32{total+=relay(y,x);}',"",(2,1,4)),
+                ('total+=relay(y,x);for i in 32{total+=relay("x","xyz");}',constant,(2,1,4)),
+                ('for i in 32{total+=relay(y,x);if false{total+=relay("x","xyz");}}',"",(1,4,4)),
+                ('for i in 32{total+=fixed();}',constant,(1,1,1)),
+                ('total+=nested("x","xyz");',constant,(1,1,1)),
+                ('total+=nested(y,x);',"",(1,4,4)),
             ):
                 with self.subTest(op=op,calls=calls):
                     # Only include the helpers in use. Uncalled functions can
@@ -3593,7 +3600,7 @@ fn main(){{
                     src=f"""import std;
 fn pair(s:const u8[:],t:const u8[:])->i64{{
     let a={op}(s,t);let b={op}(s,t);
-    return (if a{{1}}else{{0}})+(if b{{3}}else{{0}});
+    return {calc};
 }}
 fn relay(t:const u8[:],s:const u8[:])->i64{{return pair(s,t);}}
 {extra}
@@ -3601,12 +3608,42 @@ fn main(){{
     var x:u8[>..]=[];x.resize(8,97);var y:u8[>..]=[];y.resize(4,97);
     var total=3;{calls}print(total);
 }}"""
-                    row=self.verify(src,"duplicate-boundary",not reason,reason)
+                    row=self.verify(src,rule,not reason,reason)
                     if reason:
                         block=row["evidence"]["blocker"]["range"]
                         self.assertEqual(src[slice(*span(src.encode(),block))],"for")
-                    elif "for" in calls:
-                        self.assertEqual(row["evidence"]["checkedPaths"],1+int(calls.startswith("total")))
+                    elif stats:
+                        e=row["evidence"]
+                        self.assertEqual((e["checkedPaths"],e.get("needleBytesMin"),
+                                          e.get("needleBytesMax")),stats)
+                    else:
+                        self.assertNotIn("checkedPaths",row["evidence"])
+
+    def test_duplicate_search_zero_and_short_caller_counts(self):
+        for op in ("find","rfind"):
+            for calls,allow in (
+                ('go("",0);',True),
+                ('go("",1);',True),
+                ('go("",2);',False),
+                ('go("",0);go("a",12);',True),
+                ('go("a",12);go("",1);',True),
+                ('go("",2);go("a",12);',False),
+                ('go("abcd",8);',False),
+                ('for i in 8{go("",1);}',False),
+                ('go("",n);',False),
+                ('go("",n+1);',False),
+            ):
+                with self.subTest(op=op,calls=calls):
+                    src=f"""import std;
+fn pair(s:const u8[:],n:i64,t:const u8[:]){{
+    for i in n{{
+        let a={op}(s,t);let b={op}(s,t);print(a,b);
+    }}
+}}
+fn pass(t:const u8[:],s:const u8[:],n:i64){{pair(s,n,t);}}
+fn go(t:const u8[:],n:i64){{pass(t,"abc",n);}}
+fn main(){{var n=2;{calls}}}"""
+                    self.verify(src,"duplicate-scan",allow,"needle-size")
 
     def test_controlled_return(self):
         for use, reason in [
