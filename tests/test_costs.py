@@ -941,6 +941,104 @@ fn main(){{run([3;16],32);}}"""
                         self.assertEqual(row["fix"]["newText"],"a.resize(a.len + 16, 42);" if
                                          rule=="bounded-fill" else "a.append(data);")
 
+    def test_capacity_on_selected_paths(self):
+        for kind in ("..32", ".."):
+            # Equality can supply the bound on either edge. A selected
+            # arm of a boolean tree need not imply every comparison.
+            for guard,positive in [
+                ("a.cap-a.len>=16",True), ("a.cap-a.len<16",False),
+                ("16>a.cap-a.len",False), ("a.len+16<=a.cap",True),
+                ("a.len>a.cap-16",False), ("a.len+15>=a.cap",False),
+                ("a.cap-a.len==16",True), ("16!=a.cap-a.len",False),
+                ("!(a.cap-a.len<16)",True), ("!(a.cap-a.len>15)",False),
+                ("flag && a.len+16<=a.cap",True), ("a.len+16<=a.cap && flag",True),
+                ("a.cap-a.len<16 || flag",False), ("flag || a.cap-a.len<16",False),
+                ("!(flag || !(a.len+16<=a.cap))",True),
+            ]:
+                for rule,loop in [("bounded-fill","for i in 16{a.push(42);}"),
+                                  ("bounded-append","for x in data{a.push(x);}")]:
+                    with self.subTest(kind=kind,guard=guard,rule=rule):
+                        body = f"if {guard} {{ {loop} }}" if positive else f"if {guard} {{print(flag);}}else{{ {loop} }}"
+                        init = "[]" if kind=="..32" else "[..n]"
+                        head = f"""fn run(data:u8[16],flag:bool,n:i64){{
+    var a:u8[{kind}]={init};a.resize(n/2,1);
+"""
+                        tail = " print(a,data[0]);}\nfn main(){run([3;16],true,32);}"
+                        src = head+body+tail
+                        row = self.verify(src,rule,True)
+                        facts = row["evidence"]
+                        self.assertEqual(facts["spaceFor"],16)
+                        self.assertIn("branch proves free capacity",facts["fact"])
+                        self.assertIn(guard,edit(src.encode(),[row["fix"]]).decode())
+                        self.assertEqual(row["fix"]["newText"],"a.resize(a.len + 16, 42);" if
+                                         rule=="bounded-fill" else "a.append(data);")
+                        wrong = f"if {guard} {{}}else{{ {loop} }}" if positive else f"if {guard} {{ {loop} }}"
+                        self.assertEqual(self.run_lint(head+wrong+tail,0),[])
+
+    def test_capacity_early_return_and_jumps(self):
+        example = """fn visit(a:u8[..]&,flag:bool){
+    for k in 3 {
+        if COND { SKIP }
+        CHANGES
+        for i in 16 { a.push(5); }
+        print(a.len);
+    }
+}
+fn main(){var x:u8[..]=[..38];x.push(3);visit(x,true);print(x);}"""
+        for condition,changes,room in [
+            ("a.cap-a.len<=15","",16),
+            ("a.len+16>a.cap","",16),
+            ("a.cap-a.len!=16","",16),
+            ("a.cap-a.len<16 || flag","",16),
+            ("a.len>a.cap-17","a.push(3);",16),
+            ("a.len>a.cap-15","a.pop();",16),
+            ("a.len+18>a.cap",'a.append("xy");',16),
+            ("a.len+18>a.cap","a.push(3);a.pop();",18),
+            ("a.cap-a.len<=14","",None),
+            ("a.cap-a.len==16","",None),
+            ("a.cap-a.len<16 && flag","",None),
+            ("a.len+16>a.cap","a.push(3);",None),
+            ("a.cap-a.len>=16","",None),
+            ("a.cap-a.len<16","if flag{a.push(1);}",None),
+        ]:
+            for jump in ("return;","continue;","break;"):
+                with self.subTest(condition=condition,changes=changes,jump=jump):
+                    src=example.replace("COND",condition).replace("SKIP",jump).replace("CHANGES",changes)
+                    if room is None:
+                        self.assertEqual(self.run_lint(src,0),[])
+                    else:
+                        row=self.verify(src,"bounded-fill",True)
+                        self.assertEqual(row["evidence"]["spaceFor"],room)
+                        self.assertIn(jump,edit(src.encode(),[row["fix"]]).decode())
+
+    def test_no_room_from_another_path_or_effect(self):
+        src="""fn more(x:u8[..]&)->bool{x.push(0);return true;}
+fn visit(a:u8[..]&,b:u8[..]&,flag:bool){
+    CONTROL
+    print(a,b);
+}
+fn main(){var x:u8[..]=[..16];var y:u8[..]=[..18];visit(x,y,true);}"""
+        for control in [
+            "if a.cap-a.len>=16 && more(a) { BODY }",
+            "if more(a) && a.cap-a.len>=16 { BODY }",
+            "if a.cap-a.len<16 || more(a){return;} BODY",
+            "if a.cap-a.len<16 {print(7);} BODY",
+            "if a.cap-a.len<16 {if flag{return;}} BODY",
+            "if a.cap-a.len<16 {return;}else{a.push(4);} BODY",
+            "if 16<=b.cap-a.len { BODY }", "if a.cap-b.len>=16 { BODY }",
+            "if b.cap-b.len>=16 { BODY }", "if a.cap>=16 { BODY }",
+            "if a.cap-a.len>=16 { if flag { BODY } }",
+            "if a.cap-a.len>=16 { more(a); BODY }",
+            "if a.cap-a.len>=16 { a.push(1); BODY }",
+            "if a.cap-a.len>=16 { a.resize(8,4); BODY }",
+            "if a.cap-a.len>=16 { for k in 2 { BODY } }",
+            "if a.cap-a.len<16 { return; } for k in 2 { BODY }",
+            "if a.cap-a.len>=16 { " + "a.push(0);a.pop();"*8 + " BODY }",
+        ]:
+            with self.subTest(control=control):
+                code=src.replace("CONTROL",control.replace("BODY","for i in 16{a.push(42);}"))
+                self.assertEqual(self.run_lint(code,0),[])
+
     def test_capacity_after_buffer_operations(self):
         # The input always has 16 bytes. Compare a fill with a bulk
         # append at exactly the same capacity and prefix length.

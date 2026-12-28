@@ -140,25 +140,74 @@ fn perf_space_relation(
     return -1;
 }
 
-fn perf_asserted_room(p: const Program&, call: i64, target: i64) -> i64 {
-    if perf_second(p, call) >= 0 { return -1; }
-    let test = p.nodes[p.nodes[call].first];
-    if test.kind != N_BINARY ||
-        test.type_id != TYPE_BOOL ||
-        test.left < 0 ||
-        test.right < 0 ||
-        (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_UNSIGNED)) !=
-        (F_CHECKED | F_REACHABLE) { return -1; }
-    let op = test.integer;
-    var bound = -1;
-    if op == T_GT || op == T_GTEQ || op == T_EQ {
-        bound = perf_space_relation(p, target, test.left, test.right);
+// A branch entry or successful assertion gives the actual truth value.
+// Follow only boolean edges forced by that value. The other operand must
+// be inert even if the short circuit would normally skip it. A mutating
+// call after a successful capacity comparison would invalidate the fact.
+fn perf_test_room(
+    p: const Program&,
+    condition: i64,
+    target: i64,
+    positive: bool
+) -> i64 {
+    var at = condition;
+    var truth = positive;
+    for _i in 8 {
+        if at < 0 { return -1; }
+        let test = p.nodes[at];
+        if test.type_id != TYPE_BOOL ||
+            test.left < 0 ||
+            (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_UNSIGNED)) !=
+            (F_CHECKED | F_REACHABLE) { return -1; }
+        if test.kind == N_UNARY && test.integer == T_NOT {
+            at = test.left;
+            truth = !truth;
+            continue;
+        }
+        if test.kind != N_BINARY || test.right < 0 { return -1; }
+        var op = test.integer;
+        if truth && op == T_ANDAND || !truth && op == T_OROR {
+            if perf_quiet(p, test.left) { at = test.right; }
+            else if perf_quiet(p, test.right) { at = test.left; }
+            else { return -1; }
+            continue;
+        }
+        if !truth {
+            if op == T_LT { op = T_GTEQ; }
+            else if op == T_GT { op = T_LTEQ; }
+            else if op == T_LTEQ { op = T_GT; }
+            else if op == T_GTEQ { op = T_LT; }
+            else if op == T_NEQ { op = T_EQ; }
+            else { return -1; }
+        }
+        var bound = -1;
+        if op == T_GT || op == T_GTEQ || op == T_EQ {
+            bound = perf_space_relation(p, target, test.left, test.right);
+        }
+        if op == T_LT || op == T_LTEQ || op == T_EQ && bound < 0 {
+            bound = perf_space_relation(p, target, test.right, test.left);
+        }
+        if bound >= 0 && (op == T_LT || op == T_GT) { bound++; }
+        return bound;
     }
-    if op == T_LT || op == T_LTEQ || op == T_EQ && bound < 0 {
-        bound = perf_space_relation(p, target, test.right, test.left);
-    }
-    if bound >= 0 && (op == T_LT || op == T_GT) { bound++; }
-    return bound;
+    return -1;
+}
+
+// A preceding if is a guard only when its one arm cannot reach the
+// next statement. Check the actual loop target, since a break out of a
+// nested expression could resume right before the candidate.
+fn perf_capacity_guard(p: const Program&, branch: Node) -> bool {
+    if branch.right < 0 || branch.third >= 0 { return false; }
+    let body = p.nodes[branch.right];
+    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return false; }
+    let jump = p.nodes[body.first];
+    if jump.next >= 0 || (jump.flags & (F_SYNTHETIC | F_IMPLICIT_RETURN)) != 0 { return false; }
+    if jump.kind == N_RETURN { return true; }
+    if (jump.kind != N_BREAK && jump.kind != N_CONTINUE) ||
+        jump.left >= 0 ||
+        jump.symbol < 0 { return false; }
+    let target = p.nodes[jump.symbol];
+    return target.kind == N_WHILE || target.kind == N_FOR || target.kind == N_LOOP;
 }
 
 fn perf_room(
@@ -172,7 +221,7 @@ fn perf_room(
     let dst = p.nodes[target];
     let none = PerfEvidence {};
     let kind = perf_receiver(p, target);
-    if prev < 0 || kind < 0 || !perf_place(p, target) || !perf_same_place(p, target, target) {
+    if kind < 0 || !perf_place(p, target) || !perf_same_place(p, target, target) {
         return none;
     }
     // A preceding operation on a stable place can prove space on
@@ -223,11 +272,19 @@ fn perf_room(
     var spent = 0;
     var used = -1;
     for i in 16 {
-        if i >= history.len || next < 0 { return none; }
-        let prior = history[history.len - 1 - i];
-        if prior.id != next || prior.parent != step.parent { return none; }
-        let at = next;
-        next = prior.previous;
+        // Stop at the block boundary. Only its own directly enclosing
+        // condition can describe the state on entry, never another arm,
+        // a preceding iteration or the state before an outer statement.
+        let entry = next < 0;
+        let at = if entry { step.enclosing } else { next };
+        if entry {
+            if at < 0 || p.nodes[at].kind != N_IF { return none; }
+        } else {
+            if i >= history.len { return none; }
+            let prior = history[history.len - 1 - i];
+            if prior.id != next || prior.parent != step.parent { return none; }
+            next = prior.previous;
+        }
         let before = p.nodes[at];
         e.token = before.token;
         if declared == at {
@@ -252,8 +309,28 @@ fn perf_room(
             };
             return e;
         }
-        if (limited || reserved) && used < 0 && perf_builtin(p, at, 3) {
-            let free = perf_asserted_room(p, at, target);
+        if (limited || reserved) && used < 0 && (before.kind == N_IF || perf_builtin(p, at, 3)) {
+            var free = -1;
+            if before.kind == N_IF {
+                if before.left < 0 ||
+                    (before.flags & (F_CHECKED | F_REACHABLE | F_SYNTHETIC | F_DISPATCH)) !=
+                    (F_CHECKED | F_REACHABLE) { return none; }
+                let positive = entry && before.right == step.parent;
+                if entry {
+                    if !positive && before.third != step.parent { return none; }
+                } else if !perf_capacity_guard(p, before) { return none; }
+                free = perf_test_room(p, before.left, target, positive);
+                e.token = p.nodes[before.left].token;
+                e.fact = if i == 0 { "branch proves free capacity" } else {
+                    "branch proves free capacity after checked length changes"
+                };
+            } else {
+                if perf_second(p, at) >= 0 { return none; }
+                free = perf_test_room(p, before.first, target, true);
+                e.fact = if i == 0 { "asserted free capacity" } else {
+                    "asserted free capacity after checked length changes"
+                };
+            }
             let room = free - spent;
             if free < 0 ||
                 free > 2147483647 ||
@@ -264,9 +341,6 @@ fn perf_room(
             e.room = room;
             // This establishes free slots, never an empty prefix.
             e.extend = true;
-            e.fact = if i == 0 { "asserted free capacity" } else {
-                "asserted free capacity after checked length changes"
-            };
             return e;
         }
         if before.kind != N_CALL || !perf_same_place(p, target, before.first) { return none; }
@@ -488,8 +562,7 @@ fn perf_bounded(
     rows: LintRow[>..]&
 ) -> bool {
     let n = p.nodes[step.id];
-    if step.previous < 0 ||
-        n.kind != N_FOR ||
+    if n.kind != N_FOR ||
         n.first < 0 ||
         n.left < 0 ||
         n.right < 0 ||

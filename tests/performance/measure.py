@@ -467,7 +467,7 @@ def net_fill():
                         "s.pop_n(32);s.push(1);s.pop_n(33);"), old, new)
 
 
-def checked_space(copy):
+def checked_space(copy, guarded=False):
     """Vary the live prefix and read both sides of the bulk operation."""
     old = "for x in data { a.push(x); }" if copy else "for i in 16 { a.push(5); }"
     src = f"""
@@ -490,6 +490,10 @@ fn main(){{
     }}
     print(total);
 }}"""
+    if guarded:
+        # Keep the same distribution of accepted and rejected prefixes.
+        src = src.replace("assert(a.cap-a.len>17);", "if a.len+18>a.cap{return;}")
+        src = src.replace("t.push(91);", "t.resize(3,91);")
     return src, old, "a.append(data);" if copy else "a.resize(a.len + 16, 5);"
 
 
@@ -688,6 +692,8 @@ fn main() {
     "bounded-fill/spent-short": spent_fill(9),
     "bounded-fill/asserted": checked_space(False),
     "bounded-append/asserted": checked_space(True),
+    "bounded-fill/guarded": checked_space(False, guarded=True),
+    "bounded-append/guarded": checked_space(True, guarded=True),
     # A bulk copy of seven words here has been slower on Linux Wasm.
     "bounded-append/short-words": ("""
 fn update(out:i64[..11]&,data:i64[7]){

@@ -199,6 +199,23 @@ def check_runtime_controls(path):
     small = guarded.replace(b"[..38]", b"[..33]")
     assert guarded != small
     check(path, "asserted-capacity", small, 4, b"assert")
+    # Reaching the body establishes room, conditional on the original
+    # pop succeeding. One invocation succeeds and the next traps.
+    check(path, "branch-pop", b"""fn fill(out: u8[..]&) {
+    if out.cap - out.len >= 15 {
+        out.pop_n(1);
+        for i in 16 { out.push(5); }
+    }
+}
+fn main() {
+    var a: u8[..] = [..16];
+    a.push(9);
+    fill(a);
+    print(a);
+    a.clear();
+    fill(a);
+}
+""", 1, b"pop")
     paired = COSTS.with_name("value_paths.goose").read_bytes()
     short = paired.replace(b"[7, 8, 9]", b"[7, 8, 9, 10]")
     assert paired != short

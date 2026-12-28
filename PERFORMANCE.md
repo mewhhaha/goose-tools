@@ -567,6 +567,15 @@ established the bound, including any trap.
   are Wasm32 sizes and the literal fits a nonnegative signed 32-bit count,
   so this signed 64-bit arithmetic is exact. Keep the assertion, including
   its failure path, and extend the array without replacing its prefix.
+- The same comparison can be the direct condition of an `if`. On entry to
+  the true or false arm, use only facts forced by that selection. After
+  `if a.len + 17 > a.cap { return; }`, fallthrough proves 17 free slots.
+  A literal push then leaves 16. A direct `break` or `continue` to an enclosing
+  loop can also establish the fallthrough edge. The guarded push loop must
+  be in that same block. Never propagate the bound through a join or
+  into the next iteration. Follow boolean negation, a true conjunction
+  or a false disjunction only with a side-effect-free scalar companion.
+  A call after the comparison could use the space before the first push.
 
 Walk back at most 16 adjacent statements on the same checked receiver, within one
 block. Add slots released by pops and subtract literal pushes, fixed-array appends
@@ -575,12 +584,13 @@ and the decoded byte counts of string literals. Thus `pop_n(8)`, a push and
 including either bounds failure. An intervening resize or clear ends this relative
 calculation. From there require a separate capacity bound and subtract the
 established live length, including any later changes. Stop on opaque arguments,
-a different receiver, branching or an unrecognized statement. A count is useful
+a different receiver, any other branch or an unrecognized statement. A count is useful
 only if the independent ownership and runtime checks also pass.
 
 See [reserved.goose](tests/performance/reserved.goose),
 [headroom.goose](tests/performance/headroom.goose),
-[asserted.goose](tests/performance/asserted.goose) and
+[asserted.goose](tests/performance/asserted.goose),
+[branch_space.goose](tests/performance/branch_space.goose) and
 [fields.goose](tests/performance/fields.goose). A nonempty fill uses
 `a.resize(a.len + n, value)`. A copy uses `a.append(input)`. Both publish the final
 length once. Neither can grow the allocation or expose a partial result. An unknown
