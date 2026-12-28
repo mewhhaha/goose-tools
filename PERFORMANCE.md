@@ -57,9 +57,10 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   requiring multiple checks can inspect the same call more than once.
 - `ownership` describes the relation established at that site. `disjointStores` counts
   intervening byte assignments outside the queried ranges. `storeCalls` counts the
-  checked helper calls responsible for some or all of these stores. On a conflict, `readBytes`
-  and `storeBounds` can show the half-open read interval and the interval containing
-  possible writes, in bytes relative to the same storage. For an inline field,
+  checked helper calls responsible for some or all of these stores. For a single
+  intervening write to the hash input's storage, and for resolved conflicts, `readBytes`
+  and `storeBounds` show the half-open read interval and the interval containing
+  possible writes in that storage. For an inline field,
   count from the outermost field unless the two fields have different bases. In
   that case both bounds are relative to the containing record. A range of possible writes
   does not imply that every offset will be written. `backEdge: true` points to a store
@@ -208,7 +209,15 @@ for performance results without unrelated compiler warnings.
    calls. This proof uses only local storage identity and checked offsets. No observation
    about today's callers can make two parameter roots disjoint for this substitution.
    A store index can use one stable induction variable plus a constant. Only a
-   literal count or literal half-open range establishes independence for this rewrite.
+   literal count or literal half-open range establishes the induction variable's bounds.
+   For a repeated byte hash, a checked i64 `i & M` with a literal mask from 0 to
+   4095 also proves an interval. Even for a negative input its result is in
+   `[0,M]`. Include every offset in this interval, including holes in a sparse mask.
+   Retain each subscript and any bounds trap. A signed remainder cannot supply this
+   proof. In [masked_store.goose](tests/performance/masked_store.goose),
+   `left[index & 7]` writes within `[8,16)`, outside the hashed bytes `[16,48)`.
+   Adding one to the displacement would admit byte 16 and block reuse. Two different
+   formal parameters might name the same bytes even when both indexes are masked.
    A direct helper can contain one to four such assignments to checked mutable
    byte slices. Inspect the complete body and every argument, including unused
    arguments. Accept at most four positional parameters with plain bytes,
@@ -793,7 +802,7 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   or `i % divisor`, sum the upper bounds through subviews. Use 4095 bytes
   as a conservative limit and abstain if a bound is missing (`scattered-load`).
   This cutoff is a screening policy. It does not predict cache residency.
-  Masked offsets are still unknown to the overlap check. This additional
+  Masked offsets remain opaque to the wide-load overlap check. This additional
   screen is specific to two-byte loads, even when widened to a larger result.
 - Check what uses the loaded word. An integer divide or remainder can conceal a load saving
   or reverse it. Follow the word through scalar computations, assignments, direct calls,

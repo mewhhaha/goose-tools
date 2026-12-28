@@ -97,11 +97,14 @@ fn perf_gap_clear(
     path: PerfPath,
     site: i64,
     call: i64,
+    hash_store: bool,
     e: PerfEvidence&,
     fuel: i64&
 ) -> bool {
     let target = p.nodes[site].left;
-    let dst = perf_region(p, x, path, target, fuel);
+    // A later failure must never inherit an earlier store's bounds.
+    e.read_start = -1;
+    let dst = perf_region(p, x, path, target, fuel, hash_store);
     if dst.root < 0 ||
         x.changed[dst.root] ||
         !perf_inline_field(p, dst) ||
@@ -124,18 +127,17 @@ fn perf_gap_clear(
             if !perf_separate(p, src, dst) {
                 if src.root != dst.root || src.field != dst.field { return false; }
                 let width = perf_snapshot_width(p, view);
-                if dst.high >= src.offset && (width < 0 || dst.low - src.offset < width) {
-                    if width > 0 {
-                        e.read_start = src.offset;
-                        e.read_end = src.offset + width;
-                        e.store_start = dst.low;
-                        e.store_end = dst.high + 1;
-                        if dst.low >= e.read_start && dst.high < e.read_end {
-                            e.skipped = "overlapping-store";
-                        }
+                let conflict = dst.high >= src.offset && (width < 0 || dst.low - src.offset < width);
+                if width > 0 && (conflict || hash_store) {
+                    e.read_start = src.offset;
+                    e.read_end = src.offset + width;
+                    e.store_start = dst.low;
+                    e.store_end = dst.high + 1;
+                    if conflict && dst.low >= e.read_start && dst.high < e.read_end {
+                        e.skipped = "overlapping-store";
                     }
-                    return false;
                 }
+                if conflict { return false; }
             }
         }
         arg = n.next;
@@ -151,18 +153,19 @@ fn perf_gap_stores(
     x: const PerfContext&,
     owner: i64,
     site: i64,
+    hash_store: bool,
     e: PerfEvidence&,
     fuel: i64&
 ) -> i64 {
     if perf_plain_store(p, site) {
-        return if perf_gap_clear(p, x, PerfPath {}, site, e.query, e, fuel) { 1 } else { -1 };
+        return if perf_gap_clear(p, x, PerfPath {}, site, e.query, hash_store, e, fuel) { 1 } else { -1 };
     }
     var at = perf_store_helper(p, site, owner);
     if at < 0 { return -1; }
     let path = perf_prepend(PerfPath {}, site);
     var count = 0;
     while at >= 0 {
-        if !perf_gap_clear(p, x, path, at, e.query, e, fuel) { return -1; }
+        if !perf_gap_clear(p, x, path, at, e.query, hash_store, e, fuel) { return -1; }
         count++;
         at = p.nodes[at].next;
     }
@@ -200,6 +203,8 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
     for _i in 8 {
         if at == b {
             if count > 0 {
+                // One interval cannot describe several unrelated writes.
+                if count > 1 { row.evidence.read_start = -1; }
                 row.evidence.disjoint = count;
                 row.evidence.store_calls = calls;
                 row.evidence.ownership = "intervening byte stores outside all input ranges";
@@ -208,7 +213,15 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
         }
         if at < 0 { return false; }
         if p.nodes[at].kind != N_VARIABLE {
-            let stores = perf_gap_stores(p, x, owner, at, row.evidence, fuel);
+            let stores = perf_gap_stores(
+                p,
+                x,
+                owner,
+                at,
+                row.rule == "duplicate-hash",
+                row.evidence,
+                fuel
+            );
             if stores < 0 {
                 row.evidence.blocker = p.nodes[at].token;
                 row.evidence.ownership = "";

@@ -176,6 +176,13 @@ def check_runtime_controls(path):
     stale_hash(path, packed, b"let d = hash(v);", b"let d = c;", "nested-field")
     window = COSTS.with_name("hash_window.goose").read_bytes()
     stale_hash(path, window, b"let d = hash(key);", b"let d = c;", "returned-window")
+    masked = COSTS.with_name("masked_store.goose").read_bytes()
+    stale_hash(path, masked, b"let f = hash(key);", b"let f = e;", "masked-overlap")
+    # The disjoint assignment can still trap. Its original index and
+    # position must survive substituting the *later* hash.
+    short = masked.replace(b"data[8..]", b"data[8..15]")
+    assert short != masked
+    check(path, "masked-bounds", short, 3, b"index")
 
 
 def stale_hash(path, src, old, bad, label):

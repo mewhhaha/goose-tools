@@ -206,6 +206,29 @@ fn perf_same_input(p: const Program&, left: i64, right: i64) -> bool {
     return x.root >= 0 && x.root == y.root && x.low == y.low && x.high == y.high;
 }
 
+// A checked i64 AND with a nonnegative literal is bounded even when
+// the input is negative. The operand here must be a plain read, never
+// a call, another subscript, a conversion or a user-defined operator.
+fn perf_index_mask(p: const Program&, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let n = p.nodes[id];
+    let flags = F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_FROM_END |
+        F_TO_END | F_LINEAR_MOVE | F_REFERENCE | F_UNSIGNED;
+    if n.kind != N_BINARY ||
+        n.integer != T_BITAND ||
+        n.left < 0 ||
+        n.type_id != TYPE_I64 ||
+        (n.flags & flags) != F_CHECKED { return -1; }
+    let v = p.nodes[n.left];
+    if v.kind != N_NAME ||
+        v.type_id != TYPE_I64 ||
+        v.symbol < 0 ||
+        (v.flags & flags) != F_CHECKED { return -1; }
+    let s = p.symbols[v.symbol];
+    if s.type_id != TYPE_I64 || (s.flags != 0 && s.flags != S_PARAMETER) { return -1; }
+    return perf_endpoint(p, n.right);
+}
+
 // Only an inert index can enter the gap. Resolution below must still
 // prove its complete interval without relying on current caller values.
 fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
@@ -220,6 +243,7 @@ fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
         name = n.left;
     }
     if name < 0 { return false; }
+    if perf_index_mask(p, name) >= 0 { return true; }
     let v = p.nodes[name];
     return v.kind == N_NAME &&
         v.type_id == TYPE_I64 &&

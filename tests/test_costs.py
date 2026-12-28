@@ -2027,6 +2027,58 @@ fn main(){var a:u8[48]=[0;48];f(a,4);}""".replace("TRIPS",trips)
                 if trips == "5":
                     self.assertEqual(row["evidence"]["storeBounds"], {"start":4, "end":9})
 
+    def test_masked_byte_stores(self):
+        template = """import std;
+fn put(s:u8[:],idx:i64){s[idx]=9;}
+fn touch(s:u8[:],idx:i64){s[(idx & 7)+1]=9;}
+fn visit(z:u8[:],other:u8[:],n:i64){
+ let x:const u8[:]=z[16..48];
+ let left=z[8..];let slot=n & 15;
+ let a=hash(x); STORE let b=hash(x);print(a,b,z);
+}
+fn main(){var data:u8[64]=[2;64];visit(data,data[16..],-1);visit(data,data,0);}"""
+        for store, allowed, reason, bounds in [
+            ("z[n & 15]=3;", True, None, (0,16)),
+            ("z[n & 16]=3;", False, "possible-overlap", (0,17)),
+            ("z[(n & 7)+9]=3;", False, "possible-overlap", (9,17)),
+            ("z[(n & 7)+16]=3;", False, "overlapping-store", (16,24)),
+            ("z[(n & 7)+47]=3;", False, "possible-overlap", (47,55)),
+            ("z[(n & 7)+48]=3;", True, None, (48,56)),
+            ("z[(n & 10)+5]=3;", True, None, (5,16)),
+            ("z[(n & 10)+6]=3;", False, "possible-overlap", (6,17)),
+            ("z[slot]=3;", True, None, (0,16)),
+            ("left[n & 7]=3;", True, None, (8,16)),
+            ("left[n & 8]=3;", False, "possible-overlap", (8,17)),
+            ("put(left,n & 7);", True, None, (8,16)),
+            ("put(left,n & 15);", False, "possible-overlap", (8,24)),
+            ("put(z[48..],n & 15);", True, None, (48,64)),
+            ("touch(z[7..],slot);", True, None, (8,16)),
+            ("touch(z[8..],slot);", False, "possible-overlap", (9,17)),
+            ("z[n & 7]=3;put(left,n & 7);", True, None, None),
+            ("z[n & 7]=3;other[n & 7]=3;", False, "possible-overlap", None),
+            ("other[n & 7]=3;", False, "possible-overlap", None),
+            ("z[(n & 7)+2147483647]=3;", False, "possible-overlap", None),
+            ("z[n & 4096]=3;", False, "possible-overlap", None),
+        ]:
+            with self.subTest(store=store):
+                src = template.replace("STORE",store)
+                row = self.verify(src,"duplicate-hash",allowed,reason)
+                facts = row["evidence"]
+                if bounds:
+                    self.assertEqual(facts["readBytes"],{"start":16,"end":48})
+                    self.assertEqual(facts["storeBounds"],{"start":bounds[0],"end":bounds[1]})
+                else:
+                    self.assertNotIn("readBytes",facts)
+                    self.assertNotIn("storeBounds",facts)
+                if allowed:
+                    self.assertIn(store,edit(src.encode(),[row["fix"]]).decode())
+        for store in ["z[n % 8]=7;", "z[(n % 8)+48]=7;", "z[n & slot]=7;",
+                      "z[change(z) & 7]=7;", "z[n & 7]=change(z) as! u8;",
+                      "z[n & 7]=2;z[16]=7;", "z[n & 7]=2;put(other,0);"]:
+            with self.subTest(store=store):
+                src = template.replace("STORE",store) + "\nfn change(s:u8[:])->i64{s[17]=9;return 0;}"
+                self.assertEqual(self.run_lint(src,0,"--advice"),[])
+
     def test_hash_of_a_returned_window(self):
         src = """import std;
 fn take(z:const u8[:],lo:i64,hi:i64)->const u8[:]{return z[lo..hi];}

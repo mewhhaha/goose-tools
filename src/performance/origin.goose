@@ -40,8 +40,8 @@ struct PerfRegion {
     offset: i64 = 0,
     low: i64 = 0,
     high: i64 = 0,
-    // Address spread is cost evidence only. A mask never gives
-    // disjointness. Its byte offset stays opaque to alias analysis.
+    // Address spread is cost evidence only. It never gives
+    // disjointness or an exact byte offset.
     spread: i64 = 0,
     scattered_at: i64 = -1,
 }
@@ -58,7 +58,8 @@ fn perf_byte_index(
     path: PerfPath,
     id: i64,
     region: PerfRegion&,
-    fuel: i64&
+    fuel: i64&,
+    bound_store: bool
 ) -> bool {
     if id < 0 { return true; }
     var cursor = id;
@@ -81,6 +82,19 @@ fn perf_byte_index(
             if n.kind == N_INTEGER { return true; }
             cursor = n.left;
             continue;
+        }
+        // For the intervening store of a repeated hash, use the whole
+        // closed interval, including holes in a sparse mask. Its low end
+        // is zero even for negative inputs. No signed remainder or
+        // inferred loop bound can supply this proof. Cost callers still
+        // see an opaque displacement and cannot use it as an address.
+        if bound_store && region.axis == -1 && n.kind == N_BINARY && n.integer == T_BITAND {
+            let upper = perf_index_mask(p, cursor);
+            if upper < 0 || upper > PERF_SPREAD_LIMIT || upper > 2147483647 - region.high {
+                return false;
+            }
+            region.high += upper;
+            return true;
         }
         // A successful subscript is nonnegative. For a literal
         // mask or positive modulus, bound its maximum contribution
@@ -189,7 +203,8 @@ fn perf_region(
     x: const PerfContext&,
     path: PerfPath,
     id: i64,
-    fuel: i64&
+    fuel: i64&,
+    bound_store: bool = false
 ) -> PerfRegion {
     let unknown = PerfRegion {};
     var r = PerfRegion {};
@@ -258,7 +273,7 @@ fn perf_region(
             here.count = level;
             if p.types[base].element != TYPE_U8 ||
                 r.field >= 0 ||
-                !perf_byte_index(p, x, here, n.right, r, fuel) {
+                !perf_byte_index(p, x, here, n.right, r, fuel, bound_store) {
                 r.axis = -2;
                 r.scattered_at = if n.right < 0 { n.token } else { p.nodes[n.right].token };
             }
