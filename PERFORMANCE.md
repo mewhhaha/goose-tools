@@ -462,6 +462,16 @@ Neither operation may discard calls, casts, reference bindings, effects or early
 Line breaks stay inside the replacement so later `src_line()` observations agree.
 Comments or line breaks inside a discarded header or method call prevent a fix.
 
+The indexed spelling also qualifies for `bounded-append` when every iteration copies
+exactly one element, in order, from the same complete fixed array. Accept `for i in
+data.len`, a literal equal to the exact count, or the corresponding half-open range
+starting at literal zero. Require a direct read `data[i]` with the very same binding,
+no arithmetic, conversions, extra arguments or effects. The fixed count proves
+every dropped bounds check succeeds. A length read on a different array, even
+one of identical size, does not qualify. The pinned `cg_bulk_loop` lowering
+recognizes indexed assignments, and leaves calls to `push` in this loop.
+See [the indexed examples](tests/performance/indexed_copy.goose).
+
 A fixed integer parameter passed by value cannot point into a fresh local buffer
 initialized empty in the callee. This still holds if printing the input introduces a
 borrow in the checked tree. This proves separate storage only. It says nothing about

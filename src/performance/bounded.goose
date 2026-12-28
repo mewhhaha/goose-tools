@@ -262,6 +262,7 @@ fn perf_size_change(p: const Program&, at: i64, arg: i64, elem: i64) -> i64 {
 
 // The public fix keeps both gaps inside the braces, including CRLF.
 // Only discard a flat, comment-free header and one flat method call.
+// The caller has checked the exact header and argument syntax.
 fn perf_simple_push(
     p: const Program&,
     loop_node: Node,
@@ -272,9 +273,9 @@ fn perf_simple_push(
     let start = loop_node.token;
     let push = call.token;
     if start < 0 ||
-        open != start + 4 ||
+        open < start + 4 ||
         push < open + 3 ||
-        end != push + 5 ||
+        end < push + 5 ||
         end >= p.tokens.len ||
         p.tokens[start].kind != T_FOR ||
         p.tokens[start + 1].kind != T_IDENT ||
@@ -283,7 +284,7 @@ fn perf_simple_push(
         p.tokens[push - 1].kind != T_DOT ||
         !token_is(p, push, "push") ||
         p.tokens[push + 1].kind != T_LPAREN ||
-        p.tokens[push + 3].kind != T_RPAREN ||
+        p.tokens[end - 2].kind != T_RPAREN ||
         p.tokens[end - 1].kind != T_SEMI ||
         p.tokens[end].kind != T_RCURLY ||
         (end + 1 < p.tokens.len && p.tokens[end + 1].kind == T_SEMI) ||
@@ -321,6 +322,72 @@ fn perf_fixed_source(p: const Program&, seq: Node, elem: i64) -> bool {
     return init.kind == N_ARRAY || init.kind == N_FILL;
 }
 
+// Match exactly the counted form of an element loop. The direct
+// backend's cg_bulk_loop handles assignments, not a call to push.
+// Restrict the replacement to a complete, stable fixed-array input.
+// The bound is either its literal count or that same binding's length.
+// No evaluation, check, conversion, or effect may be dropped.
+fn perf_indexed_source(
+    p: const Program&,
+    n: Node,
+    read: Node,
+    open: i64,
+    push: i64,
+    elem: i64
+) -> i64 {
+    if n.token < 0 ||
+        open >= p.tokens.len ||
+        push < 0 ||
+        push + 8 >= p.tokens.len ||
+        read.left < 0 ||
+        read.right < 0 ||
+        read.third >= 0 ||
+        read.token != push + 3 ||
+        (read.flags & (F_FROM_END | F_TO_END | F_DISPATCH | F_REFERENCE_CONTEXT |
+            F_LINEAR_MOVE | F_SYNTHETIC)) != 0 { return -1; }
+    let input = p.nodes[read.left];
+    let index = p.nodes[read.right];
+    if !perf_fixed_source(p, input, elem) ||
+        input.token != push + 2 ||
+        !perf_binding(p, read.right, p.nodes[n.first].symbol) ||
+        index.type_id != TYPE_I64 ||
+        index.token != push + 4 ||
+        p.tokens[input.token].kind != T_IDENT ||
+        p.tokens[read.token].kind != T_LBRACKET ||
+        p.tokens[index.token].kind != T_IDENT ||
+        p.tokens[push + 5].kind != T_RBRACKET { return -1; }
+    var start = n.token + 3;
+    var limit = n.left;
+    let seq = p.nodes[limit];
+    if seq.kind == N_RANGE {
+        if seq.right < 0 ||
+            perf_small_count(p, seq.left) != 0 ||
+            (seq.flags & (F_INCLUSIVE | F_UNSIGNED | F_FROM_END | F_TO_END | F_DISPATCH)) != 0 ||
+            start + 2 >= open ||
+            p.nodes[seq.left].token != start ||
+            p.tokens[start].kind != T_INTLIT ||
+            p.tokens[start + 1].kind != T_DOTDOT { return -1; }
+        start += 2;
+        limit = seq.right;
+    }
+    let bound = p.nodes[limit];
+    if bound.type_id != TYPE_I64 { return -1; }
+    if perf_builtin(p, limit, 21) {
+        if start + 3 != open ||
+            bound.token != start + 2 ||
+            !perf_binding(p, bound.first, input.symbol) ||
+            p.nodes[bound.first].token != start ||
+            p.nodes[bound.first].next >= 0 ||
+            p.tokens[start].kind != T_IDENT ||
+            p.tokens[start + 1].kind != T_DOT ||
+            !token_is(p, start + 2, "len") { return -1; }
+    } else if start + 1 != open ||
+        bound.token != start ||
+        p.tokens[start].kind != T_INTLIT ||
+        perf_small_count(p, limit) != p.types[input.type_id].count { return -1; }
+    return read.left;
+}
+
 fn perf_bounded(
     p: const Program&,
     step: PerfStep,
@@ -349,19 +416,20 @@ fn perf_bounded(
     let elem = p.types[ty].element;
     let value = p.nodes[arg];
     let seq = p.nodes[n.left];
-    let count = perf_iterations(p, n.left);
-    if count < 8 ||
-        count > 2147483647 ||
-        seq.token != n.token + 3 ||
-        value.type_id != elem ||
-        value.token != op.token + 2 ||
-        !perf_simple_push(
-            p,
-            n,
-            body.token,
-            op,
-            op.token + 5
-        ) { return false; }
+    if value.type_id != elem || elem < TYPE_I8 || elem > TYPE_U64 { return false; }
+    let indexed = value.kind == N_INDEX;
+    var source: i64 = n.left;
+    var count = perf_iterations(p, source);
+    if indexed {
+        source = perf_indexed_source(p, n, value, body.token, op.token, elem);
+        if source < 0 { return false; }
+        count = p.types[p.nodes[source].type_id].count;
+    } else if seq.token != n.token + 3 ||
+        body.token != n.token + 4 ||
+        value.token != op.token + 2 { return false; }
+    let end = op.token + (if indexed { 8 } else { 5 });
+    if count < 8 || count > 2147483647 ||
+        !perf_simple_push(p, n, body.token, op, end) { return false; }
     var e = perf_room(
         p,
         step,
@@ -370,14 +438,11 @@ fn perf_bounded(
         count
     );
     if e.token < 0 { return false; }
-    let end = op.token + 5;
     if seq.kind == N_INTEGER &&
         seq.type_id == TYPE_I64 &&
         p.tokens[seq.token].kind == T_INTLIT &&
         value.kind == N_INTEGER &&
-        p.tokens[value.token].kind == T_INTLIT &&
-        elem >= TYPE_I8 &&
-        elem <= TYPE_U64 {
+        p.tokens[value.token].kind == T_INTLIT {
         perf_note(
             p,
             rows,
@@ -389,13 +454,12 @@ fn perf_bounded(
             end,
             step.id
         );
-    } else if perf_fixed_source(p, seq, elem) &&
-        elem >= TYPE_I8 &&
-        elem <= TYPE_U64 &&
-        perf_binding(p, arg, p.nodes[n.first].symbol) &&
-        p.tokens[value.token].kind == T_IDENT &&
-        p.tokens[seq.token].kind == T_IDENT {
-        e.input = n.left;
+    } else if indexed ||
+        (perf_fixed_source(p, seq, elem) &&
+            perf_binding(p, arg, p.nodes[n.first].symbol) &&
+            p.tokens[value.token].kind == T_IDENT &&
+            p.tokens[seq.token].kind == T_IDENT) {
+        e.input = source;
         perf_note(
             p,
             rows,
@@ -420,10 +484,12 @@ fn perf_bulk_replacement(
     let n = p.nodes[row.expression];
     let open = row.reuse;
     let op = p.nodes[p.nodes[n.right].first];
-    let end = op.token + 5;
+    let value = p.nodes[p.nodes[op.first].next];
+    let end = op.token + (if value.kind == N_INDEX { 8 } else { 5 });
     let dst = perf_label(p, op.first, p.tokens[open].source);
-    let seq = token_text(p, p.nodes[n.left].token);
     let fill = row.rule == "bounded-fill";
+    let source = if fill { n.left } else { row.evidence.input };
+    let seq = token_text(p, p.nodes[source].token);
     out.append(dst);
     out.append(if fill { ".resize(" } else { ".append(" });
     let gap = p.text[p.tokens[open].end..p.tokens[open + 1].start];

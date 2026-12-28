@@ -611,6 +611,21 @@ fn main() {
     "bounded-fill/net-pops": net_fill(),
     "bounded-fill/spent-short": spent_fill(9),
     "bounded-append/partial": partial_append(),
+    "bounded-append/indexed": ("""
+fn build(data:u16[17],round:i64)->i64{
+    var a:u16[..18]=[];a.push(65535);
+    for i in 0..data.len { a.push(data[i]); }
+    return a.len+a[round%17+1]+a[17];
+}
+fn main(){
+    var data:u16[17]=[431;17];var total=0;
+    for it in 262144{
+        data[it%17]=it as! u16;
+        total+=build(data,it);
+    }
+    print(total);
+}
+""", "for i in 0..data.len { a.push(data[i]); }", "a.append(data);"),
     "wide-byte-load/narrow-choice": ("""
 struct Holder { x: i64, y: i64 }
 fn word(b: const u8[:]) -> u32 {

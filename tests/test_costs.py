@@ -958,6 +958,77 @@ fn main(){{var s:u16[16]=[6;16];run({arg});}}"""
 fn main(){var a:u16[..64]=[];run([6;16],a);}"""
         self.verify(src,"bounded-append",False,"possible-overlap")
 
+    def test_whole_indexed_copy(self):
+        for ty in ("u8", "i16", "u32", "i64"):
+            for count in (8, 17):
+                n = str(count)
+                for seq in (n, "data.len", "0.."+n, "0..data.len"):
+                    with self.subTest(ty=ty, seq=seq):
+                        src = f"""fn run(data:{ty}[{count}]){{
+    var a:{ty}[..{count+1}]=[];a.push(5);
+    for i in {seq}{{a.push(data[i]);}}print(a,data);
+}}
+fn main(){{run([6;{count}]);}}"""
+                        row = self.verify(src,"bounded-append",True)
+                        e = row["evidence"]
+                        self.assertEqual((e["input"],e["iterations"],e["spaceFor"]),
+                                         ("data",count,count))
+                        self.assertEqual(row["fix"]["newText"],"a.append(data);")
+                        self.assertEqual(self.run_lint(src,1,"--advice"),[row])
+        src = """fn main(){
+    let data:u8[8]=[5;8];
+    var a:u8[>..]=[..8];
+    for i in data.len {
+        a.push(data[i]);
+    }
+    print(a,data);
+}""".replace("\n","\r\n")
+        row = self.verify(src,"bounded-append",True)
+        self.assertEqual(row["fix"]["newText"],"a.append(\r\n        data\r\n    );")
+
+    def test_whole_indexed_copy_barriers(self):
+        for seq, arg, tail in [
+            ("7","data[i]",""),
+            ("9","data[i]",""),
+            ("1..data.len","data[i]",""),
+            ("0..7","data[i]",""),
+            ("other.len","data[i]",""),
+            ("data.len","other[i]",""),
+            ("n","data[i]",""),
+            ("data.len","data[i+1]",""),
+            ("8","data[7-i]",""),
+            ("8","data[0]",""),
+            ("8","data[choose(i)]",""),
+            ("8","get(data)[i]",""),
+            ("8","observe(data[i])",""),
+            ("8","data[i]","print(i);"),
+            ("8","data[/* keep */i]",""),
+            ("8","data[\ni]",""),
+            ("0.. /* keep */ data.len","data[i]",""),
+            ("0..\ndata.len","data[i]",""),
+            ("8","data[i]","/* keep */"),
+        ]:
+            with self.subTest(seq=seq,arg=arg,tail=tail):
+                src = f"""fn choose(i:i64)->i64{{print(i);return i;}}
+fn get(s:const u8[:])->const u8[:]{{print(s.len);return s;}}
+fn observe(x:u8)->u8{{print(x);return x;}}
+fn run(data:u8[8],other:u8[8],n:i64){{
+    var a:u8[..9]=[];
+    for i in {seq}{{a.push({arg});{tail}}}print(a);
+}}
+fn main(){{run([6;8],[8;8],8);}}"""
+                self.assertEqual(self.run_lint(src,0),[])
+        for ty, init, bound in [
+            ("u8[8]","[3;8]",7), ("u8[7]","[3;7]",15),
+            ("const u8[:]","s[..]",8), ("const u8[8]&","&s",8),
+        ]:
+            with self.subTest(ty=ty, bound=bound):
+                src=f"""fn main(){{
+    var s:u8[8]=[3;8];let data:{ty} = {init};var a:u8[..{bound}]=[];
+    for i in data.len{{a.push(data[i]);}}print(a);
+}}"""
+                self.assertEqual(self.run_lint(src,0),[])
+
     def test_history_barriers(self):
         for body in [
             "a.push(bump(a));a.push(1);", "a.push(1);a.push(bump(a));",
