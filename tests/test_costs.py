@@ -543,6 +543,36 @@ fn main(){
                             self.assertEqual(src[slice(*span(src.encode(),point["range"]))],blocker)
                             self.assertEqual(evidence["maximum"],0)
 
+    def test_reset_update_chain(self):
+        # The cost of the same accumulator updated many times can
+        # overwhelm even an otherwise empty iteration.
+        for work, marker in [
+            ("a+=i;", ""),
+            ("a+=i*13+b.len;a-=i*15+b.len;", ""),
+            ("a+=i;a+=i;if false{a+=2;}", ""),
+            ("a+=i;a-=i;a+=i*17+b.len;", "a+=i*17"),
+            ("a=i;a=i+1;a=i+2;", "a=i+2"),
+            ("a+=i;let k=i*7;a+=k;if true{a-=i;}", "a-=i"),
+            ("a+=i;for j in 1{a+=j;}a-=i;", "a-=i"),
+            ("".join(f"a+=i*{13+2*j}+b.len;" for j in range(11)), "a+=i*17"),
+        ]:
+            for reset in ("b.clear();b.resize(0);","release(b);"):
+                for before in (False,True):
+                    with self.subTest(work=work, reset=reset, before=before):
+                        body = work+reset if before else reset+work
+                        src = """fn release(z:u8[>..]&){z.clear();z.resize(0);}
+fn main(){
+ var b:u8[>..]=[];var a=3;
+ for i in 4096{BODY}
+ print(a,b.len);
+}""".replace("BODY",body)
+                        row = self.verify(src,"resize-zero",not marker,
+                                          "repeated-updates" if marker else "")
+                        if marker:
+                            point = row["evidence"]["blocker"]["range"]
+                            start = src.index(marker)
+                            self.assertEqual(span(src.encode(),point),(start,start+1))
+
     def test_reset_payload(self):
         for label, work, amount in [
             ("length", "total+=a.len;", 0),

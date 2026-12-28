@@ -391,8 +391,11 @@ resolve to array member builtins, which have priority over same-named functions 
   `total += total % 128` fails it. Also decline when the iteration assigns
   to multiple scalar bindings (`multiple-destinations`). Keeping several
   independent accumulators live has reversed the measured gain. Count
-  distinct targets within each traced iteration. Repeated increments of
-  a single counter still qualify. Inspect `evidence.blocker`
+  distinct targets within each traced iteration. Even a single accumulator
+  updated many times can lose time. Withhold on the third scalar assignment
+  (`repeated-updates`), counting both sides of the reset. Two updates passed
+  the sampled workloads. The cutoff cannot guarantee lower latency.
+  Inspect `evidence.blocker`
   for the relevant expression, write, call or loop. These checks descend
   into direct helper calls on the same path.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and

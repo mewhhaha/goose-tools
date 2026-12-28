@@ -800,6 +800,26 @@ fn main() {
     print(total);
 }
 """, "clear(); data.resize(0);", "clear();"),
+    "resize-zero/chain": ("""
+fn main(){
+    var data:u8[>..]=[];var total=3;
+    for it in 1048576{
+        data.clear();data.resize(0);
+        total+=it*13+data.len;
+        total+=it*15+data.len;
+        total+=it*17+data.len;
+        total+=it*19+data.len;
+        total+=it*21+data.len;
+        total+=it*23+data.len;
+        total+=it*25+data.len;
+        total+=it*27+data.len;
+        total+=it*29+data.len;
+        total+=it*31+data.len;
+        total+=it*33+data.len;
+    }
+    print(total,data.len);
+}
+""", "clear();data.resize(0);", "clear();"),
     "resize-zero/refill": ("""
 fn main(){
     var data:u32[>..]=[];var total=0;
@@ -1498,7 +1518,7 @@ fn main() {
 CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
-    "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
+    "resize-zero/chain", "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
     "duplicate-reduction/short-min", "duplicate-reduction/short-max", "duplicate-scan/early-store",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice", "wide-byte-load/scattered",

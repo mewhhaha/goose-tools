@@ -34,6 +34,8 @@ struct PerfAudit {
     feedback: i64 = -1,
     destination: i64 = -1,
     another_destination: i64 = -1,
+    scalar_writes: i64 = 0,
+    repeated_update: i64 = -1,
 }
 
 // A disjoint store cannot clobber the receiver. Its cost still
@@ -108,14 +110,19 @@ fn perf_iteration_cost(p: const Program&, n: Node, query: bool, audit: PerfAudit
     }
     // Even without a read of an earlier result, keeping multiple
     // scalar destinations live can make this small edit lose time.
-    // Count bindings, not operations or names. A fresh audit is
-    // used for each enclosing iteration on each actual call path.
+    // A long chain of writes to the same binding can also cost
+    // more after removing the reset. Track destinations and write
+    // count separately, per iteration and per actual call path.
     if k == N_ASSIGN && audit.another_destination < 0 {
         let target = p.nodes[n.left];
         if target.kind == N_NAME &&
             target.symbol >= 0 &&
             target.type_id >= TYPE_BOOL &&
             target.type_id <= TYPE_F64 {
+            audit.scalar_writes++;
+            if audit.scalar_writes > 2 && audit.repeated_update < 0 {
+                audit.repeated_update = target.token;
+            }
             if audit.destination < 0 {
                 audit.destination = target.symbol;
             }

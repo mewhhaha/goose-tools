@@ -833,6 +833,9 @@ fn perf_refill_path(
             if audit.another_destination < 0 {
                 audit.another_destination = scan.another_destination;
             }
+            if audit.repeated_update < 0 {
+                audit.repeated_update = scan.repeated_update;
+            }
             if scan.competing > audit.competing {
                 audit.competing = scan.competing;
                 audit.other_blocker = scan.other_blocker;
@@ -947,6 +950,12 @@ fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 row.evidence.skipped = "multiple-destinations";
                 row.evidence.blocker = audit.another_destination;
                 row.detail = "No edit. This iteration writes several scalar bindings. Removing a reset has lost time with independent accumulators even when the buffer stays empty.";
+                return false;
+            }
+            if audit.repeated_update >= 0 {
+                row.evidence.skipped = "repeated-updates";
+                row.evidence.blocker = audit.repeated_update;
+                row.detail = "No edit. This iteration writes a scalar binding more than twice. Removing the reset lost time even with just one accumulator and no buffer writes.";
                 return false;
             }
             return true;
