@@ -135,38 +135,43 @@ to each read. A sibling with the same field name cannot supply the bytes.
 
 ## Default warnings
 
-| Rule | Checked evidence | Replacement or action |
-| --- | --- | --- |
-| `duplicate-scan` | Same byte `find`, `rfind` or `position` twice | Reuse the first index, including the missing sentinel. |
-| `duplicate-boundary` | Same `starts_with` or `ends_with` twice | Reuse the first boolean. |
-| `duplicate-reduction` | Same byte `sum`, `min` or `max` twice | Reuse the first byte. |
-| `duplicate-hash` | Same byte-slice `hash` twice | Reuse the first u64. |
-| `duplicate-comparison` | Same lexicographic byte comparison twice | Reuse the first i64. |
-| `duplicate-membership` | Same byte `contains` twice | Reuse the first boolean. |
-| `reuse-membership` | `position(s,q)` then `contains(s,q)` with four initial nonmatching bytes | Test `index >= 0`. |
-| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a bounded first search | Test `first == 0`. |
-| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a bounded first search | Test `last >= 0 && last + t.len == s.len`. |
-| `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. |
-| `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. |
-| `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. |
-| `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Keep the boundary test for adjacent bindings where possible. Reuse the boolean with the correct polarity. |
-| `first-byte-test` | Byte `position` is compared to zero and the first four bytes exclude the needle | Guard the empty slice and compare one byte. |
-| `prefix-test` | A byte `find` tests offset zero with a 1–16 byte needle and must try at least five starts. | Guard length and the first byte before comparing the prefix. |
-| `repeat-trim` | An observed view comes from an inner trim covering the same boundary and removing at most four bytes. | Keep the inner call. |
-| `remove-once` | A known integer key is probed for membership and removed on a hit. | Drop the membership guard. |
-| `remove-loop` | Membership controls at least four integer key removals with a unit step. | Break on a failed remove. |
-| `resize-zero` | A zero resize directly follows a clear or an empty declaration outside repeated setup. | Keep the first statement and remove the redundant reset. |
-| `guarded-pop` | At least four adjacent scalar removals fit the same buffer. | Combine the run into one `pop_n`. |
-| `counted-pop` | A counted loop discards at least four scalar pops with enough elements available. | Rewind once, retaining the zero-trip behavior. |
-| `drain-loop` | A nonempty test guards only a discarded scalar pop with at least four elements to drain. | Keep one nonempty test and clear once. |
-| `bounded-truncate` | At least four discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. |
-| `wide-byte-load` | Separate reads assemble disjoint lanes, with checked write history and uses of the word. | Use shift and OR to expose a single wide load to direct Wasm. |
-| `shift-left` | A forward loop copies at least 64 integer elements to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
-| `shift-right` | A descending unit-step loop shifts at least 32 elements of up to 16 bytes each. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
-| `bounded-fill` | At least 16 pushes of one integer literal or saved value fit in unloaned storage. | Use one `resize` with that fill. |
-| `bounded-append` | A separate fixed array or saved fixed-length slice of at least eight integers fits in the destination. | Append the entire input once. |
-| `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
-| `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. |
+`lint --explain RULE` shows the action and a cost check from this table.
+In the JSON catalogue, `costGuard` describes a limit or a measured risk
+for each editable rule. It is a summary. For the evidence at a particular
+site, use `--explain-skipped`. Lint never times or runs the target.
+
+| Rule | Checked evidence | Replacement or action | Cost check |
+| --- | --- | --- | --- |
+| `duplicate-scan` | Same byte `find`, `rfind` or `position` twice | Reuse the first index, including the missing sentinel. | On repeated paths, `position` needs a stable search past four initial misses. `find` and `rfind` need a nonempty needle that fits. |
+| `duplicate-boundary` | Same `starts_with` or `ends_with` twice | Reuse the first boolean. | A repeated test can finish without reading any bytes. Require a fitting, nonempty needle and exclude repeated comparisons of two literals. |
+| `duplicate-reduction` | Same byte `sum`, `min` or `max` twice | Reuse the first byte. | Require at least 16 bytes for `min` or `max`. The selection branch made short reductions sensitive to input order. |
+| `duplicate-hash` | Same byte-slice `hash` twice | Reuse the first u64. | Require at least 25 bytes across stores, on returned windows or before dependent division. Short hashes can lose when two uses share one result. |
+| `duplicate-comparison` | Same lexicographic byte comparison twice | Reuse the first i64. | Both results must have live uses. A divide or remainder can turn sharing into a longer dependency chain. |
+| `duplicate-membership` | Same byte `contains` twice | Reuse the first boolean. | Across a write, require four initial nonmatching bytes and prove that the intervening stores miss the input. |
+| `reuse-membership` | `position(s,q)` then `contains(s,q)` with four initial nonmatching bytes | Test `index >= 0`. | An immediate hit can be cheaper. Check the first four bytes and every write that could change them. |
+| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a bounded first search | Test `first == 0`. | Waiting for the index can be slower than testing the boundary independently. Allow at most two candidate starts in the first search. |
+| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a bounded first search | Test `last >= 0 && last + t.len == s.len`. | Count starts from the right. Withhold the edit when the reverse search may have to visit more than two positions. |
+| `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. | Negating the order still makes the second use wait for the first. Reject dependent division and unobserved results. |
+| `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. | Check that the needle is nonempty and fits. If the first search must remain, bound its work before sharing the hit. |
+| `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. | Keep both tests if an early byte match is possible or a caller can discard either result. |
+| `reuse-prefix-test` | A first-match-at-zero predicate and the same prefix test | Keep the boundary test for adjacent bindings where possible. Reuse the boolean with the correct polarity. | Prefer keeping the boundary test. If the scan must stay first, it must have at most one candidate start. |
+| `first-byte-test` | Byte `position` is compared to zero and the first four bytes exclude the needle | Guard the empty slice and compare one byte. | Replacing the scan can lose on an early hit. Prove the first four bytes cannot match on every checked path. |
+| `prefix-test` | A byte `find` tests offset zero with a 1–16 byte needle and must try at least five starts. | Guard length and the first byte before comparing the prefix. | A longer needle or an early match can erase the saving. Require at least four excluded starts on every path. |
+| `repeat-trim` | An observed view comes from an inner trim covering the same boundary and removing at most four bytes. | Keep the inner call. | The inner trim must remove at most four whitespace bytes. A long first scan has made this change slower. |
+| `remove-once` | A known integer key is probed for membership and removed on a hit. | Drop the membership guard. | Require a known hit, no more than two setup insertions and limited surrounding work. A miss can favor the original guard. |
+| `remove-loop` | Membership controls at least four integer key removals with a unit step. | Break on a failed remove. | Require at least four hits and one hit per four setup insertions. Check work in the caller and the loop, including arguments. |
+| `resize-zero` | A zero resize directly follows a clear or an empty declaration outside repeated setup. | Keep the first statement and remove the redundant reset. | A reset can be a tiny fraction of a loop. Exclude repeated setup and check surrounding work, including in callers. |
+| `guarded-pop` | At least four adjacent scalar removals fit the same buffer. | Combine the run into one `pop_n`. | A rarely taken branch can erase the saving. Check that the input length establishes execution of the guarded removals. |
+| `counted-pop` | A counted loop discards at least four scalar pops with enough elements available. | Rewind once, retaining the zero-trip behavior. | Require at least four discarded removals. Small runs may not repay the guard and batch setup. |
+| `drain-loop` | A nonempty test guards only a discarded scalar pop with at least four elements to drain. | Keep one nonempty test and clear once. | Require at least four elements on entry. A short or unknown drain is left alone. |
+| `bounded-truncate` | At least four discarded pops stop at a separate nonnegative limit. | Keep the guard and resize to that limit once. | Use the minimum initial length and the maximum stop index to establish at least four removals. |
+| `wide-byte-load` | Separate reads assemble disjoint lanes, with checked write history and uses of the word. | Use shift and OR to expose a single wide load to direct Wasm. | Check preceding writes, including earlier iterations, page offsets and dependent uses. A wider load can stall even after a disjoint store. |
+| `shift-left` | A forward loop copies at least 64 integer elements to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. | Require at least 64 moves. Short copies may not repay slice setup and the extra guard. |
+| `shift-right` | A descending unit-step loop shifts at least 32 elements of up to 16 bytes each. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. | Require at least 32 moves. Keep the first assignment so its indexing and failures still precede the bulk move. |
+| `bounded-fill` | At least 16 pushes of one integer literal or saved value fit in unloaned storage. | Use one `resize` with that fill. | Require at least 16 elements, room for the entire fill and no conflicting live borrow. Small fills can lose to individual pushes. |
+| `bounded-append` | A separate fixed array or saved fixed-length slice of at least eight integers fits in the destination. | Append the entire input once. | Require at least eight elements, separate storage and proven capacity. Copying seven words in bulk has taken longer. |
+| `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. | Require at least eight literal iterations and an observed accumulator. Moving a test out of a loop that never runs can introduce work or a trap. |
+| `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. | Require at least eight literal iterations and a live result. Exclude reductions that can assert on empty input. |
 
 With immutable byte slices `s` and `t` of the same nonzero length, `find` has only one
 possible start. If both results have eligible uses, the second initializer can use `first == 0`.

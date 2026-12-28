@@ -14,6 +14,7 @@ struct LintRule {
     severity: const u8[:],
     description: const u8[:],
     change: const u8[:],
+    cost: const u8[:],
 }
 
 fn lint_table(
@@ -39,8 +40,14 @@ fn lint_table(
         if line.len < 10 || !ends_with(line, " |") { return false; }
         let id, rest, named = split_once(line[3..line.len - 2], "` | ");
         if !named || id.len == 0 || rest.len == 0 { return false; }
-        let detail, action, split_here = split_once(rest, " | ");
+        let detail, extra, split_here = split_once(rest, " | ");
         if split_here != (!compiler && !advice) { return false; }
+        let action, cost, has_cost = split_once(extra, " | ");
+        if has_cost != split_here ||
+            has_cost &&
+            (action.len == 0 || cost.len == 0 || find(cost, " | ") >= 0) {
+            return false;
+        }
         rules.push(LintRule {
             id: id,
             category: if compiler { "compiler" } else { "performance" },
@@ -48,7 +55,8 @@ fn lint_table(
                 "warning"
             },
             description: if split_here { detail } else { rest },
-            change: if split_here { action } else { "" }
+            change: if split_here { action } else { "" },
+            cost: if has_cost { cost } else { "" }
         });
     }
     return true;
@@ -92,6 +100,8 @@ fn lint_describe(
         if rule.change.len > 0 {
             out.append(",\"suggestion\":");
             put_string(out, rule.change);
+            out.append(",\"costGuard\":");
+            put_string(out, rule.cost);
         }
         out.push('}');
     } else {
@@ -110,7 +120,10 @@ fn lint_describe(
             format(
                 out,
                 rule.change,
-                "\nEdits require a successful combined type and lifetime recheck. Preview with --diff.\n"
+                "\n",
+                rule.cost,
+                "\nEdits require a successful combined type and lifetime recheck. Preview with --diff.\n",
+                "Use --explain-skipped for local evidence. To measure a trusted benchmark, run goose-tools verify-gain.\n"
             );
         } else if rule.severity == "advice" {
             out.append(

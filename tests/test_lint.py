@@ -269,6 +269,18 @@ class Lint(unittest.TestCase):
                 self.assertTrue(r["description"])
                 self.assertEqual(r["enabledByDefault"], r["severity"] != "advice")
                 self.assertEqual(r["canFix"], "suggestion" in r)
+                self.assertEqual(r["canFix"], "costGuard" in r)
+                if r["canFix"]:
+                    rc, detail, err = lint("--explain", r["rule"], cwd=self.root)
+                    self.assertEqual((rc, err), (0, ""))
+                    self.assertTrue(r["costGuard"].strip())
+                    self.assertIn(r["costGuard"], detail)
+                    self.assertIn("--explain-skipped", detail)
+                    self.assertIn("verify-gain", detail)
+        costs = {r["rule"]: r["costGuard"] for r in rules if r["canFix"]}
+        self.assertIn("25 bytes", costs["duplicate-hash"])
+        self.assertIn("seven words", costs["bounded-append"])
+        self.assertIn("four hits", costs["remove-loop"])
         for name, phrase in [("goose-error", "front end"), ("guarded-pop", "--diff"),
                              ("loop-membership", "--advice")]:
             rc, text, err = lint("--explain", name)
