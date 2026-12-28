@@ -88,6 +88,53 @@ fn perf_static_axis(p: const Program&, x: const PerfContext&, symbol: i64) -> bo
         perf_endpoint(p, range.right) >= 0;
 }
 
+// The continuous envelope intersects the read. Test the actual possible
+// offsets of a single checked byte store. Neither endpoint can be inside
+// the read, since zero and the maximum displacement both have to be safe.
+fn perf_misses_window(
+    p: const Program&,
+    dst: PerfRegion,
+    start: i64,
+    width: i64,
+    e: PerfEvidence&
+) -> bool {
+    if dst.axis != -1 ||
+        dst.displacement < 0 ||
+        dst.low != dst.offset ||
+        width <= 0 ||
+        start <= dst.low ||
+        start + width > dst.high { return false; }
+    let offsets = perf_index_offsets(p, dst.displacement);
+    if offsets.upper < 0 ||
+        offsets.upper > PERF_SPREAD_LIMIT ||
+        offsets.upper != dst.high - dst.low ||
+        offsets.stride <= 0 { return false; }
+
+    // Only k in this inclusive range could put low + stride*k inside
+    // the half-open read window. Both divisions have nonnegative inputs.
+    let first = (start - dst.low + offsets.stride - 1) / offsets.stride;
+    var last = (start + width - 1 - dst.low) / offsets.stride;
+    if offsets.mask >= 0 {
+        // Find the greatest submask <= last. At its highest forbidden
+        // set bit every submask with that prefix must choose zero.
+        // Set all lower allowed bits. The maximum is now strictly below
+        // last, and no submask with a smaller prefix could be greater.
+        var bit = 1;
+        while bit <= last / 2 { bit *= 2; }
+        while bit > 0 {
+            if (last & bit) != 0 && (offsets.mask & bit) == 0 {
+                last = (last & offsets.mask) | (offsets.mask & (bit - 1));
+                break;
+            }
+            bit /= 2;
+        }
+    }
+    if last >= first { return false; }
+    e.store_stride = offsets.stride;
+    e.store_mask = offsets.mask;
+    return true;
+}
+
 // A plain byte store can touch a disjoint allocation, or a byte before
 // or after a checked view of the same parameter. Keep its evaluation,
 // bounds check, store and position, including on failure.
@@ -104,6 +151,8 @@ fn perf_gap_clear(
     let target = p.nodes[site].left;
     // A later failure must never inherit an earlier store's bounds.
     e.read_start = -1;
+    e.store_stride = -1;
+    e.store_mask = -1;
     let dst = perf_region(p, x, path, target, fuel, hash_store);
     if dst.root < 0 ||
         x.changed[dst.root] ||
@@ -137,7 +186,10 @@ fn perf_gap_clear(
                         e.skipped = "overlapping-store";
                     }
                 }
-                if conflict { return false; }
+                if conflict &&
+                    (!hash_store || !perf_misses_window(p, dst, src.offset, width, e)) {
+                    return false;
+                }
             }
         }
         arg = n.next;

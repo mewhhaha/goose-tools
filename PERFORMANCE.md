@@ -60,7 +60,11 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   checked helper calls responsible for some or all of these stores. For a single
   intervening write to the hash input's storage, and for resolved conflicts, `readBytes`
   and `storeBounds` show the half-open read interval and the interval containing
-  possible writes in that storage. For an inline field,
+  possible writes in that storage. When those intervals overlap but the actual
+  offsets cannot, `storeStride` gives the step. Possible positions are
+  `storeBounds.start + storeStride * k` within the bounds. When `storeMask`
+  is present, only values with `(k & storeMask) == k` are possible.
+  For an inline field,
   count from the outermost field unless the two fields have different bases. In
   that case both bounds are relative to the containing record. A range of possible writes
   does not imply that every offset will be written. `backEdge: true` points to a store
@@ -212,14 +216,25 @@ for performance results without unrelated compiler warnings.
    literal count or literal half-open range establishes the induction variable's bounds.
    For a repeated byte hash, a checked i64 `i & M` with a literal mask from 0 to
    4095 also proves an interval. Even for a negative input its result is in
-   `[0,M]`. Include every offset in this interval, including holes in a sparse mask.
+   `[0,M]`. Only bits set in the mask can occur in the result.
    The built-in `i % D` for a positive literal uses **Euclidean** remainder, so
    the result is in `[0,D)`, even for the minimum i64. The pinned direct backend
    masks powers of two and adjusts negative remainders for other divisors.
    The library's truncating `rem` does not qualify. Permit a positive literal
    stride times either bounded result. Both factors fit signed 32 bits and the
    product fits i64. Limit the variable contribution to 4095 bytes, guard
-   the constant offset and include all intervening bytes in the proof.
+   the constant offset and first test the enclosing interval.
+   When there is one varying displacement, test whether any allowed multiple
+   can reach the read. Divide the inclusive first and last byte offsets by
+   the stride, rounding up and down respectively. With a mask, find the
+   greatest allowed value at or below the last quotient. If that quotient
+   uses a forbidden bit, clear the highest such bit and set every allowed
+   bit below it. A result smaller than the first quotient proves separation.
+   For example, in [sparse_store.goose](tests/performance/sparse_store.goose),
+   `7 + 8 * (i & 9)` can reach bytes 7, 15, 71 and 79. None of those
+   are in `[16,48)`. Changing the mask to 11 admits bytes 23 and 31.
+   This refinement applies only to intervening byte stores for a repeated
+   hash. A second varying displacement forces the full interval test.
    Retain each subscript and bounds trap. For example, `3 + 3 * (i % 5)`
    can reach byte 15. With 4 as the base, `i = -1` writes to 16. See
    [strided_store.goose](tests/performance/strided_store.goose).

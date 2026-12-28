@@ -50,6 +50,8 @@ struct PerfEvidence {
     read_end: i64 = -1,
     store_start: i64 = -1,
     store_end: i64 = -1,
+    store_stride: i64 = -1,
+    store_mask: i64 = -1,
     back_edge: bool = false,
     // Set only for the checked, single-argument min and max helpers.
     extremum: bool = false,

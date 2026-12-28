@@ -44,6 +44,9 @@ struct PerfRegion {
     // disjointness or an exact byte offset.
     spread: i64 = 0,
     scattered_at: i64 = -1,
+    // At most one varying subscript for exact hash-store separation.
+    // Other address and cost queries never consult this node.
+    displacement: i64 = -1,
 }
 
 let PERF_SPREAD_LIMIT: i64 = 4095;
@@ -85,17 +88,20 @@ fn perf_byte_index(
             cursor = if first { n.right } else { n.left };
             continue;
         }
-        // For the intervening store of a repeated hash, use the whole
-        // closed interval, including holes in a mask or strided store.
+        // For the intervening store of a repeated hash, keep the full
+        // interval and the checked node behind a single varying offset.
         // Its low end is zero even for negative inputs. Cost callers
         // still see an opaque displacement and cannot use it as an address.
         if bound_store &&
             region.axis == -1 &&
             n.kind == N_BINARY &&
             (n.integer == T_BITAND || n.integer == T_MOD || n.integer == T_MUL) {
-            let upper = perf_index_upper(p, cursor);
+            let upper = perf_index_offsets(p, cursor).upper;
             if upper < 0 || upper > PERF_SPREAD_LIMIT || upper > 2147483647 - region.high {
                 return false;
+            }
+            if upper > 0 {
+                region.displacement = if region.low == region.high { cursor } else { -1 };
             }
             region.high += upper;
             return true;

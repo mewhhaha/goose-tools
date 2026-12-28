@@ -2255,6 +2255,65 @@ fn main(){var data:u8[64]=[2;64];visit(data,data[16..],-1);visit(data,data,0);}"
             with self.subTest(store=store):
                 self.assertEqual(self.run_lint(template.replace("STORE",store),0,"--advice"),[])
 
+    def test_hash_store_sparse_intersection(self):
+        # Use independently enumerated candidate bytes as the oracle.
+        # The input can run through the middle of the store envelope.
+        src = """import std;
+fn take(z:const u8[:],lo:i64,hi:i64)->const u8[:]{return z[lo..hi];}
+fn poke(z:u8[:],idx:i64){z[idx]=7;}
+fn write(z:u8[:],n:i64){z[EXPR]=7;}
+fn visit(z:u8[:],other:u8[:],n:i64){
+ let x:const u8[:]=take(z,16,48);
+ let out=z[7..];let slot=EXPR;
+ let a=hash(x); STORE let b=hash(x);print(a,b,z);
+}
+fn main(){var data:u8[4200]=[2;4200];visit(data,data[16..],-1);visit(data,data,0);}"""
+        for op, limit, stride in [
+            ("&",64,1), ("&",71,1), ("&",72,1), ("&",73,1), ("&",80,1),
+            ("&",127,1), ("&",160,1), ("&",192,1), ("&",2049,1), ("&",4095,1),
+            ("&",9,8), ("&",11,8), ("&",13,8), ("&",65,2),
+            ("%",2,40), ("%",2,41), ("%",7,41), ("%",7,8), ("%",3,2047),
+        ]:
+            term = f"(n {op} {limit})"
+            idx = term if stride==1 else f"{term} * {stride}"
+            values = [i for i in range(limit+1) if (i & limit) == i] if op=="&" else range(limit)
+            offsets = [7 + stride*i for i in values]
+            allowed = all(not 16<=at<48 for at in offsets)
+            for store in [f"z[7+{idx}]=7;", "out[slot]=7;", f"poke(out,{idx});", "write(out,n);"]:
+                with self.subTest(op=op,limit=limit,stride=stride,store=store):
+                    code=src.replace("EXPR",idx).replace("STORE",store)
+                    row=self.verify(code,"duplicate-hash",allowed,"possible-overlap")
+                    e=row["evidence"]
+                    self.assertEqual(e["readBytes"], {"start":16,"end":48})
+                    self.assertEqual(e["storeBounds"], {"start":7,"end":max(offsets)+1})
+                    if allowed:
+                        self.assertEqual(e["storeStride"],stride)
+                        self.assertEqual(e.get("storeMask"),limit if op=="&" else None)
+                        self.assertIn(store,edit(code.encode(),[row["fix"]]).decode())
+                        self.assertEqual(row["fix"]["newText"],"a")
+                    else:
+                        self.assertNotIn("storeStride",e)
+                        self.assertNotIn("storeMask",e)
+
+        base=src.replace("EXPR","n & 64")
+        for store in ["write(other,n);", "write(out,n);z[47]=8;", "z[16]=7;write(out,n);",
+                      "write(out,n);poke(other,0);"]:
+            with self.subTest(store=store):
+                row=self.verify(base.replace("STORE",store),"duplicate-hash",False)
+                self.assertNotIn("storeStride",row["evidence"])
+        # A second varying displacement invalidates the first pattern.
+        # Both masks individually skip the window. Their sum reaches 16.
+        double=src.replace("EXPR","n & 72").replace("out=z[7..]","out=z[(n & 72)..]")
+        code=double.replace("STORE","out[slot]=7;")
+        row=self.verify(code,"duplicate-hash",False)
+        self.assertNotIn("storeStride",row["evidence"])
+        # With two safe stores do not display a single pattern for both.
+        code=base.replace("STORE","write(out,n);poke(z,n & 71);")
+        e=self.verify(code,"duplicate-hash",True)["evidence"]
+        self.assertEqual(e["disjointStores"],2)
+        for k in ("storeBounds","storeStride","storeMask"):
+            self.assertNotIn(k,e)
+
     def test_hash_of_a_returned_window(self):
         src = """import std;
 fn take(z:const u8[:],lo:i64,hi:i64)->const u8[:]{return z[lo..hi];}

@@ -206,20 +206,29 @@ fn perf_same_input(p: const Program&, left: i64, right: i64) -> bool {
     return x.root >= 0 && x.root == y.root && x.low == y.low && x.high == y.high;
 }
 
+// Every candidate displacement is stride * k, in [0, upper].
+// For a mask, k may use only bits set in the mask.
+struct PerfOffsets {
+    upper: i64 = -1,
+    stride: i64 = 1,
+    mask: i64 = -1,
+}
+
 // Inclusive upper bound for a checked integer displacement. Goose %
 // is Euclidean, even for negative i64 (cg_numeric_const_divmod and
 // cg_numeric), unlike std.rem. AND with a nonnegative literal is also
 // nonnegative. Only recognize an inert name, optionally scaling the
 // bounded result by a positive literal. Both factors fit signed 32 bits.
-fn perf_index_upper(p: const Program&, id: i64) -> i64 {
-    if id < 0 { return -1; }
+fn perf_index_offsets(p: const Program&, id: i64) -> PerfOffsets {
+    let unknown = PerfOffsets {};
+    if id < 0 { return unknown; }
     var n = p.nodes[id];
     let flags = F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_FROM_END |
         F_TO_END | F_LINEAR_MOVE | F_REFERENCE | F_UNSIGNED;
     var stride = 1;
     if n.kind == N_BINARY && n.integer == T_MUL {
         if n.left < 0 || n.right < 0 || n.type_id != TYPE_I64 ||
-            (n.flags & flags) != F_CHECKED { return -1; }
+            (n.flags & flags) != F_CHECKED { return unknown; }
         stride = perf_endpoint(p, n.right);
         if stride >= 0 {
             n = p.nodes[n.left];
@@ -227,28 +236,28 @@ fn perf_index_upper(p: const Program&, id: i64) -> i64 {
             stride = perf_endpoint(p, n.left);
             n = p.nodes[n.right];
         }
-        if stride < 1 { return -1; }
+        if stride < 1 { return unknown; }
     }
     if n.kind != N_BINARY ||
         (n.integer != T_BITAND && n.integer != T_MOD) ||
         n.left < 0 ||
         n.right < 0 ||
         n.type_id != TYPE_I64 ||
-        (n.flags & flags) != F_CHECKED { return -1; }
+        (n.flags & flags) != F_CHECKED { return unknown; }
     let v = p.nodes[n.left];
     if v.kind != N_NAME ||
         v.type_id != TYPE_I64 ||
         v.symbol < 0 ||
-        (v.flags & flags) != F_CHECKED { return -1; }
+        (v.flags & flags) != F_CHECKED { return unknown; }
     let s = p.symbols[v.symbol];
-    if s.type_id != TYPE_I64 || (s.flags != 0 && s.flags != S_PARAMETER) { return -1; }
+    if s.type_id != TYPE_I64 || (s.flags != 0 && s.flags != S_PARAMETER) { return unknown; }
     let limit = perf_endpoint(p, n.right);
-    if limit < 0 || (p.nodes[n.right].flags & flags) != F_CHECKED { return -1; }
+    if limit < 0 || (p.nodes[n.right].flags & flags) != F_CHECKED { return unknown; }
     if n.integer == T_MOD {
-        if limit == 0 { return -1; }
-        return (limit - 1) * stride;
+        if limit == 0 { return unknown; }
+        return PerfOffsets { upper: (limit - 1) * stride, stride: stride };
     }
-    return limit * stride;
+    return PerfOffsets { upper: limit * stride, stride: stride, mask: limit };
 }
 
 // Only an inert index can enter the gap. Resolution below must still
@@ -266,7 +275,7 @@ fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
         else if perf_endpoint(p, n.left) >= 0 { name = n.right; }
     }
     if name < 0 { return false; }
-    if perf_index_upper(p, name) >= 0 { return true; }
+    if perf_index_offsets(p, name).upper >= 0 { return true; }
     let v = p.nodes[name];
     return v.kind == N_NAME &&
         v.type_id == TYPE_I64 &&

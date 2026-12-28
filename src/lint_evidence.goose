@@ -95,6 +95,12 @@ fn lint_json_facts(
     if e.read_start >= 0 {
         format(out, ",\"readBytes\":{\"start\":", e.read_start, ",\"end\":", e.read_end, "}");
         format(out, ",\"storeBounds\":{\"start\":", e.store_start, ",\"end\":", e.store_end, "}");
+        if e.store_stride > 0 {
+            format(out, ",\"storeStride\":", e.store_stride);
+            if e.store_mask >= 0 {
+                format(out, ",\"storeMask\":", e.store_mask);
+            }
+        }
         if e.back_edge {
             out.append(",\"backEdge\":true");
         }
@@ -211,6 +217,12 @@ fn lint_evidence(
         if e.read_start >= 0 {
             format(out, ", reads bytes [", e.read_start, ", ", e.read_end, ")");
             format(out, ", store within [", e.store_start, ", ", e.store_end, ")");
+            if e.store_stride > 0 {
+                format(out, " at ", e.store_start, " + ", e.store_stride, " * k");
+                if e.store_mask >= 0 {
+                    format(out, " where k & ", e.store_mask, " == k");
+                }
+            }
         }
         if e.ownership.len > 0 {
             format(out, ", ", e.ownership);
