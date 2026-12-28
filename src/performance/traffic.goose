@@ -7,6 +7,25 @@ import performance.probes;
 // operations have no payload. Price both sides of any alias test.
 let PERF_REFILL_LIMIT: i64 = 0;
 
+// Count checked expression nodes across a complete loop iteration,
+// including arguments and callee bodies. This is a conservative proxy
+// for competing work, independent of how many assignments consume it.
+// Do not count the address-of inserted for a method receiver.
+let PERF_RESET_EXPRESSIONS: i64 = 6;
+
+fn perf_reset_expression(p: const Program&, n: Node) -> bool {
+    // The checker lowers .len and .cap into built-in calls.
+    if n.kind == N_CALL && n.symbol >= 0 {
+        let s = p.symbols[n.symbol];
+        return (s.flags & S_BUILTIN) != 0 && (s.index == 21 || s.index == 22);
+    }
+    return n.kind == N_BINARY ||
+        n.kind == N_UNARY &&
+        n.integer != T_BITAND ||
+        n.kind == N_CAST ||
+        n.kind == N_MEMBER;
+}
+
 fn perf_product(count: i64, units: i64) -> i64 {
     if units == 0 || count == 0 { return 0; }
     if units < 0 || count < 0 || units > PERF_MAX / count { return PERF_MAX; }

@@ -836,6 +836,13 @@ fn perf_refill_path(
             if audit.repeated_update < 0 {
                 audit.repeated_update = scan.repeated_update;
             }
+            if audit.indexed_work < 0 {
+                audit.indexed_work = scan.indexed_work;
+            }
+            if scan.expressions > audit.expressions {
+                audit.expressions = scan.expressions;
+                audit.expression_blocker = scan.expression_blocker;
+            }
             if scan.competing > audit.competing {
                 audit.competing = scan.competing;
                 audit.other_blocker = scan.other_blocker;
@@ -956,6 +963,21 @@ fn perf_reset_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 row.evidence.skipped = "repeated-updates";
                 row.evidence.blocker = audit.repeated_update;
                 row.detail = "No edit. This iteration writes a scalar binding more than twice. Removing the reset lost time even with just one accumulator and no buffer writes.";
+                return false;
+            }
+            if audit.indexed_work >= 0 {
+                row.evidence.skipped = "indexed-work";
+                row.evidence.blocker = audit.indexed_work;
+                row.detail = "No edit. The iteration indexes another value. Removing the reset has lost time even with one array read and no writes to the payload.";
+                return false;
+            }
+            if audit.expressions > PERF_RESET_EXPRESSIONS {
+                row.evidence.skipped = "expression-cost";
+                row.evidence.blocker = audit.expression_blocker;
+                row.evidence.metric = "checked expression nodes per iteration";
+                row.evidence.maximum = audit.expressions;
+                row.evidence.ceiling = PERF_RESET_EXPRESSIONS;
+                row.detail = "No edit. The iteration contains enough other work to obscure the reset cost. Even a single assignment can be slower after this change.";
                 return false;
             }
             return true;

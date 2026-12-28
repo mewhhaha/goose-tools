@@ -393,11 +393,20 @@ resolve to array member builtins, which have priority over same-named functions 
   independent accumulators live has reversed the measured gain. Count
   distinct targets within each traced iteration. Even a single accumulator
   updated many times can lose time. Withhold on the third scalar assignment
-  (`repeated-updates`), counting both sides of the reset. Two updates passed
-  the sampled workloads. The cutoff cannot guarantee lower latency.
-  Inspect `evidence.blocker`
-  for the relevant expression, write, call or loop. These checks descend
-  into direct helper calls on the same path.
+  (`repeated-updates`), counting both sides of the reset.
+- Even one assignment can hide a long expression. Decline an indexed read
+  (`indexed-work`) or more than six checked expression nodes in the
+  iteration (`expression-cost`). Count binary operators, unary operators
+  other than address-of, casts, members, and checked `len` and `cap` calls.
+  Include arguments and the bodies of direct helpers. Use the highest
+  count across caller paths, never the sum of unrelated paths. On a
+  veto, `maximum` and `ceiling` refer to that count. These are counts of
+  operations in the checked tree. Lowering may combine or eliminate them.
+  One indexed load and two independent updates reversed a measured win.
+  A single update combining many length reads did too. Try the withheld
+  `resize-zero/index`, `resize-zero/expression` and `resize-zero/chain`
+  controls in `measure.py` on your machine. Inspect `evidence.blocker`
+  for a contributing expression, write, call or loop.
 - `guarded-pop` combines 4–32 adjacent discarded `pop()`, `pop_n(k)` and
   `resize(a.len - k)` calls on one receiver. Each count is a positive literal. The sum
   must fit at entry, proving every prefix fits, with no intervening observation of the

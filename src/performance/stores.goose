@@ -36,6 +36,9 @@ struct PerfAudit {
     another_destination: i64 = -1,
     scalar_writes: i64 = 0,
     repeated_update: i64 = -1,
+    indexed_work: i64 = -1,
+    expressions: i64 = 0,
+    expression_blocker: i64 = -1,
 }
 
 // A disjoint store cannot clobber the receiver. Its cost still
@@ -129,6 +132,13 @@ fn perf_iteration_cost(p: const Program&, n: Node, query: bool, audit: PerfAudit
             else if target.symbol != audit.destination {
                 audit.another_destination = target.token;
             }
+        }
+    }
+    if k == N_INDEX && audit.indexed_work < 0 { audit.indexed_work = n.token; }
+    if perf_reset_expression(p, n) {
+        audit.expressions++;
+        if audit.expressions > PERF_RESET_EXPRESSIONS && audit.expression_blocker < 0 {
+            audit.expression_blocker = n.token;
         }
     }
     if audit.competing_work >= 0 { return; }

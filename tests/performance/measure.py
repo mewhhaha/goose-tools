@@ -800,6 +800,31 @@ fn main() {
     print(total);
 }
 """, "clear(); data.resize(0);", "clear();"),
+    "resize-zero/index": ("""
+fn main(){
+    var data:u8[>..]=[];var total=3;
+    let values:i64[128]=[71;128];
+    for it in 4194304{
+        data.clear();data.resize(0);
+        total+=values[(it+0)&127];
+        total+=it*11+data.len;
+    }
+    print(data.len,total);
+}
+""", "clear();data.resize(0);", "clear();"),
+    "resize-zero/expression": ("""
+fn main(){
+    var data:u8[>..]=[];var total=3;
+    for it in 524288{
+        data.clear();data.resize(0);
+        total+=(it*13+data.len)+(it*15+data.len)+(it*17+data.len)+(it*19+data.len)
+              +(it*21+data.len)+(it*23+data.len)+(it*25+data.len)+(it*27+data.len)
+              +(it*29+data.len)+(it*31+data.len)+(it*33+data.len)+(it*35+data.len)
+              +(it*37+data.len)+(it*39+data.len)+(it*41+data.len)+(it*43+data.len);
+    }
+    print(data.len,total);
+}
+""", "clear();data.resize(0);", "clear();"),
     "resize-zero/chain": ("""
 fn main(){
     var data:u8[>..]=[];var total=3;
@@ -1518,6 +1543,7 @@ fn main() {
 CONTROLS = {
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
+    "resize-zero/index", "resize-zero/expression",
     "resize-zero/chain", "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
     "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
     "duplicate-reduction/short-min", "duplicate-reduction/short-max", "duplicate-scan/early-store",

@@ -573,6 +573,47 @@ fn main(){
                             start = src.index(marker)
                             self.assertEqual(span(src.encode(),point),(start,start+1))
 
+    def test_reset_competing_expressions(self):
+        # Keep a single scalar destination. An index can lose time
+        # on its own. A long expression can hide behind a single store.
+        for work, reason, token, bound in [
+            ("a+=i*13+b.len;", "", "", 0),
+            ("a+=i+1+2+3+4+5+6;", "", "", 0),
+            ("a+=i+1+2+3+4+5+6+7;", "expression-cost", "+", 7),
+            ("a+=i+1+2+3+4+5+6+7+8+9;", "expression-cost", "+", 9),
+            ("let k=i*3+1;let j=k*7+2;a+=j*9+1+3;", "expression-cost", "*", 7),
+            ("a+=mix(i)+mix(i);", "expression-cost", "", 7),
+            ("a+=mix(i);", "", "", 0),
+            ("a+=b.len+b.len+b.len+b.len;", "expression-cost", "", 7),
+            ("a+=xs[(i+1)&127];a+=i*13+b.len;", "indexed-work", "[", 0),
+            ("a+=read(xs,i&127);", "indexed-work", "[", 0),
+            ("if false{a+=xs[1];}a+=i;", "", "", 0),
+            ("if true{a+=xs[1];}a+=i;", "indexed-work", "[", 0),
+            ("for j in 0{a+=xs[j];}a+=i;", "", "", 0),
+        ]:
+            for reset in ("b.clear();b.resize(0);","release(b);"):
+                for before in (False,True):
+                    with self.subTest(work=work, reset=reset, before=before):
+                        body = work+reset if before else reset+work
+                        src = """fn release(z:u8[>..]&){z.clear();z.resize(0);}
+fn read(xs:const i64[:],j:i64)->i64{return xs[j];}
+fn mix(j:i64)->i64{return (j*7+11)&255;}
+fn main(){
+ var b:u8[>..]=[];var a=3;let xs:i64[128]=[71;128];
+ for i in 4096{BODY}
+ print(a,b.len);
+}""".replace("BODY",body)
+                        row = self.verify(src,"resize-zero",not reason,reason)
+                        if not reason:
+                            continue
+                        e = row["evidence"]
+                        point = e["blocker"]["range"]
+                        if token:
+                            self.assertEqual(src[slice(*span(src.encode(),point))],token)
+                        if bound:
+                            self.assertEqual((e["maximum"],e["ceiling"]), (bound,6))
+                            self.assertEqual(e["metric"], "checked expression nodes per iteration")
+
     def test_reset_payload(self):
         for label, work, amount in [
             ("length", "total+=a.len;", 0),
