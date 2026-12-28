@@ -213,8 +213,17 @@ for performance results without unrelated compiler warnings.
    For a repeated byte hash, a checked i64 `i & M` with a literal mask from 0 to
    4095 also proves an interval. Even for a negative input its result is in
    `[0,M]`. Include every offset in this interval, including holes in a sparse mask.
-   Retain each subscript and any bounds trap. A signed remainder cannot supply this
-   proof. In [masked_store.goose](tests/performance/masked_store.goose),
+   The built-in `i % D` for a positive literal uses **Euclidean** remainder, so
+   the result is in `[0,D)`, even for the minimum i64. The pinned direct backend
+   masks powers of two and adjusts negative remainders for other divisors.
+   The library's truncating `rem` does not qualify. Permit a positive literal
+   stride times either bounded result. Both factors fit signed 32 bits and the
+   product fits i64. Limit the variable contribution to 4095 bytes, guard
+   the constant offset and include all intervening bytes in the proof.
+   Retain each subscript and bounds trap. For example, `3 + 3 * (i % 5)`
+   can reach byte 15. With 4 as the base, `i = -1` writes to 16. See
+   [strided_store.goose](tests/performance/strided_store.goose).
+   In [masked_store.goose](tests/performance/masked_store.goose),
    `left[index & 7]` writes within `[8,16)`, outside the hashed bytes `[16,48)`.
    Adding one to the displacement would admit byte 16 and block reuse. Two different
    formal parameters might name the same bytes even when both indexes are masked.

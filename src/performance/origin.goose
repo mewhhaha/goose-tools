@@ -72,7 +72,9 @@ fn perf_byte_index(
             return false;
         }
         if n.kind == N_INTEGER || n.kind == N_BINARY && n.integer == T_PLUS && n.right >= 0 {
-            let k = if n.kind == N_INTEGER { n } else { p.nodes[n.right] };
+            let first = bound_store && n.kind == N_BINARY && perf_endpoint(p, n.left) >= 0;
+            let k = if n.kind == N_INTEGER { n }
+            else if first { p.nodes[n.left] } else { p.nodes[n.right] };
             if k.kind != N_INTEGER || k.integer < 0 || k.integer > 2147483647 - region.high {
                 return false;
             }
@@ -80,16 +82,18 @@ fn perf_byte_index(
             region.low += k.integer;
             region.high += k.integer;
             if n.kind == N_INTEGER { return true; }
-            cursor = n.left;
+            cursor = if first { n.right } else { n.left };
             continue;
         }
         // For the intervening store of a repeated hash, use the whole
-        // closed interval, including holes in a sparse mask. Its low end
-        // is zero even for negative inputs. No signed remainder or
-        // inferred loop bound can supply this proof. Cost callers still
-        // see an opaque displacement and cannot use it as an address.
-        if bound_store && region.axis == -1 && n.kind == N_BINARY && n.integer == T_BITAND {
-            let upper = perf_index_mask(p, cursor);
+        // closed interval, including holes in a mask or strided store.
+        // Its low end is zero even for negative inputs. Cost callers
+        // still see an opaque displacement and cannot use it as an address.
+        if bound_store &&
+            region.axis == -1 &&
+            n.kind == N_BINARY &&
+            (n.integer == T_BITAND || n.integer == T_MOD || n.integer == T_MUL) {
+            let upper = perf_index_upper(p, cursor);
             if upper < 0 || upper > PERF_SPREAD_LIMIT || upper > 2147483647 - region.high {
                 return false;
             }

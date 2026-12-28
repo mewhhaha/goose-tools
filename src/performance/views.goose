@@ -206,17 +206,33 @@ fn perf_same_input(p: const Program&, left: i64, right: i64) -> bool {
     return x.root >= 0 && x.root == y.root && x.low == y.low && x.high == y.high;
 }
 
-// A checked i64 AND with a nonnegative literal is bounded even when
-// the input is negative. The operand here must be a plain read, never
-// a call, another subscript, a conversion or a user-defined operator.
-fn perf_index_mask(p: const Program&, id: i64) -> i64 {
+// Inclusive upper bound for a checked integer displacement. Goose %
+// is Euclidean, even for negative i64 (cg_numeric_const_divmod and
+// cg_numeric), unlike std.rem. AND with a nonnegative literal is also
+// nonnegative. Only recognize an inert name, optionally scaling the
+// bounded result by a positive literal. Both factors fit signed 32 bits.
+fn perf_index_upper(p: const Program&, id: i64) -> i64 {
     if id < 0 { return -1; }
-    let n = p.nodes[id];
+    var n = p.nodes[id];
     let flags = F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_FROM_END |
         F_TO_END | F_LINEAR_MOVE | F_REFERENCE | F_UNSIGNED;
+    var stride = 1;
+    if n.kind == N_BINARY && n.integer == T_MUL {
+        if n.left < 0 || n.right < 0 || n.type_id != TYPE_I64 ||
+            (n.flags & flags) != F_CHECKED { return -1; }
+        stride = perf_endpoint(p, n.right);
+        if stride >= 0 {
+            n = p.nodes[n.left];
+        } else {
+            stride = perf_endpoint(p, n.left);
+            n = p.nodes[n.right];
+        }
+        if stride < 1 { return -1; }
+    }
     if n.kind != N_BINARY ||
-        n.integer != T_BITAND ||
+        (n.integer != T_BITAND && n.integer != T_MOD) ||
         n.left < 0 ||
+        n.right < 0 ||
         n.type_id != TYPE_I64 ||
         (n.flags & flags) != F_CHECKED { return -1; }
     let v = p.nodes[n.left];
@@ -226,7 +242,13 @@ fn perf_index_mask(p: const Program&, id: i64) -> i64 {
         (v.flags & flags) != F_CHECKED { return -1; }
     let s = p.symbols[v.symbol];
     if s.type_id != TYPE_I64 || (s.flags != 0 && s.flags != S_PARAMETER) { return -1; }
-    return perf_endpoint(p, n.right);
+    let limit = perf_endpoint(p, n.right);
+    if limit < 0 || (p.nodes[n.right].flags & flags) != F_CHECKED { return -1; }
+    if n.integer == T_MOD {
+        if limit == 0 { return -1; }
+        return (limit - 1) * stride;
+    }
+    return limit * stride;
 }
 
 // Only an inert index can enter the gap. Resolution below must still
@@ -239,15 +261,17 @@ fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
         F_TO_END | F_LINEAR_MOVE | F_REFERENCE | F_UNSIGNED;
     if n.type_id != TYPE_I64 || (n.flags & mask) != F_CHECKED { return false; }
     var name = id;
-    if n.kind == N_BINARY && n.integer == T_PLUS && perf_endpoint(p, n.right) >= 0 {
-        name = n.left;
+    if n.kind == N_BINARY && n.integer == T_PLUS {
+        if perf_endpoint(p, n.right) >= 0 { name = n.left; }
+        else if perf_endpoint(p, n.left) >= 0 { name = n.right; }
     }
     if name < 0 { return false; }
-    if perf_index_mask(p, name) >= 0 { return true; }
+    if perf_index_upper(p, name) >= 0 { return true; }
     let v = p.nodes[name];
     return v.kind == N_NAME &&
         v.type_id == TYPE_I64 &&
         v.symbol >= 0 &&
+        p.symbols[v.symbol].type_id == TYPE_I64 &&
         (p.symbols[v.symbol].flags == 0 || helper && p.symbols[v.symbol].flags == S_PARAMETER) &&
         (v.flags & mask) == F_CHECKED;
 }
@@ -333,7 +357,9 @@ fn perf_store_helper(p: const Program&, id: i64, owner: i64) -> i64 {
         if n.type_id == TYPE_U8 {
             if !perf_scalar(p, a) { return -1; }
         } else if n.type_id == TYPE_I64 {
-            if !perf_plain_index(p, a) { return -1; }
+            // A plain i64 formal may have no bound here. Its use
+            // inside the helper still needs a complete interval.
+            if !perf_plain_index(p, a, n.kind == N_NAME) { return -1; }
         } else if p.types[n.type_id].kind != TY_SLICE ||
             !perf_snapshot(p, a, owner) { return -1; }
         a = n.next;

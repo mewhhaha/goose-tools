@@ -183,6 +183,11 @@ def check_runtime_controls(path):
     short = masked.replace(b"data[8..]", b"data[8..15]")
     assert short != masked
     check(path, "masked-bounds", short, 3, b"index")
+    strided = COSTS.with_name("strided_store.goose").read_bytes()
+    stale_hash(path, strided, b"let f = hash(key);", b"let f = e;", "strided-overlap")
+    short = strided.replace(b"data[0..16]", b"data[0..15]")
+    assert short != strided
+    check(path, "strided-bounds", short, 3, b"index")
     # Enter the fill, then fail the capacity assertion before the
     # second loop. Match output, trap text and the operation that fails.
     guarded = COSTS.with_name("asserted.goose").read_bytes()

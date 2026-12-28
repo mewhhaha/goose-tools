@@ -2187,12 +2187,73 @@ fn main(){var data:u8[64]=[2;64];visit(data,data[16..],-1);visit(data,data,0);}"
                     self.assertNotIn("storeBounds",facts)
                 if allowed:
                     self.assertIn(store,edit(src.encode(),[row["fix"]]).decode())
-        for store in ["z[n % 8]=7;", "z[(n % 8)+48]=7;", "z[n & slot]=7;",
+        for store in ["z[n & slot]=7;",
                       "z[change(z) & 7]=7;", "z[n & 7]=change(z) as! u8;",
                       "z[n & 7]=2;z[16]=7;", "z[n & 7]=2;put(other,0);"]:
             with self.subTest(store=store):
                 src = template.replace("STORE",store) + "\nfn change(s:u8[:])->i64{s[17]=9;return 0;}"
                 self.assertEqual(self.run_lint(src,0,"--advice"),[])
+
+    def test_euclidean_and_strided_stores(self):
+        # Goose % uses Euclidean remainder. -1 reaches the last slot.
+        template = """import std;
+fn put(s:u8[:],idx:i64){s[idx]=9;}
+fn touch(s:u8[:],idx:i64){s[(idx%5)*3+3]=9;}
+fn change(s:u8[:])->i64{s[17]=9;return 0;}
+fn visit(z:u8[:],other:u8[:],n:i64){
+ let x:const u8[:]=z[16..48];
+ let left=z[8..];let slot=3*(n%5);
+ let a=hash(x); STORE let b=hash(x);print(a,b,z);
+}
+fn main(){var data:u8[64]=[2;64];visit(data,data[16..],-1);visit(data,data,0);}"""
+        for store, allowed, bounds in [
+            ("z[n%1]=7;",True,(0,1)),
+            ("z[n%8]=7;",True,(0,8)),
+            ("z[n%16]=7;",True,(0,16)),
+            ("z[n%17]=7;",False,(0,17)),
+            ("z[(n%8)+48]=7;",True,(48,56)),
+            ("z[48+n%16]=7;",True,(48,64)),
+            ("z[47+n%16]=7;",False,(47,63)),
+            ("z[3+3*(n%5)]=7;",True,(3,16)),
+            ("z[(n%5)*3+3]=7;",True,(3,16)),
+            ("z[4+3*(n%5)]=7;",False,(4,17)),
+            ("z[(n&3)*4+3]=7;",True,(3,16)),
+            ("z[(n&3)*4+4]=7;",False,(4,17)),
+            ("z[3+slot]=7;",True,(3,16)),
+            ("z[slot+4]=7;",False,(4,17)),
+            ("touch(z,n);",True,(3,16)),
+            ("touch(z[1..],n);",False,(4,17)),
+            ("put(z,n);",False,None),
+            ("touch(z,n%5);",True,(3,16)),
+            ("touch(z[1..],n%5);",False,(4,17)),
+            ("put(left,n%8);",True,(8,16)),
+            ("put(left,n%9);",False,(8,17)),
+            ("put(z[48..],4*(n&3));",True,(48,61)),
+            ("put(z,48+4*(n%4));",True,(48,61)),
+            ("put(other,(n%5)*3);",False,None),
+            ("z[n%4096]=7;",False,(0,4096)),
+            ("z[n%4097]=7;",False,None),
+            ("z[16*(n%257)]=7;",False,None),
+            ("z[2147483647*(n%2147483647)]=7;",False,None),
+            ("z[2147483647+n%2]=7;",False,None),
+        ]:
+            with self.subTest(store=store):
+                src = template.replace("STORE",store)
+                row = self.verify(src,"duplicate-hash",allowed,"possible-overlap")
+                facts = row["evidence"]
+                if bounds:
+                    self.assertEqual(facts["readBytes"],{"start":16,"end":48})
+                    self.assertEqual(facts["storeBounds"],{"start":bounds[0],"end":bounds[1]})
+                else:
+                    self.assertNotIn("storeBounds",facts)
+                if allowed:
+                    self.assertIn(store,edit(src.encode(),[row["fix"]]).decode())
+        for store in ["z[rem(n,7)]=7;", "z[n%slot]=7;", "z[n%-8]=7;",
+                      "z[change(z)%8]=7;", "z[n%8]=change(z) as! u8;",
+                      "z[change(z)*(n%3)]=7;", "z[(n%3)*slot]=7;",
+                      "z[n%8]=7;z[16]=7;", "z[n%8]=7;put(other,0);"]:
+            with self.subTest(store=store):
+                self.assertEqual(self.run_lint(template.replace("STORE",store),0,"--advice"),[])
 
     def test_hash_of_a_returned_window(self):
         src = """import std;
