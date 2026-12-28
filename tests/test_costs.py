@@ -883,6 +883,64 @@ fn main(){var a:u8[..32]=[];fill(a);print(a);}"""
                                      [{k: v for k, v in row.items() if k != "fix"}])
                     self.assertEqual(source[slice(*span(source.encode(), row["evidence"]["range"]))], "16")
 
+    def test_asserted_free_capacity(self):
+        for kind in ("..32", ".."):
+            # A runtime prefix is unknown. The successful assertion stays
+            # in place and the replacement must append to that prefix.
+            init = "[]" if kind=="..32" else "[..n]"
+            for cond, ops, room in [
+                ("a.cap-a.len>=16", "", 16),
+                ("16<=a.cap-a.len", "", 16),
+                ("a.len+16<=a.cap", "", 16),
+                ("a.cap>=16+a.len", "", 16),
+                ("a.cap-16>=a.len", "", 16),
+                ("a.len<=a.cap-16", "", 16),
+                ("a.cap-a.len>15", "", 16),
+                ("15<a.cap-a.len", "", 16),
+                ("16==a.cap-a.len", "", 16),
+                ("a.cap==a.len+16", "", 16),
+                ("a.len+17<=a.cap", "a.push(9);", 16),
+                ("a.len+18<=a.cap", "a.push(9);a.pop();", 18),
+                ("a.cap-a.len>=15", "a.pop();", 16),
+                ("a.cap-a.len>=19", r'a.append("é\n");', 16),
+                ("a.cap-a.len>=15", "", None),
+                ("a.cap-a.len>14", "", None),
+                ("a.cap-a.len<=16", "", None),
+                ("a.cap-a.len!=16", "", None),
+                ("a.cap-a.len>=16", "a.push(1);", None),
+                ("a.cap-a.len>=18", r'a.append("é\n");', None),
+                ("a.cap-b.len>=16", "", None),
+                ("b.cap-a.len>=16", "", None),
+                ("a.cap>=16", "", None),
+                ("a.cap>=a.len+n", "", None),
+                ("a.cap-a.len>=16||n==32", "", None),
+                ("a.cap-a.len>=16", "mutate(a);", None),
+                ("a.cap-a.len>=16", "a.push(more(a));", None),
+                ("a.cap-a.len>2147483647", "", None),
+            ]:
+                for rule,loop in [("bounded-fill","for i in 16{a.push(42);}"),
+                                  ("bounded-append","for x in data{a.push(x);}")]:
+                    with self.subTest(kind=kind,cond=cond,ops=ops,rule=rule):
+                        src = f"""fn more(z:u8[{kind}]&)->u8{{z.push(7);return 9;}}
+fn mutate(z:u8[{kind}]&){{z.push(3);}}
+fn run(data:u8[16],n:i64){{
+    var a:u8[{kind}]={init};var b:u8[..32]=[];
+    a.resize(n/2,1);
+    assert({cond});{ops}
+    {loop}print(a,b,data[0]);
+}}
+fn main(){{run([3;16],32);}}"""
+                        if room is None:
+                            self.assertEqual(self.run_lint(src,0),[])
+                            continue
+                        row = self.verify(src,rule,True)
+                        facts = row["evidence"]
+                        self.assertEqual(facts["spaceFor"],room)
+                        self.assertIn("asserted free capacity",facts["fact"])
+                        self.assertIn(f"assert({cond});{ops}",edit(src.encode(),[row["fix"]]).decode())
+                        self.assertEqual(row["fix"]["newText"],"a.resize(a.len + 16, 42);" if
+                                         rule=="bounded-fill" else "a.append(data);")
+
     def test_capacity_after_buffer_operations(self):
         # The input always has 16 bytes. Compare a fill with a bulk
         # append at exactly the same capacity and prefix length.

@@ -487,7 +487,9 @@ discarded elements. Replacing a short loop can add a branch and length arithmeti
 A single push must write an ordinary integer to a stable local buffer, a checked reference
 or a direct array field. A fill needs at least 16 iterations of a literal count. An append
 needs at least eight elements in a separate fixed array, declared locally or passed by value.
-The different cutoffs account for the setup cost of a resize on previously used storage.
+The cutoffs account for the setup cost of a resize on previously used storage
+and of a bulk copy. The `bounded-append/short-words` benchmark exercises a
+seven-element copy where replacing the loop has been slower.
 Neither operation may discard calls, casts, reference bindings, effects or early exits.
 Line breaks stay inside the replacement so later `src_line()` observations agree.
 Comments or line breaks inside a discarded header or method call prevent a fix.
@@ -523,6 +525,14 @@ established the bound, including any trap.
 - A successful `a.pop_n(k)` proves that `a.len + n` for `n <= k` fits the earlier
   live length and byte extent. The pinned lowering checks the count and rewinds the
   region without shrinking its allocation. A single discarded pop releases one slot.
+- On a limited array, a successful `assert(a.cap - a.len >= 16)` proves at
+  least 16 slots even for an unknown live prefix or a runtime limit. Accept
+  the equivalent `a.len + 16 <= a.cap` and `a.len <= a.cap - 16`, either
+  order, exact equality or a strict inequality with one fewer slot.
+  Both fields must be the same checked receiver's builtins. The extents
+  are Wasm32 sizes and the literal fits a nonnegative signed 32-bit count,
+  so this signed 64-bit arithmetic is exact. Keep the assertion, including
+  its failure path, and extend the array without replacing its prefix.
 
 Walk back at most 16 adjacent statements on the same checked receiver, within one
 block. Add slots released by pops and subtract literal pushes, fixed-array appends
@@ -535,7 +545,8 @@ a different receiver, branching or an unrecognized statement. A count is useful
 only if the independent ownership and runtime checks also pass.
 
 See [reserved.goose](tests/performance/reserved.goose),
-[headroom.goose](tests/performance/headroom.goose) and
+[headroom.goose](tests/performance/headroom.goose),
+[asserted.goose](tests/performance/asserted.goose) and
 [fields.goose](tests/performance/fields.goose). A nonempty fill uses
 `a.resize(a.len + n, value)`. A copy uses `a.append(input)`. Both publish the final
 length once. Neither can grow the allocation or expose a partial result. An unknown

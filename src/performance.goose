@@ -171,7 +171,8 @@ fn performance_checks(
                 n.token >= 0 &&
                 !p.sources[p.tokens[n.token].source].library &&
                 (perf_builtin(p, id, 24) &&
-                    perf_limited(p, perf_receiver(p, n.first)) ||
+                    (perf_limited(p, perf_receiver(p, n.first)) ||
+                        perf_dynamic_limit(p, perf_receiver(p, n.first))) ||
                     perf_builtin(p, id, 27) ||
                     perf_builtin(p, id, 26) ||
                     perf_builtin(p, id, 28) ||

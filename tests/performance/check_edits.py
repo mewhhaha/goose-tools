@@ -183,6 +183,12 @@ def check_runtime_controls(path):
     short = masked.replace(b"data[8..]", b"data[8..15]")
     assert short != masked
     check(path, "masked-bounds", short, 3, b"index")
+    # Enter the fill, then fail the capacity assertion before the
+    # second loop. Match output, trap text and the operation that fails.
+    guarded = COSTS.with_name("asserted.goose").read_bytes()
+    small = guarded.replace(b"[..38]", b"[..33]")
+    assert guarded != small
+    check(path, "asserted-capacity", small, 4, b"assert")
 
 
 def stale_hash(path, src, old, bad, label):

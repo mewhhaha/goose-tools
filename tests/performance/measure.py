@@ -475,6 +475,32 @@ def net_fill():
                         "s.pop_n(32);s.push(1);s.pop_n(33);"), old, new)
 
 
+def checked_space(copy):
+    """Vary the live prefix and read both sides of the bulk operation."""
+    old = "for x in data { a.push(x); }" if copy else "for i in 16 { a.push(5); }"
+    src = f"""
+fn add(a:u8[..]&,data:u8[16]){{
+    assert(a.cap-a.len>17);
+    a.append("az");
+    {old}
+}}
+fn main(){{
+    var t:u8[..]=[..20];
+    var data:u8[16]=[12;16];
+    var total=3;
+    for it in 262144{{
+        t.clear();
+        t.push((it%127) as! u8);
+        if it%2==1{{t.push(91);}}
+        data[it%16]=(it%97) as! u8;
+        add(t,data);
+        total+=t[0]+t[t.len-1]+t.len;
+    }}
+    print(total);
+}}"""
+    return src, old, "a.append(data);" if copy else "a.resize(a.len + 16, 5);"
+
+
 def partial_append():
     old = "for x in input { out.push(x); }"
     src = f"""
@@ -668,6 +694,27 @@ fn main() {
     "bounded-fill/spent": spent_fill(65),
     "bounded-fill/net-pops": net_fill(),
     "bounded-fill/spent-short": spent_fill(9),
+    "bounded-fill/asserted": checked_space(False),
+    "bounded-append/asserted": checked_space(True),
+    # A bulk copy of seven words here has been slower on Linux Wasm.
+    "bounded-append/short-words": ("""
+fn update(out:i64[..11]&,data:i64[7]){
+    assert(out.cap-out.len>=7);
+    for x in data{out.push(x);}
+}
+fn main(){
+    var t:i64[..11]=[];var data:i64[7]=[12;7];
+    var total=3;
+    for it in 262144{
+        t.clear();
+        t.push(it%127);
+        if it%2==1{t.push(91);}
+        data[it%7]=it%97;
+        update(t,data);
+        total+=t[0]+t[t.len-1]+t.len;
+    }
+    print(total);
+}""", "for x in data{out.push(x);}", "out.append(data);"),
     "bounded-append/partial": partial_append(),
     "bounded-append/indexed": ("""
 fn build(data:u16[17],round:i64)->i64{
@@ -1636,7 +1683,7 @@ CONTROLS = {
     "reuse-membership/early",
     "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",
     "shift-right/wide", "shift-left/offset-short", "bounded-truncate/single",
-    "remove-once/mixed", "bounded-fill/spent-short",
+    "remove-once/mixed", "bounded-fill/spent-short", "bounded-append/short-words",
 }
 
 

@@ -85,6 +85,82 @@ fn perf_reserved_loop(p: const Program&, d: Node) -> bool {
     return false;
 }
 
+// The direct backend checks builtin assert in both profiles. Keep it
+// in place. Reaching the loop proves its comparison succeeded. Only
+// use the limited array's own cap and len on the same checked place.
+// Both widen from Wasm32 into i64 before any arithmetic, so adding a
+// nonnegative signed-32 literal or subtracting len cannot overflow.
+fn perf_space_extent(
+    p: const Program&,
+    id: i64,
+    target: i64,
+    property: i64
+) -> bool {
+    return perf_builtin(p, id, property) &&
+        p.nodes[id].type_id == TYPE_I64 &&
+        perf_second(p, id) < 0 &&
+        perf_same_place(p, target, p.nodes[id].first);
+}
+
+fn perf_space_relation(
+    p: const Program&,
+    target: i64,
+    upper: i64,
+    lower: i64
+) -> i64 {
+    // upper >= lower. The three forms are cap-len >= N,
+    // cap >= len+N, and cap-N >= len.
+    let flags = F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC |
+        F_UNSIGNED | F_LINEAR_MOVE | F_FROM_END | F_TO_END;
+    let a = p.nodes[upper];
+    let b = p.nodes[lower];
+    if a.type_id != TYPE_I64 || b.type_id != TYPE_I64 { return -1; }
+    if a.kind == N_BINARY &&
+        a.integer == T_MINUS &&
+        (a.flags & flags) == (F_CHECKED | F_REACHABLE) &&
+        perf_space_extent(p, a.left, target, 22) {
+        if perf_space_extent(p, a.right, target, 21) {
+            return perf_small_count(p, lower);
+        }
+        if perf_space_extent(p, lower, target, 21) {
+            return perf_small_count(p, a.right);
+        }
+    }
+    if b.kind == N_BINARY &&
+        b.integer == T_PLUS &&
+        (b.flags & flags) == (F_CHECKED | F_REACHABLE) &&
+        perf_space_extent(p, upper, target, 22) {
+        if perf_space_extent(p, b.left, target, 21) {
+            return perf_small_count(p, b.right);
+        }
+        if perf_space_extent(p, b.right, target, 21) {
+            return perf_small_count(p, b.left);
+        }
+    }
+    return -1;
+}
+
+fn perf_asserted_room(p: const Program&, call: i64, target: i64) -> i64 {
+    if perf_second(p, call) >= 0 { return -1; }
+    let test = p.nodes[p.nodes[call].first];
+    if test.kind != N_BINARY ||
+        test.type_id != TYPE_BOOL ||
+        test.left < 0 ||
+        test.right < 0 ||
+        (test.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_SYNTHETIC | F_UNSIGNED)) !=
+        (F_CHECKED | F_REACHABLE) { return -1; }
+    let op = test.integer;
+    var bound = -1;
+    if op == T_GT || op == T_GTEQ || op == T_EQ {
+        bound = perf_space_relation(p, target, test.left, test.right);
+    }
+    if op == T_LT || op == T_LTEQ || op == T_EQ && bound < 0 {
+        bound = perf_space_relation(p, target, test.right, test.left);
+    }
+    if bound >= 0 && (op == T_LT || op == T_GT) { bound++; }
+    return bound;
+}
+
 fn perf_room(
     p: const Program&,
     step: PerfStep,
@@ -173,6 +249,23 @@ fn perf_room(
             }
             else if limited { "empty limited array" } else {
                 "empty array with reserved capacity"
+            };
+            return e;
+        }
+        if (limited || reserved) && used < 0 && perf_builtin(p, at, 3) {
+            let free = perf_asserted_room(p, at, target);
+            let room = free - spent;
+            if free < 0 ||
+                free > 2147483647 ||
+                room < count ||
+                room > 2147483647 ||
+                limited &&
+                (free > t.count || room > t.count) { return none; }
+            e.room = room;
+            // This establishes free slots, never an empty prefix.
+            e.extend = true;
+            e.fact = if i == 0 { "asserted free capacity" } else {
+                "asserted free capacity after checked length changes"
             };
             return e;
         }
