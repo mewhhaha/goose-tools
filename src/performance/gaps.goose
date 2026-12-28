@@ -88,32 +88,12 @@ fn perf_static_axis(p: const Program&, x: const PerfContext&, symbol: i64) -> bo
         perf_endpoint(p, range.right) >= 0;
 }
 
-// The continuous envelope intersects the read. Test the actual possible
-// offsets of a single checked byte store. Neither endpoint can be inside
-// the read, since zero and the maximum displacement both have to be safe.
-fn perf_misses_window(
-    p: const Program&,
-    dst: PerfRegion,
-    start: i64,
-    width: i64,
-    e: PerfEvidence&
-) -> bool {
-    if dst.axis != -1 ||
-        dst.displacement < 0 ||
-        dst.low != dst.offset ||
-        width <= 0 ||
-        start <= dst.low ||
-        start + width > dst.high { return false; }
-    let offsets = perf_index_offsets(p, dst.displacement);
-    if offsets.upper < 0 ||
-        offsets.upper > PERF_SPREAD_LIMIT ||
-        offsets.upper != dst.high - dst.low ||
-        offsets.stride <= 0 { return false; }
-
-    // Only k in this inclusive range could put low + stride*k inside
-    // the half-open read window. Both divisions have nonnegative inputs.
-    let first = (start - dst.low + offsets.stride - 1) / offsets.stride;
-    var last = (start + width - 1 - dst.low) / offsets.stride;
+// Can a single nonnegative term land in [lo, hi)? Clip before
+// dividing so negative endpoints never change the rounding rule.
+fn perf_term_hits(offsets: PerfOffsets, lo: i64, hi: i64) -> bool {
+    if lo > offsets.upper || hi <= 0 { return false; }
+    let first = (max(0, lo) + offsets.stride - 1) / offsets.stride;
+    var last = min(offsets.upper, hi - 1) / offsets.stride;
     if offsets.mask >= 0 {
         // Find the greatest submask <= last. At its highest forbidden
         // set bit every submask with that prefix must choose zero.
@@ -129,9 +109,69 @@ fn perf_misses_window(
             bit /= 2;
         }
     }
-    if last >= first { return false; }
-    e.store_stride = offsets.stride;
-    e.store_mask = offsets.mask;
+    return last >= first;
+}
+
+// Is the entire half-open read window unreachable by the sum of two
+// terms? Enumerate one axis, testing the other against the translated
+// window. Treat both as independent even if they read the very same
+// index. Any correlation can only remove pairs from this product.
+fn perf_terms_miss(
+    left: PerfOffsets,
+    right: PerfOffsets,
+    lo: i64,
+    hi: i64,
+    fuel: i64&
+) -> bool {
+    let smaller = left.upper / left.stride <= right.upper / right.stride;
+    let a = if smaller { left } else { right };
+    let b = if smaller { right } else { left };
+    var i = a.upper / a.stride;
+    while fuel > 0 {
+        fuel--;
+        let delta = a.stride * i;
+        if perf_term_hits(b, lo - delta, hi - delta) { return false; }
+        if i == 0 { return true; }
+        // (i - 1) & mask is the next smaller submask. It clears
+        // the lowest set bit and sets all allowed bits below it.
+        i = if a.mask < 0 { i - 1 } else { (i - 1) & a.mask };
+    }
+    return false;
+}
+
+// The continuous envelope intersects the read. Both extremes of
+// the independent product must be outside it. Require the terms to
+// account for every byte of variation before refining that envelope.
+fn perf_misses_window(
+    p: const Program&,
+    dst: PerfRegion,
+    start: i64,
+    width: i64,
+    e: PerfEvidence&,
+    fuel: i64&
+) -> bool {
+    if dst.axis != -1 ||
+        dst.displacement < 0 ||
+        dst.low != dst.offset ||
+        width <= 0 ||
+        start <= dst.low ||
+        start + width > dst.high { return false; }
+    let a = perf_index_offsets(p, dst.displacement);
+    let extent = dst.high - dst.low;
+    let lo = start - dst.low;
+    let hi = lo + width;
+    if a.upper <= 0 || a.stride <= 0 || extent > PERF_SPREAD_LIMIT { return false; }
+    if dst.other_displacement < 0 {
+        if a.upper != extent || perf_term_hits(a, lo, hi) { return false; }
+    } else {
+        let b = perf_index_offsets(p, dst.other_displacement);
+        if b.upper <= 0 ||
+            b.stride <= 0 ||
+            a.upper + b.upper != extent ||
+            !perf_terms_miss(a, b, lo, hi, fuel) { return false; }
+    }
+    e.store_term = dst.displacement;
+    e.store_other = dst.other_displacement;
     return true;
 }
 
@@ -151,8 +191,8 @@ fn perf_gap_clear(
     let target = p.nodes[site].left;
     // A later failure must never inherit an earlier store's bounds.
     e.read_start = -1;
-    e.store_stride = -1;
-    e.store_mask = -1;
+    e.store_term = -1;
+    e.store_other = -1;
     let dst = perf_region(p, x, path, target, fuel, hash_store);
     if dst.root < 0 ||
         x.changed[dst.root] ||
@@ -187,7 +227,7 @@ fn perf_gap_clear(
                     }
                 }
                 if conflict &&
-                    (!hash_store || !perf_misses_window(p, dst, src.offset, width, e)) {
+                    (!hash_store || !perf_misses_window(p, dst, src.offset, width, e, fuel)) {
                     return false;
                 }
             }

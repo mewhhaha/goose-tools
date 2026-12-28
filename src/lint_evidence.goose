@@ -4,6 +4,7 @@ import fmt;
 import lsp.text;
 import lsp.lookup;
 import performance.evidence;
+import performance.views;
 
 fn lint_support(p: const Program&, row: LintRow) -> i64 {
     let e = row.evidence;
@@ -54,6 +55,23 @@ fn lint_veto_location(
     }
 }
 
+fn lint_store_term(out: u8[>..]&, t: PerfOffsets, machine: bool, name: const u8[:]) {
+    let limit = t.upper / t.stride;
+    if machine {
+        format(out, "{\"stride\":", t.stride, ",\"maxIndex\":", limit);
+        if t.mask >= 0 {
+            format(out, ",\"mask\":", t.mask);
+        }
+        out.push('}');
+    } else {
+        format(out, " + ", t.stride, " * ", name, " (0..", limit, " inclusive");
+        if t.mask >= 0 {
+            format(out, ", ", name, " & ", t.mask, " == ", name);
+        }
+        out.push(')');
+    }
+}
+
 fn lint_json_facts(
     p: const Program&,
     row: LintRow,
@@ -98,10 +116,19 @@ fn lint_json_facts(
     if e.read_start >= 0 {
         format(out, ",\"readBytes\":{\"start\":", e.read_start, ",\"end\":", e.read_end, "}");
         format(out, ",\"storeBounds\":{\"start\":", e.store_start, ",\"end\":", e.store_end, "}");
-        if e.store_stride > 0 {
-            format(out, ",\"storeStride\":", e.store_stride);
-            if e.store_mask >= 0 {
-                format(out, ",\"storeMask\":", e.store_mask);
+        if e.store_term >= 0 {
+            let term = perf_index_offsets(p, e.store_term);
+            if e.store_other < 0 {
+                format(out, ",\"storeStride\":", term.stride);
+                if term.mask >= 0 {
+                    format(out, ",\"storeMask\":", term.mask);
+                }
+            } else {
+                out.append(",\"storeTerms\":[");
+                lint_store_term(out, term, true, "");
+                out.push(',');
+                lint_store_term(out, perf_index_offsets(p, e.store_other), true, "");
+                out.push(']');
             }
         }
         if e.back_edge {
@@ -220,10 +247,17 @@ fn lint_evidence(
         if e.read_start >= 0 {
             format(out, ", reads bytes [", e.read_start, ", ", e.read_end, ")");
             format(out, ", store within [", e.store_start, ", ", e.store_end, ")");
-            if e.store_stride > 0 {
-                format(out, " at ", e.store_start, " + ", e.store_stride, " * k");
-                if e.store_mask >= 0 {
-                    format(out, " where k & ", e.store_mask, " == k");
+            if e.store_term >= 0 {
+                let term = perf_index_offsets(p, e.store_term);
+                format(out, " at ", e.store_start);
+                if e.store_other < 0 {
+                    format(out, " + ", term.stride, " * k");
+                    if term.mask >= 0 {
+                        format(out, " where k & ", term.mask, " == k");
+                    }
+                } else {
+                    lint_store_term(out, term, false, "i");
+                    lint_store_term(out, perf_index_offsets(p, e.store_other), false, "j");
                 }
             }
         }

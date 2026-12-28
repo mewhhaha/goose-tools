@@ -67,6 +67,9 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   offsets cannot, `storeStride` gives the step. Possible positions are
   `storeBounds.start + storeStride * k` within the bounds. When `storeMask`
   is present, only values with `(k & storeMask) == k` are possible.
+  For two varying terms, `storeTerms` gives each term's `stride`, inclusive
+  `maxIndex` and optional `mask`. Start at `storeBounds.start` and add both
+  products. A term with a mask can only use indices that are submasks.
   For an inline field,
   count from the outermost field unless the two fields have different bases. In
   that case both bounds are relative to the containing record. A range of possible writes
@@ -237,7 +240,24 @@ for performance results without unrelated compiler warnings.
    `7 + 8 * (i & 9)` can reach bytes 7, 15, 71 and 79. None of those
    are in `[16,48)`. Changing the mask to 11 admits bytes 23 and 31.
    This refinement applies only to intervening byte stores for a repeated
-   hash. A second varying displacement forces the full interval test.
+   hash.
+
+   For a row and a lane, test their **sum** against the read interval.
+   In [tiled_store.goose](tests/performance/tiled_store.goose), an offset
+   `5 + 43 * (row % 3) + (lane & 7)` can reach bytes 5–12, 48–55 or 91–98.
+   The hashed bytes are 16–47. Changing 43 to 42 admits byte 47. Two
+   terms can each miss the input alone yet hit it together. For example,
+   `(row & 72) + (lane & 72)` reaches byte 16 when both indices are 8.
+
+   Enumerate one term, subtracting its displacement from both ends of
+   the window before testing the other. Treat the two operands as
+   independent even when they read the same variable. This includes
+   every possible address and can also include unreachable ones.
+   The same check applies when one term selects a subslice and the
+   other indexes it in a helper. Require a combined spread of at most
+   4095 bytes for this refinement. Charge each step to the existing
+   analysis budget. With a third variable term, use only the enclosing
+   interval. A possible hit or an exhausted budget prevents reuse.
    Retain each subscript and bounds trap. For example, `3 + 3 * (i % 5)`
    can reach byte 15. With 4 as the base, `i = -1` writes to 16. See
    [strided_store.goose](tests/performance/strided_store.goose).

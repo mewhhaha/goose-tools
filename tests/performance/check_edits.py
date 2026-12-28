@@ -188,6 +188,13 @@ def check_runtime_controls(path):
     short = strided.replace(b"data[0..16]", b"data[0..15]")
     assert short != strided
     check(path, "strided-bounds", short, 3, b"index")
+    tiled = COSTS.with_name("tiled_store.goose").read_bytes()
+    stale_hash(path, tiled, b"let f = hash(key);", b"let f = e;", "tiled-overlap")
+    # Reach the helper once, then pass an empty row. The store must
+    # retain its own bounds check and all preceding output.
+    short = tiled.replace(b"data[2 + 64 * (row & 3)..]", b"data[2 + 64 * (row & 3)..194]")
+    assert short != tiled
+    check(path, "tiled-bounds", short, 3, b"index")
     sparse = COSTS.with_name("sparse_store.goose").read_bytes()
     stale_hash(path, sparse, b"let f = hash(key);", b"let f = e;", "sparse-overlap")
     short = sparse.replace(b"data[7..]", b"data[7..79]")

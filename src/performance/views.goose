@@ -260,6 +260,33 @@ fn perf_index_offsets(p: const Program&, id: i64) -> PerfOffsets {
     return PerfOffsets { upper: limit * stride, stride: stride, mask: limit };
 }
 
+// A row and a lane can each be bounded independently. Allow one
+// nonnegative constant before or between them in the same expression.
+// A trailing constant is peeled by the ordinary index walk. Nothing
+// except checked literal arithmetic may surround the two terms.
+fn perf_index_pair(p: const Program&, id: i64) -> bool {
+    if id < 0 { return false; }
+    let n = p.nodes[id];
+    let mask = F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_FROM_END |
+        F_TO_END | F_LINEAR_MOVE | F_REFERENCE | F_UNSIGNED;
+    if n.kind != N_BINARY ||
+        n.integer != T_PLUS ||
+        n.type_id != TYPE_I64 ||
+        n.left < 0 ||
+        n.right < 0 ||
+        (n.flags & mask) != F_CHECKED ||
+        perf_index_offsets(p, n.right).upper < 0 { return false; }
+    let left = p.nodes[n.left];
+    if left.kind != N_BINARY || left.integer != T_PLUS {
+        return perf_index_offsets(p, n.left).upper >= 0;
+    }
+    if left.type_id != TYPE_I64 || (left.flags & mask) != F_CHECKED { return false; }
+    return perf_endpoint(p, left.left) >= 0 &&
+        perf_index_offsets(p, left.right).upper >= 0 ||
+        perf_endpoint(p, left.right) >= 0 &&
+        perf_index_offsets(p, left.left).upper >= 0;
+}
+
 // Only an inert index can enter the gap. Resolution below must still
 // prove its complete interval without relying on current caller values.
 fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
@@ -275,7 +302,7 @@ fn perf_plain_index(p: const Program&, id: i64, helper: bool = false) -> bool {
         else if perf_endpoint(p, n.left) >= 0 { name = n.right; }
     }
     if name < 0 { return false; }
-    if perf_index_offsets(p, name).upper >= 0 { return true; }
+    if perf_index_offsets(p, name).upper >= 0 || perf_index_pair(p, name) { return true; }
     let v = p.nodes[name];
     return v.kind == N_NAME &&
         v.type_id == TYPE_I64 &&

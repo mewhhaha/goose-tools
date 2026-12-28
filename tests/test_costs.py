@@ -2840,6 +2840,92 @@ fn main(){var data:u8[4200]=[2;4200];visit(data,data[16..],-1);visit(data,data,0
         for k in ("storeBounds","storeStride","storeMask"):
             self.assertNotIn(k,e)
 
+    def test_hash_store_tiled_intersection(self):
+        src="""import std;
+fn put(s:u8[:],idx:i64){s[idx]=9;}
+fn store(s:u8[:],r:i64,c:i64){s[ROW+COL]=9;}
+fn visit(z:u8[:],peer:u8[:],r:i64,c:i64){
+ let key:const u8[:]=z[16..48];
+ let row=z[5+ROW..];let ix=ROW+COL+5;
+ let a=hash(key);STORE let b=hash(key);print(a,b,z);
+}
+fn main(){
+ var data:u8[4200]=[4;4200];var other:u8[4200]=[2;4200];
+ visit(data,data,-1,8);visit(data,other,8,7);
+}"""
+        def term(op,k,stride,name):
+            vals=range(k) if op=="%" else [i for i in range(k+1) if i&k==i]
+            info={"stride":stride,"maxIndex":max(vals)}
+            if op=="&":
+                info["mask"]=k
+            expr=f"({name}{op}{k})"
+            return (expr if stride==1 else f"{stride}*{expr}"),[stride*v for v in vals],info
+
+        for first,second in [
+            (("%",3,43),("&",7,1)),   # 5..12 then 48..55
+            (("%",3,42),("&",7,1)),   # 47 is inside
+            (("&",3,64),("%",11,1)),  # includes 15
+            (("&",3,64),("%",12,1)),  # includes 16
+            (("&",72,1),("&",72,1)),  # individually safe but not together
+            (("&",160,3),("&",9,1)),
+            (("&",65,2),("%",5,2)),
+            (("%",4,84),("%",3,32)),
+            (("%",2,2032),("&",2063,1)),
+        ]:
+            left,x,p=term(*first,"r")
+            right,y,q=term(*second,"c")
+            # Deliberately independent, including if the two names
+            # happen to have identical runtime values.
+            offsets=[5+i+j for i in x for j in y]
+            allowed=not any(16<=at<48 for at in offsets)
+            base=src.replace("ROW",left).replace("COL",right)
+            for store in [f"z[5+{left}+{right}]=9;",f"z[{left}+5+{right}]=9;",
+                          f"z[5+({right}+{left})]=9;",f"row[{right}]=9;",
+                          f"put(row,{right});","z[ix]=9;","store(z[5..],r,c);"]:
+                with self.subTest(first=first,second=second,store=store):
+                    code=base.replace("STORE",store)
+                    row=self.verify(code,"duplicate-hash",allowed,"possible-overlap")
+                    e=row["evidence"]
+                    self.assertEqual(e["readBytes"],{"start":16,"end":48})
+                    self.assertEqual(e["storeBounds"],{"start":5,"end":max(offsets)+1})
+                    self.assertNotIn("storeStride",e)
+                    self.assertNotIn("storeMask",e)
+                    if allowed:
+                        self.assertCountEqual(e["storeTerms"],[p,q])
+                        self.assertEqual(row["fix"]["newText"],"a")
+                        self.assertIn(store,edit(code.encode(),[row["fix"]]).decode())
+                    else:
+                        self.assertNotIn("storeTerms",e)
+
+    def test_hash_store_tiled_barriers(self):
+        base="""import std;
+fn read(z:u8[:],peer:u8[:],r:i64,c:i64){
+ let key:const u8[:]=z[16..48];let tile=z[(r&128)..];
+ let a=hash(key);STORE let b=hash(key);print(a,b,z);
+}
+fn main(){var x:u8[8192]=[0;8192];var y:u8[8192]=[1;8192];read(x,y,0,1);}"""
+        safe="z[43*(r%3)+(c&7)+5]=9;"
+        for store in [
+            "peer[43*(r%3)+(c&7)+5]=9;",    # formal pair
+            "z[(r&2048)+(c&2048)]=9;",       # combined spread exceeds the budget
+            "tile[(r&256)+(c&512)]=9;",      # three terms
+            "z[(r&72)+(r&72)]=9;",           # equal operands can reach 16
+            safe+"z[47]=9;", "z[16]=9;"+safe,
+        ]:
+            with self.subTest(store=store):
+                e=self.verify(base.replace("STORE",store),"duplicate-hash",False)["evidence"]
+                self.assertNotIn("storeTerms",e)
+        two=self.verify(base.replace("STORE",safe+"z[15]=9;"),"duplicate-hash",True)
+        self.assertEqual(two["evidence"]["disjointStores"],2)
+        for key in ("storeBounds","storeTerms","storeStride","storeMask"):
+            self.assertNotIn(key,two["evidence"])
+        # Preserve evaluation and stop on unbounded or effectful expressions.
+        for term in ("c", "(c%r)", "((c&7)*r)", "(side()&7)", "((c&7)-1)"):
+            code="fn side()->i64{print(1);return 3;}"
+            code=base.replace("fn read",code+"fn read").replace("STORE",safe.replace("(c&7)",term))
+            with self.subTest(term=term):
+                self.assertEqual(self.run_lint(code,0),[])
+
     def test_hash_of_a_returned_window(self):
         src = """import std;
 fn take(z:const u8[:],lo:i64,hi:i64)->const u8[:]{return z[lo..hi];}

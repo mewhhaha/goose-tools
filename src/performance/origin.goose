@@ -39,15 +39,36 @@ struct PerfRegion {
     // disjointness or an exact byte offset.
     spread: i64 = 0,
     scattered_at: i64 = -1,
-    // At most one varying subscript for exact hash-store separation.
-    // Other address and cost queries never consult this node.
+    // Up to two bounded terms for exact hash-store separation.
+    // A third term leaves only the continuous envelope. Other
+    // address and cost queries never consult either node.
     displacement: i64 = -1,
+    other_displacement: i64 = -1,
 }
 
 let PERF_SPREAD_LIMIT: i64 = 4095;
 
 fn perf_base_parameter(p: const Program&, r: PerfRegion) -> bool {
     return r.root >= 0 && (p.symbols[r.root].flags & S_PARAMETER) != 0;
+}
+
+// Remember the checked node behind each nonzero displacement. The
+// order of collection can differ from the source order across slices.
+fn perf_add_displacement(p: const Program&, id: i64, r: PerfRegion&) -> bool {
+    let upper = perf_index_offsets(p, id).upper;
+    if upper < 0 || upper > PERF_SPREAD_LIMIT || upper > 2147483647 - r.high {
+        return false;
+    }
+    if upper == 0 { return true; }
+    if r.low == r.high { r.displacement = id; }
+    else if r.displacement >= 0 && r.other_displacement < 0 {
+        r.other_displacement = id;
+    } else {
+        r.displacement = -1;
+        r.other_displacement = -1;
+    }
+    r.high += upper;
+    return true;
 }
 
 fn perf_byte_index(
@@ -69,6 +90,11 @@ fn perf_byte_index(
             (n.flags & (F_LINEAR_MOVE | F_DISPATCH | F_FROM_END | F_SYNTHETIC | F_UNSIGNED)) != 0 {
             return false;
         }
+        if bound_store && region.axis == -1 && perf_index_pair(p, cursor) {
+            if !perf_add_displacement(p, n.right, region) { return false; }
+            cursor = n.left;
+            continue;
+        }
         if n.kind == N_INTEGER || n.kind == N_BINARY && n.integer == T_PLUS && n.right >= 0 {
             let first = bound_store && n.kind == N_BINARY && perf_endpoint(p, n.left) >= 0;
             let k = if n.kind == N_INTEGER { n }
@@ -84,22 +110,14 @@ fn perf_byte_index(
             continue;
         }
         // For the intervening store of a repeated hash, keep the full
-        // interval and the checked node behind a single varying offset.
+        // interval and the checked nodes behind varying offsets.
         // Its low end is zero even for negative inputs. Cost callers
         // still see an opaque displacement and cannot use it as an address.
         if bound_store &&
             region.axis == -1 &&
             n.kind == N_BINARY &&
             (n.integer == T_BITAND || n.integer == T_MOD || n.integer == T_MUL) {
-            let upper = perf_index_offsets(p, cursor).upper;
-            if upper < 0 || upper > PERF_SPREAD_LIMIT || upper > 2147483647 - region.high {
-                return false;
-            }
-            if upper > 0 {
-                region.displacement = if region.low == region.high { cursor } else { -1 };
-            }
-            region.high += upper;
-            return true;
+            return perf_add_displacement(p, cursor, region);
         }
         // A successful subscript is nonnegative. For a literal
         // mask or positive modulus, bound its maximum contribution
