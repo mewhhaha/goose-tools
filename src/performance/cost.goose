@@ -927,6 +927,9 @@ fn perf_cost(
     if (e.disjoint > 0 || e.extremum) && !perf_pair_width(p, x, row) { return false; }
     if e.also >= 0 && !perf_pair_cost(p, scopes, x, row) { return false; }
     if e.disjoint > 0 { return true; }
+    if rule == "duplicate-boundary" {
+        return perf_boundary_cost(p, x, row);
+    }
     if rule == "repeat-trim" {
         return perf_trim_cost(p, x, row);
     }

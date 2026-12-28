@@ -825,6 +825,36 @@ fn main() {
     "reuse-membership/early": early_match(),
     "reuse-byte-test/early": early_exit(True),
     "reuse-suffix/too-long": early_exit(False),
+    "duplicate-boundary/literals": ("""
+import std;
+fn widen(value:u8)->i64{return value;}
+fn run(s:const u8[:],t:const u8[:],q:u8)->i64{
+    let a=starts_with(s,t);
+    let b=starts_with(s,t);
+    return (if a { 1 } else { 0 }) + (if b { 3 } else { 0 });
+}
+fn main(){
+    var s:u8[>..]=[];s.resize(1,0);
+    var t:u8[>..]=[];t.resize(1,0);
+    var total=3;
+    for it in 1048576{
+        total+=run("a","a",96);
+    }
+    print(total);
+}
+""", "let b=starts_with(s,t);", "let b=a;"),
+    "duplicate-boundary/too-long": ("""
+import std;
+fn run(s:const u8[:],t:const u8[:])->i64{
+    let prev=ends_with(s,t);let next=ends_with(s,t);
+    return (if prev{1}else{0})+(if next{3}else{0});
+}
+fn main(){
+    var total=3;
+    for it in 493447{total+=run("aaaaaaaaaaaaaaaa","aaaaaaaaaaaaaaaaa");}
+    print(total);
+}
+""", "let next=ends_with(s,t);", "let next=prev;"),
     "duplicate-boundary": query("starts_with(s,t)", "starts_with(s,t)", BOTH, "a"),
     "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
     "duplicate-scan/early-store": scan_around_store(True),
@@ -1811,6 +1841,7 @@ fn main() {
 # Keep measured counterexamples in the same runner. These alternatives
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
+    "duplicate-boundary/literals", "duplicate-boundary/too-long",
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/index", "resize-zero/expression",

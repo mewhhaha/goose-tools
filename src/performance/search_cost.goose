@@ -244,6 +244,7 @@ struct PerfSearch {
     starts: i64 = 0,
     limiting_call: i64 = -1,
     boundary: bool = false,
+    duplicate: bool = false,
     repeated: bool = false,
     repeated_at: i64 = -1,
     minimum: i64 = 9223372036854775807,
@@ -251,6 +252,29 @@ struct PerfSearch {
     gap: i64 = 9223372036854775807,
     paths: i64 = 0,
     audit: PerfAudit = PerfAudit { reason: "needle-size" },
+}
+
+// A caller that supplies constants may execute only once, while a
+// separate call on changing storage is in a loop. Check the precise
+// sequence of calls for this argument pair, including wrappers and
+// loops above the frame that supplied the inputs.
+fn perf_repeated_pair(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    site: i64,
+    result: PerfSearch&
+) -> bool {
+    var check = PerfAudit { fuel: result.audit.fuel };
+    let depth = path.calls.len - path.count;
+    let repeated = !perf_outside_loops(p, x, path, site, depth, check);
+    if repeated {
+        result.repeated_at = if check.blocker >= 0 { check.blocker } else {
+            result.audit.blocker
+        };
+    }
+    result.audit.fuel = check.fuel;
+    return repeated;
 }
 
 recursive fn perf_fits_on(
@@ -295,6 +319,25 @@ recursive fn perf_fits_on(
     if path.count > 0 {
         result.audit.blocker = p.nodes[path.calls[0]].token;
     }
+    // Identical starts_with or ends_with calls can still cost more
+    // after reuse on a repeated pair of literals, even when the Wasm
+    // executes fewer loads. Empty or oversized needles can avoid byte
+    // comparisons entirely. Do not mix straight and repeated paths.
+    if result.duplicate {
+        let constants = left.root < 0 && right.root < 0;
+        let fits = s.span.high >= s.span.low &&
+            t.span.high >= t.span.low &&
+            t.span.low > 0 &&
+            t.span.high <= s.span.low;
+        if (constants || !fits) && perf_repeated_pair(p, x, path, site, result) {
+            result.audit.reason = if constants { "repeated-input" } else { "needle-size" };
+            result.audit.blocker = result.repeated_at;
+            return false;
+        }
+        result.audit.blocker = -1;
+        result.paths++;
+        return result.audit.fuel > 0;
+    }
     if s.span.high < s.span.low ||
         t.span.high < t.span.low ||
         t.span.low <= 0 ||
@@ -325,15 +368,7 @@ recursive fn perf_fits_on(
         // inside a loop, making a cheap boundary test wait on the index
         // took longer even when it removed calls and byte loads.
         if result.boundary && !result.repeated && left.root < 0 && right.root < 0 {
-            var check = PerfAudit { fuel: result.audit.fuel };
-            let depth = path.calls.len - path.count;
-            if !perf_outside_loops(p, x, path, site, depth, check) {
-                result.repeated = true;
-                result.repeated_at = if check.blocker >= 0 { check.blocker } else {
-                    result.audit.blocker
-                };
-            }
-            result.audit.fuel = check.fuel;
+            result.repeated = perf_repeated_pair(p, x, path, site, result);
         }
         if work > result.starts {
             result.starts = work;
@@ -389,6 +424,30 @@ fn perf_byte_cost(
     }
     row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
     row.detail = "No recommendation. A search that stops on an early hit can be cheaper. Four nonmatching initial bytes could not be established on every path.";
+    return false;
+}
+
+fn perf_boundary_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+    let site = row.evidence.query;
+    var check = PerfAudit {};
+    if perf_outside_loops(p, x, PerfPath {}, site, 12, check) { return true; }
+    var result = PerfSearch { boundary: true, duplicate: true };
+    if check.fuel > 0 &&
+        perf_fits_on(p, x, PerfPath {}, site, false, result) &&
+        result.paths > 0 {
+        row.evidence.paths = result.paths;
+        return true;
+    }
+    let reason = if check.fuel <= 0 || result.audit.fuel <= 0 { "analysis-limit" } else {
+        result.audit.reason
+    };
+    row.evidence.skipped = reason;
+    row.evidence.blocker = result.audit.blocker;
+    row.detail = if reason == "repeated-input" {
+        "No edit. Reusing the first boundary test has cost time inside loops on two literals. The analysis could not exclude that case on every path."
+    } else {
+        "No edit. A repeated boundary test can exit without comparing any bytes. A nonempty fit was not established on every repeated path."
+    };
     return false;
 }
 

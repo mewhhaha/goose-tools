@@ -3449,6 +3449,51 @@ fn pass(x:i64)->i64{return x;}
                         where = row["evidence"]["blocker"]["range"]
                         self.assertIn(src[slice(*span(src.encode(),where))],("%","%="))
 
+    def test_duplicate_boundary_caller_pairs(self):
+        for op in ("starts_with","ends_with"):
+            for calls,reason in (
+                ('total+=relay("x","xyz");',""),
+                ('for i in 32{total+=relay("x","xyz");}',"repeated-input"),
+                ('for i in 32{total+=relay(y,x);}',""),
+                ('for i in 32{total+=relay(y,"xyz");}',"needle-size"),
+                ('for i in 32{total+=relay(x,y);}',"needle-size"),
+                ('for i in 32{total+=relay("",x);}',"needle-size"),
+                ('for i in 32{total+=relay("x",x);}',""),
+                ('for i in 32{total+=relay(y,"abcdefgh");}',""),
+                ('total+=relay("x","xyz");for i in 32{total+=relay(y,x);}',""),
+                ('total+=relay(y,x);for i in 32{total+=relay("x","xyz");}',"repeated-input"),
+                ('for i in 32{total+=relay(y,x);if false{total+=relay("x","xyz");}}',""),
+                ('for i in 32{total+=fixed();}',"repeated-input"),
+                ('total+=nested("x","xyz");',"repeated-input"),
+                ('total+=nested(y,x);',""),
+            ):
+                with self.subTest(op=op,calls=calls):
+                    # Only include the helpers in use. Uncalled functions can
+                    # themselves have unknown callers.
+                    extra=""
+                    if "fixed" in calls:
+                        extra='fn fixed()->i64{return relay("x","xyz");}'
+                    if "nested" in calls:
+                        extra=('fn nested(t:const u8[:],s:const u8[:])->i64{'
+                               'var n=0;for i in 32{n+=relay(t,s);}return n;}')
+                    src=f"""import std;
+fn pair(s:const u8[:],t:const u8[:])->i64{{
+    let a={op}(s,t);let b={op}(s,t);
+    return (if a{{1}}else{{0}})+(if b{{3}}else{{0}});
+}}
+fn relay(t:const u8[:],s:const u8[:])->i64{{return pair(s,t);}}
+{extra}
+fn main(){{
+    var x:u8[>..]=[];x.resize(8,97);var y:u8[>..]=[];y.resize(4,97);
+    var total=3;{calls}print(total);
+}}"""
+                    row=self.verify(src,"duplicate-boundary",not reason,reason)
+                    if reason:
+                        block=row["evidence"]["blocker"]["range"]
+                        self.assertEqual(src[slice(*span(src.encode(),block))],"for")
+                    elif "for" in calls:
+                        self.assertEqual(row["evidence"]["checkedPaths"],1+int(calls.startswith("total")))
+
     def test_controlled_return(self):
         for use, reason in [
             ("print(read(b,3));", ""),
