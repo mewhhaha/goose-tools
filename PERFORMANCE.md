@@ -254,8 +254,19 @@ for performance results without unrelated compiler warnings.
    writes bytes 1 and 38, just outside the read interval `[6, 38)`. Replacing
    the second argument with `other` defeats the proof even if one caller passes
    separate storage. A conflicting store points to the call site. A callback,
-   generic instance, default argument, nested call, branch or defer in a helper
-   stops the match. The call stays in place even if an index might trap.
+   generic instance, default argument, branch or defer in a helper stops the match.
+   The call stays in place even if an index might trap.
+
+   For a repeated hash, follow up to four calls including the leaf writer.
+   Each wrapper must consist of exactly one call. Check every argument even
+   if a later call never uses it. Track actual positions through permutations,
+   literal subviews and scalar parameters. `storeCalls` counts all checked frames.
+   In [forward_store.goose](tests/performance/forward_store.goose), the three
+   calls add 3, 2 and 3 to the base. With `index & 7` the write stays in
+   `[8,16)`, just before the read at `[16,48)`. Change 3 to 4 at the first
+   call and a write at 16 becomes possible. Reusing the earlier hash when
+   `index == -1` then changes the printed value. Other query pairs still
+   require a direct writer. No prediction of inlining is needed.
    Distinct descriptor fields alone do not prove separate backing arrays.
    No operation moves across a branch or out of a loop.
 4. **Related queries.** `position` returns -1 exactly on a miss. `find` returns zero on an empty

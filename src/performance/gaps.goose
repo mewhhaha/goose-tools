@@ -197,9 +197,8 @@ fn perf_gap_clear(
     return fuel > 0;
 }
 
-// Use only the immediate, fully inspected call in this statement
-// list. Stop at this caller's parameters, even when today's callers
-// of the enclosing function would resolve them to distinct objects.
+// Descend from this statement to each store. Never look outwards to
+// infer that the enclosing function's parameters cannot alias.
 fn perf_gap_stores(
     p: const Program&,
     x: const PerfContext&,
@@ -207,14 +206,16 @@ fn perf_gap_stores(
     site: i64,
     hash_store: bool,
     e: PerfEvidence&,
+    calls: i64&,
     fuel: i64&
 ) -> i64 {
     if perf_plain_store(p, site) {
         return if perf_gap_clear(p, x, PerfPath {}, site, e.query, hash_store, e, fuel) { 1 } else { -1 };
     }
-    var at = perf_store_helper(p, site, owner);
-    if at < 0 { return -1; }
-    let path = perf_prepend(PerfPath {}, site);
+    var path = PerfPath {};
+    var at = perf_store_helper(p, site, owner, path);
+    if at < 0 || path.count > 1 && !hash_store { return -1; }
+    calls += path.count;
     var count = 0;
     while at >= 0 {
         if !perf_gap_clear(p, x, path, at, e.query, hash_store, e, fuel) { return -1; }
@@ -272,6 +273,7 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 at,
                 row.rule == "duplicate-hash",
                 row.evidence,
+                calls,
                 fuel
             );
             if stores < 0 {
@@ -290,7 +292,6 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
                 return false;
             }
             count += stores;
-            if p.nodes[at].kind == N_CALL { calls++; }
         }
         at = p.nodes[at].next;
     }

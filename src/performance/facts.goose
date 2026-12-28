@@ -6,6 +6,12 @@ import lsp.lookup;
 
 const PERF_STD: const u8[:] = embed_file("../../build/lint-std.txt");
 
+// Ordered from the outermost call to the operation being checked.
+struct PerfPath {
+    calls: i64[12] = [0; 12],
+    count: i64 = 0,
+}
+
 // Performance rows require a same-source location. Only measurements
 // proven by the checked tree are filled in. A loop's iterations are a
 // static trip count on completion, never a claim about a sampled run.

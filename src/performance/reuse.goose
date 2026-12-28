@@ -323,6 +323,26 @@ fn perf_pair(
     return true;
 }
 
+// Only long duplicate hashes have a cost check for keeping a result
+// live across forwarding calls. Retain all binding names for shadowing.
+fn perf_store_window(
+    p: const Program&,
+    id: i64,
+    owner: i64,
+    past: PerfQuery[>..]&
+) -> bool {
+    if perf_plain_store(p, id) { return true; }
+    if !perf_call(p, id) { return false; }
+    var path = PerfPath {};
+    if perf_store_helper(p, id, owner, path) < 0 { return false; }
+    if path.count > 1 {
+        for &earlier in past {
+            if earlier.name != "hash" { earlier.name = ""; }
+        }
+    }
+    return true;
+}
+
 // Scan a bounded window, always within the same live list of statements.
 // A barrier clears all facts. Keep the nearest eight declarations only,
 // including harmless scalar gaps, so a long straight-line block is linear.
@@ -348,7 +368,7 @@ fn perf_bindings(
         if past.len > 0 &&
             n.token >= 0 &&
             seen[n.token] == 1 &&
-            (perf_plain_store(p, current) || perf_store_helper(p, current, owner) >= 0) {
+            perf_store_window(p, current, owner, past) {
             if past.len < 8 {
                 past.push(PerfQuery {});
             } else {

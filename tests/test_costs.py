@@ -2288,6 +2288,95 @@ fn main(){var bytes:u8[64]=[5;64];run(bytes,5);}""".replace("TRIPS",sequence).re
                         for key in ("readBytes","storeBounds"):
                             self.assertEqual(item["properties"]["evidence"][key],facts[key])
 
+    def test_hash_through_forwarded_writes(self):
+        template="""import std;
+fn stamp(dst:u8[:],idx:i64,unused:u8[:],v:u8){dst[idx]=v;}
+fn forward(src:u8[:],idx:i64,out:u8[:],v:u8){stamp(out[1..],idx,src,v);}
+fn relay(idx:i64,src:u8[:],out:u8[:],v:u8){forward(out,idx,src[2..],v);}
+fn four(out:u8[:],src:u8[:],idx:i64,v:u8){relay(idx,src[3..],out,v);}
+fn pair(left:u8[:],right:u8[:]){left[1]=7;right[2]=8;}
+fn reverse(a:u8[:],b:u8[:]){pair(b,a[1..]);}
+fn visit(z:u8[:],peer:u8[:],n:i64){
+    let x:const u8[:]=z[16..48];
+    let a=hash(x);
+    BODY
+    let b=hash(x);
+    print(a,b,z,peer);
+}
+fn main(){
+    var data:u8[80]=[3;80];var spare:u8[80]=[5;80];
+    visit(data,data,-1);visit(data,spare,0);
+}"""
+        for body,calls,writes,why,bounds in [
+            ("forward(peer,14,z,7);",2,1,None,(15,16)),
+            ("forward(peer,15,z,7);",0,0,"overlapping-store",(16,17)),
+            ("forward(z,0,peer,8);",0,0,"possible-overlap",None),
+            ("relay(n&7,z[5..],peer,1);",3,1,None,(8,16)),
+            ("relay(n&7,z[6..],peer,1);",0,0,"possible-overlap",(9,17)),
+            ("four(peer,z[9..],(n%2)*33,3);",4,1,None,(15,49)),
+            ("four(peer,z[9..],(n%2)*32,3);",0,0,"possible-overlap",(15,48)),
+            ("reverse(z[45..],z[14..]);",2,2,None,None),
+            ("reverse(z[44..],z[14..]);",0,0,"overlapping-store",(47,48)),
+            ("reverse(z[45..],peer);",0,0,"possible-overlap",None),
+            ("reverse(z[45..],z[14..]);forward(peer,14,z,7);",4,3,None,None),
+        ]:
+            with self.subTest(body=body):
+                src=template.replace("BODY",body)
+                row=self.verify(src,"duplicate-hash",not why,why)
+                e=row["evidence"]
+                if not why:
+                    self.assertEqual(e["storeCalls"],calls)
+                    self.assertEqual(e["disjointStores"],writes)
+                    self.assertIn(body,edit(src.encode(),[row["fix"]]).decode())
+                else:
+                    loc=e["blocker"]["range"]
+                    self.assertEqual(src[slice(*span(src.encode(),loc))],body.split("(")[0])
+                if bounds:
+                    self.assertEqual(e["storeBounds"],dict(zip(("start","end"),bounds)))
+                    self.assertEqual(e["readBytes"],{"start":16,"end":48})
+                else:
+                    self.assertNotIn("storeBounds",e)
+        # Reordering at any hop changes which caller argument is written.
+        swapped=template.replace("BODY","four(peer,z[9..],0,3);")
+        self.verify(swapped,"duplicate-hash",True)
+        other=swapped.replace("relay(idx,src[3..],out,v);","relay(idx,out[3..],src,v);")
+        self.verify(other,"duplicate-hash",False,"possible-overlap")
+
+    def test_forwarded_store_barriers(self):
+        template="""import std;
+fn poke(t:u8[:])->u8{t[17]=1;return 0;}
+fn index(t:u8[:])->i64{t[17]=1;return 0;}
+fn stamp(s:u8[:],i:i64,b:u8){s[i]=2;}
+fn go(s:u8[:],i:i64,b:u8){BODY}
+fn next(s:u8[:],i:i64,b:u8){go(s,i,b);}
+fn last(s:u8[:],i:i64,b:u8){next(s,i,b);}
+fn extra(s:u8[:],i:i64,b:u8){last(s,i,b);}
+fn visit(z:u8[:]){
+    let x:const u8[:]=z[16..48];
+    let a=hash(x); last(z,2,7); let b=hash(x);
+    print(a,b,z);
+}
+fn main(){var data:u8[64]=[3;64];visit(data);}"""
+        safe="stamp(s,i,b);"
+        src=template.replace("BODY",safe)
+        self.verify(src,"duplicate-hash",True)
+        for body in [
+            "stamp(s,i,poke(s));", "stamp(s,index(s),b);",
+            "stamp(s[index(s)..],i,b);", "stamp(s[..index(s)],i,b);",
+            "s[16]=b;"+safe, safe+"s[16]=b;", safe+"stamp(s,16,b);",
+            "defer { s[17]=b; }"+safe, "if i>0 { "+safe+" }",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(self.run_lint(template.replace("BODY",body),0,"--advice"),[])
+        for changed in [
+            src.replace("last(z,2,7);","extra(z,2,7);"),
+            src.replace("fn go(s:u8[:],i:i64,b:u8)","fn go(s:u8[:],i:i64,b:u8=5)"),
+            src.replace("fn go(s:u8[:],i:i64,b:u8)","fn go<T>(s:u8[:],i:i64,b:T)"),
+            src.replace("hash(x)","sum(x)"),
+        ]:
+            with self.subTest(src=changed):
+                self.assertEqual(self.run_lint(changed,0,"--advice"),[])
+
     def test_intervening_store_calls(self):
         template = """import std;
 fn put(s:u8[:],v:u8){ s[0]=v; }

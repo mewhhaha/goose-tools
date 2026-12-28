@@ -193,6 +193,11 @@ def check_runtime_controls(path):
     short = sparse.replace(b"data[7..]", b"data[7..79]")
     assert short != sparse
     check(path, "sparse-bounds", short, 3, b"index")
+    forwarding = COSTS.with_name("forward_store.goose").read_bytes()
+    stale_hash(path, forwarding, b"let f = hash(key);", b"let f = e;", "forwarded-overlap")
+    short = forwarding.replace(b"data[3..]", b"data[3..15]")
+    assert short != forwarding
+    check(path, "forwarded-bounds", short, 3, b"index")
     # Enter the fill, then fail the capacity assertion before the
     # second loop. Match output, trap text and the operation that fails.
     guarded = COSTS.with_name("asserted.goose").read_bytes()

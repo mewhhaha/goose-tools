@@ -820,6 +820,29 @@ fn main() {
     "duplicate-reduction/short-max": adjacent_max(4),
     "duplicate-reduction/adjacent-max": adjacent_max(24),
     "duplicate-reduction/min-calls": minimum_around_stores(24),
+    "duplicate-hash/forwarded": ("""
+import std;
+fn put(s:u8[:],i:i64,v:u8){s[i]=v;}
+fn emit(v:u8,s:u8[:],i:i64){put(s[3..],i,v);}
+fn relay(s:u8[:],i:i64,v:u8){emit(v,s[2..],i);}
+fn update(z:u8[:],k:i64,q:u8)->i64{
+    let key:const u8[:]=z[16..48];
+    let a=hash(key);
+    relay(z[2..],8*(k&9),q);
+    let b=hash(key);
+    return ((a%257) as! i64)+((b%239) as! i64);
+}
+fn main(){
+    var z:u8[>..]=[];z.resize(80,83);
+    var total=3;
+    for it in 131072{
+        z[16+it%32]=it as! u8;
+        let k=it*37-113;
+        total+=update(z,k,(it*17+2) as! u8);
+        total+=z[7+8*(k&9)];
+    }
+    print(total);
+}""", "let b=hash(key);", "let b=a;"),
     "duplicate-hash/sparse": ("""
 import std;
 fn update(z:u8[:],k:i64,q:u8)->i64{

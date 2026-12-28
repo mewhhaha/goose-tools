@@ -3,11 +3,6 @@
 import performance.extent;
 import performance.transfers;
 
-struct PerfPath {
-    calls: i64[12] = [0; 12],
-    count: i64 = 0,
-}
-
 // Paths are outermost first so a checked argument can be resolved
 // outwards and effects of a nested helper can be followed inwards.
 fn perf_prepend(path: PerfPath, call: i64) -> PerfPath {

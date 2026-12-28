@@ -326,10 +326,10 @@ fn perf_plain_store(p: const Program&, id: i64, helper: bool = false) -> bool {
         ty.storage == 0;
 }
 
-// A direct call is a barrier unless its complete checked body consists
-// only of ordinary byte stores. Check *all* arguments, including unused
-// ones, for effects. We keep the original argument and bounds checks.
-fn perf_store_helper(p: const Program&, id: i64, owner: i64) -> i64 {
+// Check the complete statement list and all arguments, including
+// unused ones. A frame either consists entirely of plain stores or
+// delegates in a single statement. The next frame is checked below.
+fn perf_store_frame(p: const Program&, id: i64, owner: i64) -> i64 {
     if !perf_call(p, id) { return -1; }
     let call = p.nodes[id];
     let callee = p.symbols[call.symbol];
@@ -378,6 +378,7 @@ fn perf_store_helper(p: const Program&, id: i64, owner: i64) -> i64 {
     let body = p.nodes[f.right];
     if body.kind != N_BLOCK || body.right >= 0 || body.first < 0 { return -1; }
     var at = body.first;
+    if p.nodes[at].kind == N_CALL && p.nodes[at].next < 0 { return at; }
     for _i in 4 {
         if !perf_plain_store(p, at, true) { return -1; }
         let index = p.nodes[p.nodes[at].left];
@@ -388,6 +389,30 @@ fn perf_store_helper(p: const Program&, id: i64, owner: i64) -> i64 {
             p.symbols[base.symbol].owner != callee.node { return -1; }
         at = p.nodes[at].next;
         if at < 0 { return body.first; }
+    }
+    return -1;
+}
+
+// Keep the actual argument at each call. Checking the leaf alone can
+// miss a different destination, a shifted slice or an unused argument
+// with effects in a forwarding frame. No branch or second statement
+// can accompany a delegation.
+fn perf_store_helper(
+    p: const Program&,
+    id: i64,
+    owner: i64,
+    path: PerfPath&
+) -> i64 {
+    var call = id;
+    var frame = owner;
+    for _i in 4 {
+        let first = perf_store_frame(p, call, frame);
+        if first < 0 || path.count >= path.calls.len { return -1; }
+        path.calls[path.count] = call;
+        path.count++;
+        if p.nodes[first].kind != N_CALL { return first; }
+        frame = p.symbols[p.nodes[call].symbol].node;
+        call = first;
     }
     return -1;
 }
