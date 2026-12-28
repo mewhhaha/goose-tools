@@ -640,6 +640,7 @@ fn perf_pair_width(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
     let floor = if rule == "duplicate-hash" { 25 }
     else if row.evidence.extremum { 16 } else { 4 };
     var minimum = PERF_MAX;
+    var first = PerfBounds {};
     var at = row.evidence.input;
     row.evidence.threshold = floor;
     row.evidence.metric = "bytes per queried slice";
@@ -652,6 +653,7 @@ fn perf_pair_width(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
             let b = if width >= 0 { perf_exact(width) } else {
                 perf_argument_width(p, x, at, row.evidence.query, fuel)
             };
+            if at == row.evidence.input { first = b; }
             // A longer needle lets a boundary test or search exit
             // without touching any bytes.
             if b.high < b.low ||
@@ -673,7 +675,7 @@ fn perf_pair_width(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
             next >= 0 &&
             p.nodes[next].type_id == TYPE_U8 {
             var audit = PerfAudit { reason: "early-hit" };
-            return perf_byte_cost(p, x, row, perf_exact(minimum), audit);
+            return perf_byte_cost(p, x, row, first, audit);
         }
         return true;
     }

@@ -2237,7 +2237,11 @@ fn main(){var data:u8[32]=[1;32];trial(data,9);}""".replace("CALL",call).replace
                 ("index", "a[4]=2;", "check(a,2);", False),
                 ("alias", "let alias=a[3..];alias[3]=2;", "check(a,2);", False),
                 ("fourth", "a[7]=2;", "check(a,2);", False),
-                ("fifth", "a[8]=2;", "check(a,2);", True),
+                ("fifth", "a[8]=2;", "check(a,2);", name=="contains"),
+                ("last", "a[25]=2;", "check(a,2);", name=="contains"),
+                ("after", "a[26]=2;", "check(a,2);", True),
+                ("end-loop", "", "for i in 8{relay(a,2);a[25]=2;}", name=="contains"),
+                ("outside-loop", "", "for i in 8{relay(a,2);a[26]=2;}", True),
                 ("behind", "a[3]=2;", "check(a,2);", True),
                 ("forward", "", "relay(a,2);", True),
                 ("forward-hit", "", "relay(a,1);", False),
@@ -2266,8 +2270,47 @@ fn main(){{var a:u8[>..]=[];a.resize(64,1);{before}{calls}}}"""
                             self.assertNotIn("minimum",e)
                             if label in ("first","forward-hit"):
                                 self.assertEqual(e["skipped"],"early-hit")
-                            if label=="back-edge":
+                            if label in ("back-edge","end-loop"):
                                 self.assertTrue(e["backEdge"])
+                            if label in ("fifth","last","end-loop"):
+                                self.assertEqual(e["skipped"],"variable-scan")
+                                self.assertEqual(e["readBytes"],{"start":4,"end":26})
+                                addr = 8 if label=="fifth" else 25
+                                self.assertEqual(e["storeBounds"],{"start":addr,"end":addr+1})
+
+    def test_position_protects_the_hit_or_end(self):
+        for hit, store, ok in [
+            (None,3,True), (None,8,False), (None,25,False), (None,26,True),
+            (8,7,False), (8,8,False), (8,9,True), (8,25,True),
+            (22,22,False), (22,23,True),
+            # Byte 23 is outside the 19-byte seed. Protect the whole input.
+            (23,24,False), (23,26,True),
+        ]:
+            for site in ("before","loop","after"):
+                with self.subTest(hit=hit,store=store,site=site):
+                    values = [1]*32
+                    if hit is not None:
+                        values[hit]=2
+                    write = f"write(buf[1..],{store-1});"
+                    call = "probe(buf,2);"
+                    action = {"before":write+call, "after":call+write,
+                              "loop":"for it in 4{"+call+write+"}"}[site]
+                    src = f"""import std;
+fn write(s:u8[:],idx:i64){{s[idx]=3;}}
+fn probe(z:u8[:],q:u8){{
+ let x:const u8[:]=z[4..26];
+ let a=position(x,q);z[1]=q;let b=position(x,q);
+ print(a,b);
+}}
+fn main(){{var buf:u8[32]={values};{action}}}"""
+                    keep = ok or site=="after"
+                    row = self.verify(src,"duplicate-scan",keep,"variable-scan")
+                    e = row["evidence"]
+                    if keep:
+                        self.assertIn("stable search bytes",e["ownership"])
+                    else:
+                        self.assertEqual(e["readBytes"],{"start":4,"end":26 if hit is None or hit>22 else hit+1})
+                        self.assertEqual(bool(e.get("backEdge")),site=="loop")
 
     def test_extrema_across_calls(self):
         for name in ("min","max"):

@@ -227,23 +227,31 @@ fn perf_seed(
     return true;
 }
 
-fn perf_excludes_byte(
+// Return the bytes which must stay unchanged, or -1. A boolean
+// probe needs only a known prefix. For position across a write, protect
+// through the first known hit, otherwise the entire checked extent.
+// Do not stop at the edge of the small seed if a longer tail can vary.
+fn perf_probe_width(
     p: const Program&,
     x: const PerfContext&,
     path: PerfPath,
     r: PerfRegion,
     input: i64,
-    width: i64,
+    prefix: i64,
+    span: i64,
     fuel: i64&,
     init: i64&
-) -> bool {
-    if input < 0 { return false; }
+) -> i64 {
+    if input < 0 { return -1; }
     let q = perf_byte_value(p, x, path, p.nodes[input].next, fuel);
     var seed = PerfSeed {};
-    if q < 0 || !perf_seed(p, x, r, width, seed, fuel) { return false; }
-    for i in width {
-        if seed.bytes[i] == q { return false; }
-    }
+    let count = if span < 0 { prefix } else { min(span, seed.bytes.len) };
+    if count < prefix || q < 0 || !perf_seed(p, x, r, count, seed, fuel) { return -1; }
     init = seed.init;
-    return true;
+    for i in count {
+        if seed.bytes[i] == q {
+            return if i < prefix { -1 } else { i + 1 };
+        }
+    }
+    return max(prefix, span);
 }

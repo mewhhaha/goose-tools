@@ -312,8 +312,18 @@ The **cost checks** for these proofs are separate.
   queries and reversed comparisons. A secondary substring must fit. For byte
   `position` and `contains`, also prove the first four bytes miss the target on
   every path, including any writes that could reach a later iteration. Keeping
-  the first result live across a helper can outweigh an immediate hit. Other
-  queries need more work to justify reuse across stores. The hash must take
+  the first result live across a helper can outweigh an immediate hit.
+- For `position` across a write, alternating hits and misses also produced
+  mixed timings after the fourth byte. Require an exact input extent. Follow
+  earlier writes through helpers and loop back edges, including in the caller.
+  Protect all bytes through the first hit in the 19-byte initializer prefix.
+  If that prefix doesn't establish a hit, protect the entire interval.
+  For example, an update to byte 9 can change a search in `[4,68)` even when
+  its first four bytes stay unchanged. `variable-scan` identifies that cost
+  risk. It is separate from the check for a stale result between the queries.
+  Compare `duplicate-scan/late-store` and `duplicate-scan/stable-store` with
+  `measure.py`. The latter keeps the same varying write at byte 68.
+- Other queries need more work to justify reuse across stores. The hash must take
   its longer `hash_lanes` path, above 24 bytes. The four-byte limit still
   applies to `sum`. Other pairs across stores get no replacement.
 - For a returned byte window, both hashes must use the **same immutable

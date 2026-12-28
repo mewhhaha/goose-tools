@@ -349,9 +349,10 @@ recursive fn perf_fits_on(
     return result.audit.fuel > 0;
 }
 
-// Input length says nothing about an immediate hit. A repeated byte
-// search that must keep its result across stores uses the same prefix
-// and write proof as a standalone first-byte test.
+// Input length says nothing about an immediate hit. Keeping position
+// live across a write has also lost time on alternating hits and misses
+// beyond the first four bytes. Protect the result on each path. The
+// semantic proof between the two reads is separate from this cost veto.
 fn perf_byte_cost(
     p: const Program&,
     x: const PerfContext&,
@@ -362,15 +363,30 @@ fn perf_byte_cost(
     row.evidence.minimum = -1;
     row.evidence.threshold = 4;
     row.evidence.metric = "initial nonmatching bytes";
+    let position = row.rule == "duplicate-scan";
+    if position && (input.low != input.high || input.low > 2147483647) {
+        row.evidence.skipped = "variable-scan";
+        row.detail = "No edit. Reusing an index across a write can lose time on mixed hits and misses. A single input length was not established.";
+        return false;
+    }
+    let span = if position { input.low } else { -1 };
     if input.low >= 4 &&
         input.high >= input.low &&
-        perf_read_paths(p, x, PerfPath {}, row, audit) &&
+        perf_read_paths(p, x, PerfPath {}, row, audit, span) &&
         audit.paths > 0 {
         row.evidence.paths = audit.paths;
         row.evidence.minimum = 4;
+        if position {
+            row.evidence.ownership = "disjoint intervening stores and stable search bytes through the hit or end on each path";
+        }
         return true;
     }
     perf_store_evidence(audit, row.evidence);
+    if position && audit.fuel > 0 && audit.reason == "possible-overlap" {
+        row.evidence.skipped = "variable-scan";
+        row.detail = "No edit. An earlier write can change the first hit or turn a hit into a miss. Keeping the index live across another store can cost more on mixed searches.";
+        return false;
+    }
     row.evidence.skipped = if audit.fuel <= 0 { "analysis-limit" } else { audit.reason };
     row.detail = "No recommendation. A search that stops on an early hit can be cheaper. Four nonmatching initial bytes could not be established on every path.";
     return false;

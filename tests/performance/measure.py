@@ -512,7 +512,7 @@ fn main() {
 """.replace("ACTION", original), original, alternative)
 
 
-def scan_around_store(initial):
+def scan_around_store(initial, stable=False):
     """Keep the gap identical. Hit immediately or inspect at least five bytes."""
     code = """
 import std;
@@ -537,6 +537,9 @@ fn main() {
 }
 """
     src = code.replace("TARGET", "1" if initial else "2")
+    if stable:
+        # Keep the varying write, just beyond the end of the search.
+        src = src.replace("data[9]", "data[68]")
     return src, "let b = position(x, q);", "let b = a;"
 
 
@@ -747,6 +750,7 @@ fn main() {
     "duplicate-reduction": query("min(s)", "min(s)", NUMBER, "a"),
     "duplicate-scan/early-store": scan_around_store(True),
     "duplicate-scan/late-store": scan_around_store(False),
+    "duplicate-scan/stable-store": scan_around_store(False, stable=True),
     "duplicate-reduction/short-min": minimum_around_stores(7),
     "duplicate-reduction/short-max": adjacent_max(4),
     "duplicate-reduction/adjacent-max": adjacent_max(24),
@@ -1620,7 +1624,7 @@ CONTROLS = {
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/index", "resize-zero/expression",
     "resize-zero/chain", "resize-zero/dependent", "resize-zero/feedback", "resize-zero/conditional", "resize-zero/independent",
-    "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch",
+    "duplicate-membership/selected-remainder", "duplicate-scan/unread-branch", "duplicate-scan/late-store",
     "duplicate-reduction/short-min", "duplicate-reduction/short-max", "duplicate-scan/early-store",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice", "wide-byte-load/scattered",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",

@@ -504,7 +504,8 @@ recursive fn perf_read_paths(
     x: const PerfContext&,
     path: PerfPath,
     row: LintRow,
-    audit: PerfAudit&
+    audit: PerfAudit&,
+    span: i64 = -1
 ) -> bool {
     if audit.fuel <= 0 { return false; }
     let region = perf_region(p, x, path, row.evidence.input, audit.fuel);
@@ -524,7 +525,7 @@ recursive fn perf_read_paths(
             let call = x.callers[edge].id;
             if !perf_dead_caller(p, x, call, path.calls.len - path.count, audit.fuel) {
                 let outer = perf_prepend(path, call);
-                if !perf_read_paths(p, x, outer, row, audit) { return false; }
+                if !perf_read_paths(p, x, outer, row, audit, span) { return false; }
                 followed = true;
             }
             edge = x.callers[edge].next;
@@ -532,10 +533,21 @@ recursive fn perf_read_paths(
         return followed;
     }
     let probe = row.evidence.query >= 0;
-    let width = if probe { row.evidence.threshold } else { row.evidence.operations };
     var seed = -1;
-    if probe &&
-        !perf_excludes_byte(p, x, path, region, row.evidence.input, width, audit.fuel, seed) {
+    let width = if probe {
+        perf_probe_width(
+            p,
+            x,
+            path,
+            region,
+            row.evidence.input,
+            row.evidence.threshold,
+            span,
+            audit.fuel,
+            seed
+        )
+    } else { row.evidence.operations };
+    if probe && width < 0 {
         audit.reason = "early-hit";
         if region.literal >= 0 {
             audit.blocker = p.nodes[region.literal].token;
