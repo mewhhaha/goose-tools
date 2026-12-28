@@ -255,7 +255,7 @@ class Performance(unittest.TestCase):
                         gate.check(self.entry,32,True,files)
                     continue
                 report, diff = gate.check(self.entry,32,True,files)
-            self.assertEqual([x["input"] for x in report["checks"]], [0,1]*6)
+            self.assertEqual([x["input"] for x in report["checks"]], [0,1]*10)
             self.assertEqual([x["bytes"] for x in report["inputs"]], [1,4097])
             self.assertEqual([x["stdout_sha256"] for x in report["inputs"]],
                              [gate.digest(x[0]) for x in outputs])
@@ -282,20 +282,78 @@ class Performance(unittest.TestCase):
             cpu = [(100, 101)] * rounds if len(calls) == failing else rows
             return dict(rounds=rounds, samples_ms=rows, cpu=dict(samples_ms=cpu)), output
 
-        for failing in (0, 2, 4, 6):
+        for failing in (0, 1, 2, 3, 4, 5, 6, 8, 10):
             calls.clear()
             with patch.object(gate, "executable", side_effect=lambda src, data, opt, name: (opt, data)), \
                     patch.object(gate.measure, "collect", side_effect=sample):
                 report, diff = gate.check(self.entry, 32, True)
-            self.assertEqual([x["edits"] for x in report["checks"]], [[0], [1], [0, 1]] * 2)
-            self.assertEqual([before[0] for before, after in calls], ["-O0"] * 3 + ["-O2"] * 3)
-            self.assertEqual(len({after[1] for before, after in calls}), 3)
-            self.assertTrue(all(before[1] == original for before, after in calls))
+            expected = [([], [0]), ([], [1]), ([], [0,1]), ([1], [0,1]), ([0], [0,1])]
+            self.assertEqual([(x["baseline_edits"],x["edits"]) for x in report["checks"]], expected*2)
+            self.assertEqual([a[0] for a, _ in calls], ["-O0"] * 5 + ["-O2"] * 5)
+            self.assertEqual(len({b[1] for _, b in calls}), 3)
+            for i,(before,after) in enumerate(calls):
+                row = report["checks"][i]
+                self.assertEqual(before[0],after[0])
+                self.assertEqual(row["before"],gate.digest(before[1]))
+                self.assertEqual(row["after"],gate.digest(after[1]))
+                if i%5<3:
+                    self.assertEqual(before[1],original)
+                else:
+                    self.assertEqual(before[1],calls[4-i%5][1][1])
+                    self.assertEqual(after[1],calls[2][1][1])
             self.assertEqual((report["passed"], bool(diff)), (not failing, not failing))
             self.assertEqual(self.entry.read_bytes(), original)
         self.entry.write_text("fn main(){ print(1); }")
         with self.assertRaisesRegex(ValueError, "at least one performance edit"):
             gate.check(self.entry, 32, True)
+
+    def test_gate_requires_each_edit_to_help_the_rest(self):
+        # Both singles and the union beat the original. The union can still
+        # be slower than the best subset. Use actual CLI edits and simulate
+        # just the timings to make this ordering reproducible on any host.
+        from unittest.mock import patch
+        from performance import verify_gain as gate
+
+        original = COSTS.with_name("resets.goose").read_bytes()
+        self.entry.write_bytes(original)
+        rows = gate.read_edits(self.entry)
+        a,b = (r["fix"] for r in rows)
+        cost = {original:100, edit(original,[a]):70, edit(original,[b]):85,
+                edit(original,[a,b]):80}
+
+        def sample(pair, rounds, *, wanted, program):
+            a,b = (cost[v] for v in pair)
+            timed = [(a,b)]*rounds
+            return dict(rounds=rounds,samples_ms=timed,cpu=dict(samples_ms=timed)), (b"ok",b"")
+
+        with patch.object(gate, "executable", side_effect=lambda src,data,opt,name:data), \
+                patch.object(gate.measure, "collect", side_effect=sample):
+            report, diff = gate.check(self.entry,32,True)
+        self.assertFalse(report["passed"])
+        self.assertEqual(diff,b"")
+        self.assertEqual([x["baseline_edits"] for x in report["checks"] if not x["passed"]],
+                         [[0],[0]])
+        self.assertEqual(self.entry.read_bytes(),original)
+
+    def test_gate_contexts_apply_original_ranges(self):
+        # Different replacement lengths change later offsets. Always build
+        # each side from the same original UTF-8 bytes.
+        from performance import verify_gain as gate
+
+        original = COSTS.read_bytes()
+        self.entry.write_bytes(original)
+        rows = gate.read_edits(self.entry)
+        self.assertEqual(len(rows),4)
+        for count in (1,2,3,4):
+            cases = list(gate.comparisons(original,rows[:count]))
+            self.assertEqual(len(cases), 1 if count==1 else 2*count+1)
+            for base,left,applied,right in cases:
+                self.assertEqual(left,edit(original,[rows[i]["fix"] for i in base]))
+                self.assertEqual(right,edit(original,[rows[i]["fix"] for i in applied]))
+                if base:
+                    self.assertEqual(len(set(applied)-set(base)),1)
+                    self.assertEqual(applied,list(range(count)))
+            self.assertEqual(len({(left,right) for _,left,_,right in cases}),len(cases))
 
     def test_timing_inputs_match_the_cli(self):
         # Exercise the actual commands and byte ranges even on machines without

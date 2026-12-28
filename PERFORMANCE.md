@@ -1144,14 +1144,33 @@ python3 -B tests/performance/verify_gain.py /path/to/bench.goose \
     --input early.bin --input misses.bin --rounds 48 --json
 ```
 
+There is a runnable two-edit example in this repository. A zero input
+exercises the cold path. A nonzero byte exercises both copies in a loop.
+The second command may decline changes that pass on the busy case alone.
+
+```sh
+printf x >build/busy
+printf '\000' >build/cold
+bench=tests/performance/benchmarks/copies.goose
+python3 -B tests/performance/verify_gain.py "$bench" --input build/busy --json
+python3 -B tests/performance/verify_gain.py "$bench" --input build/busy --input build/cold --diff
+```
+
 With no files the program gets empty stdin. Otherwise the harness reads each
 file once before the trials and checks for changes before returning a patch.
 Each case gets its own expected output. Timing includes process startup and
 input handling. Use up to 4096 bytes per `read_stdin` call.
 
-This command obtains actual CLI edits and measures each one in isolation, then their
-union, against the same original. For each comparison, in **each** profile (`-O0`, `-O2`),
-order (original first, edited first) and metric (elapsed, child CPU), it requires
+The harness measures each CLI edit alone and the whole patch against the
+original. Then it compares the patch against **each version with one edit
+left out**. For example, two edits may both beat a 100 ms original yet take
+80 ms together when the first alone took 70 ms. That patch fails. With
+`n > 1` edits there are `2n + 1` comparisons per input and profile. This
+tests both ends of each edit's interaction with the others. It does not
+search all subsets.
+
+For each comparison, in **each** profile (`-O0`, `-O2`), order (baseline first,
+edited first) and metric (elapsed, child CPU), the harness requires
 at least 75% of pairs to improve by at least 2% **and** at least 2% less total time.
 A single failure withholds the entire patch. The thresholds are a conservative
 decision rule for these data. They cannot establish a universal speedup or predict
@@ -1160,7 +1179,10 @@ with identical nonempty stdout and empty stderr, including warm-ups. Matching a 
 prove equivalence on untested inputs.
 
 Use `--json` instead of `--diff` to see individual samples, group totals, edit indexes
-and input indexes (zero based), source and input hashes and a digest of each output. The harness never applies edits to
+and input indexes (zero based), source and input hashes and a digest of each output.
+Each check records both sides as `baseline_edits` / `before` and `edits` / `after`
+(indexes and SHA-256). The order label `original-first` refers to that comparison’s
+baseline, which may already contain the other edits. The harness never applies edits to
 the input. On exit 0, `--diff` has verified the patch against the measured bytes in
 scratch. Its paths are relative to the benchmark’s directory. Exit 1 means a gain
 was not established. Exit 2 means verification failed, for example because there was

@@ -208,9 +208,30 @@ def check_enclosing_values(path):
     print("lifetime controls", total, "compiler vetoes", vetoes, flush=True)
 
 
+def check_gain_inputs(path):
+    # Exercise the actual stdin, compilation, timing and edit plumbing, without
+    # a speed threshold in CI. The small run is for output agreement only.
+    import verify_gain as gate
+
+    source = (COSTS.parent / "benchmarks/copies.goose").read_bytes()
+    path.write_bytes(source.replace(b"32768", b"16"))
+    inputs = [path.with_name(name) for name in ("cold", "busy")]
+    for item, data in zip(inputs, (b"\0", b"x")):
+        item.write_bytes(data)
+    original = path.read_bytes()
+    report, patch = gate.check(path, 32, True, inputs)
+    assert len(report["edits"]) == 2
+    assert len(report["checks"]) == 20
+    assert len({i["stdout_sha256"] for i in report["inputs"]}) == 2
+    assert bool(patch) == report["passed"] and path.read_bytes() == original
+    assert all(r["before"] != r["after"] for r in report["checks"])
+    print("gain checks", len(report["checks"]), "matched two stdin cases", flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(dir="build") as directory:
         path = Path(directory).resolve() / "case.goose"
+        check_gain_inputs(path)
         check_enclosing_values(path)
         check_runtime_controls(path)
         check_composed(path)

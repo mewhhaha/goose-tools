@@ -144,8 +144,9 @@ See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
 
 For a trusted, standalone benchmark, [verify the actual patch](PERFORMANCE.md#check-a-workload-before-taking-a-patch)
 with `python3 -B tests/performance/verify_gain.py /path/to/bench.goose --diff`.
-This separate command **executes** the benchmark. It emits a patch only if each edit
-and the combined patch show a consistent gain with matching output in both profiles.
+This separate command **executes** the benchmark. It requires a consistent gain
+with matching output in both profiles for the full patch and for each edit
+tested both alone and on top of all the others.
 Repeat `--input FILE` to require the gain on each supplied stdin case separately.
 
 Use `--explain-skipped` to review candidates the cost or ownership analysis declined.

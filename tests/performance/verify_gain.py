@@ -68,14 +68,22 @@ def read_edits(src):
     return rows
 
 
-def variants(source, rows):
-    """One edit at a time, plus their union. A large win cannot hide a local loss."""
+def comparisons(source, rows):
+    """Measure each edit alone, their union, then each edit added last."""
     changes = [r["fix"] for r in rows]
     together = measure.apply_edits(source, changes)
     for i, change in enumerate(changes):
-        yield [i], measure.apply_edits(source, [change])
-    if len(changes) > 1:
-        yield list(range(len(changes))), together
+        yield [], source, [i], measure.apply_edits(source, [change])
+    if len(changes) == 1:
+        return
+    all_edits = list(range(len(changes)))
+    yield [], source, all_edits, together
+    # Compare against every one-edit deletion of the patch. A win over the
+    # original can still be a loss relative to keeping the other edits.
+    for i in all_edits:
+        base = all_edits[:i] + all_edits[i+1:]
+        without = measure.apply_edits(source, [changes[j] for j in base])
+        yield base, without, all_edits, together
 
 
 def executable(src, data, profile, name):
@@ -115,9 +123,17 @@ def check(path, rounds, diff, inputs=()):
         src.write_bytes(original)
         rows = read_edits(src)
         for profile in ("-O0", "-O2"):
-            before = executable(src, original, profile, "original")
-            for indexes, changed in variants(original, rows):
-                after = executable(src, changed, profile, "edited")
+            baseline = executable(src, original, profile, "original")
+            combined = None
+            for base, left, indexes, changed in comparisons(original, rows):
+                before = executable(src, left, profile, "without") if base else baseline
+                # Reuse the same full-patch binary across all its comparisons.
+                if len(indexes) == len(rows):
+                    if combined is None:
+                        combined = executable(src, changed, profile, "combined")
+                    after = combined
+                else:
+                    after = executable(src, changed, profile, "edited")
                 for i, payload in enumerate(cases):
                     def run(cmd, data=payload):
                         return command(cmd, src.parent, data=data)
@@ -125,7 +141,8 @@ def check(path, rounds, diff, inputs=()):
                     stats, outputs[i] = measure.collect(
                         [before, after], rounds, wanted=outputs[i], program=run)
                     groups = consistent_gain(stats)
-                    result = dict(edits=indexes, profile=profile, after=digest(changed),
+                    result = dict(baseline_edits=base, before=digest(left), profile=profile,
+                                  edits=indexes, after=digest(changed),
                                   groups=groups, passed=all(g["passed"] for g in groups), **stats)
                     if inputs:
                         result["input"] = i
@@ -173,7 +190,11 @@ def main():
     else:
         stream = sys.stderr if args.diff else sys.stdout
         for result in report["checks"]:
-            names = ", ".join(f"{i+1} {report['edits'][i]['rule']}" for i in result["edits"])
+            base = result["baseline_edits"]
+            names = ", ".join(f"{i+1} {report['edits'][i]['rule']}"
+                              for i in result["edits"] if i not in base)
+            if base:
+                names += " added to " + ", ".join(str(i+1) for i in base)
             if "input" in result:
                 names = f"input {result['input'] + 1} · " + names
             print(result["profile"], names, "elapsed %", result["paired_percent"][1],
