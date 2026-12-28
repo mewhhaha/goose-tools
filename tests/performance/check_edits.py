@@ -189,6 +189,10 @@ def check_runtime_controls(path):
     small = guarded.replace(b"[..38]", b"[..33]")
     assert guarded != small
     check(path, "asserted-capacity", small, 4, b"assert")
+    paired = COSTS.with_name("value_paths.goose").read_bytes()
+    short = paired.replace(b"[7, 8, 9]", b"[7, 8, 9, 10]")
+    assert paired != short
+    check(path, "second-caller-full", short, 2, b"assert")
 
 
 def stale_hash(path, src, old, bad, label):

@@ -510,6 +510,16 @@ borrow in the checked tree. This proves separate storage only. It says nothing a
 the stability of the input bytes. Two arguments still require caller analysis, and a
 reference or slice cannot use this proof.
 
+For a reference destination, follow the fixed value and the receiver through
+the **same** checked calls, pairing by formal slot even when a helper permutes
+them. A borrow of a plain integer value parameter can expose its bytes without
+changing which array it is. Stop at a separately owned binding or a complete
+fixed array of integer literals, including a literal fill. The direct backend
+constructs such arguments in separate storage. Every reachable call has to
+pass. An open caller, omitted default, conditional value, call result or
+computed literal element cannot establish this extra proof. It applies only
+to the source of `bounded-append`. See [value_paths.goose](tests/performance/value_paths.goose).
+
 These are alternative proofs of room before the loop. Each one retains the operation that
 established the bound, including any trap.
 

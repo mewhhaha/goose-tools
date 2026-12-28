@@ -19,6 +19,7 @@ struct PerfAudit {
     paths: i64 = 0,
     ended: bool = false,
     separate_bindings: bool = false,
+    value_input: bool = false,
     blocker: i64 = -1,
     reason: const u8[:] = "unknown-effect",
     read_start: i64 = -1,

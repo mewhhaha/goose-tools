@@ -1010,11 +1010,68 @@ fn main(){{run([6;16]);}}"""
 fn main(){{var s:u16[16]=[6;16];run({arg});}}"""
                 self.assertEqual(self.run_lint(src,0),[])
         # A destination parameter needs the normal call-site proof.
+        # The complete fixed literal belongs to this incoming call.
         src = """fn run(data:u16[16],a:u16[..64]&){
     a.clear();for x in data{a.push(x);}print(a,data);
 }
 fn main(){var a:u16[..64]=[];run([6;16],a);}"""
-        self.verify(src,"bounded-append",False,"possible-overlap")
+        row = self.verify(src,"bounded-append",True)
+        self.assertEqual(row["evidence"]["ownership"],
+                         "fixed value input separate on checked caller paths")
+
+    def test_fixed_value_call_paths(self):
+        for ty in ("u8", "i16", "u32", "i64"):
+            for loop in ("for x in data{a.push(x);}",
+                         "for i in data.len{a.push(data[i]);}"):
+                for calls, count in [
+                    ("run(a,[6;8]);",1),
+                    ("run(a,[1,2,3,4,5,6,7,8]);",1),
+                    ("run(a,s);run(a,[9;8]);",2),
+                    ("via([3;8],b);via(s,a);",2),
+                    ("via(s,b);run(a,[3;8]);via([5;8],a);",3),
+                ]:
+                    with self.subTest(ty=ty,loop=loop,calls=calls):
+                        src = f"""fn run(a:{ty}[..9]&,data:{ty}[8]){{
+    let view=&data;assert(a.cap-a.len>=8);{loop}print(a,data,view[2]);
+}}
+fn via(x:{ty}[8],dst:{ty}[..9]&){{run(dst,x);}}
+fn main(){{
+    var a:{ty}[..9]=[];var b:{ty}[..9]=[];var s:{ty}[8]=[4;8];
+    {calls}
+}}"""
+                        row = self.verify(src,"bounded-append",True)
+                        self.assertEqual(row["fix"]["newText"],"a.append(data);")
+                        self.assertEqual(row["evidence"]["checkedPaths"],count)
+                        self.assertEqual(row["evidence"]["ownership"],
+                                         "fixed value input separate on checked caller paths")
+
+    def test_fixed_value_caller_barriers(self):
+        # One unknown argument on one reachable caller is enough.
+        for flags, default, calls, why in [
+            ("","","run(a,make());","possible-overlap"),
+            ("","","run(a,[get();16]);","possible-overlap"),
+            ("","","run(a,[s[1];16]);","possible-overlap"),
+            ("","","run(a,[6;16]);run(a,[get();16]);","possible-overlap"),
+            ("","","via(s,a);via([get();16],a);","possible-overlap"),
+            ("","","run(a,if a.len==0{[6;16]}else{[3;16]});","possible-overlap"),
+            ("","","run(a,b.source);","possible-overlap"),
+            ("","","let r=&s;run(a,r);","possible-overlap"),
+            ("","=[6;16]","run(a);","possible-overlap"),
+            ("","=[6;16]","run(a,[8;16]);","possible-overlap"),
+            ("recursive ","","run(a,[5;16]);","open-caller"),
+            ("export ","","run(a,s);","open-caller"),
+        ]:
+            with self.subTest(flags=flags,default=default,calls=calls):
+                src = f"""struct Box{{source:u16[16]}}
+fn make()->u16[16]{{return [78;16];}}
+fn get()->u16{{print("seen");return 78;}}
+{flags}fn run(a:u16[..64]&,data:u16[16]{default}){{
+    let view=&data;
+    a.clear();for i in data.len{{a.push(data[i]);}}print(a,data,view[2]);
+}}
+fn via(x:u16[16],dst:u16[..64]&){{run(dst,x);}}
+fn main(){{var a:u16[..64]=[];var s:u16[16]=[4;16];let b=Box{{[8;16]}};{calls}}}"""
+                self.verify(src,"bounded-append",False,why)
 
     def test_whole_indexed_copy(self):
         for ty in ("u8", "i16", "u32", "i64"):

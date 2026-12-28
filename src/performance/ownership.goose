@@ -386,48 +386,58 @@ fn perf_unloaned(
 
 // A borrow can expose the contents of a fixed array without changing
 // its storage. In particular, rendering an integer array can introduce
-// an implicit address-of in the checked tree. The incoming plain value
-// cannot point into an empty buffer declared in this invocation. This
-// is a storage proof for append, never permission to reuse prior bytes.
+// an implicit address-of in the checked tree. This is a storage proof
+// for append, never permission to reuse prior bytes.
+fn perf_value_parameter(p: const Program&, input: i64) -> bool {
+    if input < 0 { return false; }
+    let a = p.nodes[input];
+    if a.kind != N_NAME ||
+        a.symbol < 0 ||
+        a.type_id < 0 ||
+        (a.flags & (F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+            F_REUSABLE | F_SYNTHETIC | F_DEFAULT)) != 0 { return false; }
+    let src = p.symbols[a.symbol];
+    if src.flags != S_PARAMETER ||
+        src.owner < 0 ||
+        src.node < 0 ||
+        src.type_id != a.type_id ||
+        p.nodes[src.node].kind != N_PARAM ||
+        p.nodes[src.node].symbol != a.symbol ||
+        p.nodes[src.node].right >= 0 { return false; }
+    let t = p.types[a.type_id];
+    return t.kind == TY_ARRAY &&
+        t.array_kind == A_FIXED &&
+        t.element >= TYPE_I8 &&
+        t.element <= TYPE_U64 &&
+        (t.flags & (TF_LINEAR | TF_OPTIONAL)) == 0 &&
+        t.storage == 0 &&
+        t.length_storage < 0 &&
+        !t.holds_linear &&
+        !life_holds(p, a.type_id) &&
+        t.count > 0 &&
+        t.count <= 2147483647 &&
+        t.size == t.count * p.types[t.element].size;
+}
+
+// The incoming plain value cannot point into an empty buffer declared
+// in this invocation. A destination parameter still needs caller pairing.
 fn perf_local_pair(p: const Program&, input: i64, target: i64) -> bool {
-    if input < 0 || target < 0 { return false; }
+    if target < 0 { return false; }
     let a = p.nodes[input];
     let b = p.nodes[target];
-    if a.kind != N_NAME ||
-        b.kind != N_NAME ||
-        a.symbol < 0 ||
+    if b.kind != N_NAME ||
         b.symbol < 0 ||
-        a.type_id < 0 ||
         b.type_id < 0 ||
-        ((a.flags | b.flags) & (F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+        (b.flags & (F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
             F_REUSABLE | F_SYNTHETIC)) != 0 { return false; }
-    let src = p.symbols[a.symbol];
     let dst = p.symbols[b.symbol];
-    if src.flags != S_PARAMETER ||
-        dst.flags != S_MUTABLE ||
-        src.owner < 0 ||
-        src.owner != dst.owner ||
-        src.node < 0 ||
+    if dst.flags != S_MUTABLE ||
+        p.symbols[a.symbol].owner != dst.owner ||
         dst.node < 0 ||
-        src.type_id != a.type_id ||
-        dst.type_id != b.type_id ||
-        p.nodes[src.node].kind != N_PARAM ||
-        p.nodes[src.node].symbol != a.symbol { return false; }
-    let t = p.types[a.type_id];
+        dst.type_id != b.type_id { return false; }
     let out = p.types[b.type_id];
-    if t.kind != TY_ARRAY ||
-        t.array_kind != A_FIXED ||
-        t.element < TYPE_I8 ||
-        t.element > TYPE_U64 ||
-        t.storage != 0 ||
-        t.length_storage >= 0 ||
-        t.holds_linear ||
-        life_holds(p, a.type_id) ||
-        t.count < 1 ||
-        t.count > 2147483647 ||
-        t.size != t.count * p.types[t.element].size ||
-        out.kind != TY_ARRAY ||
-        out.element != t.element ||
+    if out.kind != TY_ARRAY ||
+        out.element != p.types[a.type_id].element ||
         (out.array_kind != A_LIMITED && out.array_kind != A_GROW) { return false; }
     let d = p.nodes[dst.node];
     if d.kind != N_VARIABLE ||
@@ -446,12 +456,85 @@ fn perf_local_pair(p: const Program&, input: i64, target: i64) -> bool {
         (init.flags & (F_REUSABLE | F_LINEAR_MOVE)) == 0;
 }
 
+// check_array requires the exact count. Like cg_full_array_literal,
+// additionally check the shape. Plain integer arguments construct a
+// separate complete value, with no view into another argument.
+fn perf_array_argument(p: const Program&, n: Node, fuel: i64&) -> bool {
+    let bad = F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE |
+        F_SYNTHETIC | F_DEFAULT;
+    if (n.kind != N_ARRAY && n.kind != N_FILL) ||
+        n.third >= 0 ||
+        n.first < 0 ||
+        (n.flags & (F_CHECKED | bad)) != F_CHECKED { return false; }
+    let t = p.types[n.type_id];
+    var count = 0;
+    var at = n.first;
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        let value = p.nodes[at];
+        if value.kind != N_INTEGER ||
+            value.type_id != t.element ||
+            (value.flags & (F_CHECKED | bad)) != F_CHECKED { return false; }
+        count++;
+        at = value.next;
+    }
+    if at >= 0 { return false; }
+    if n.right < 0 {
+        return n.kind == N_ARRAY && count == t.count;
+    }
+    let times = p.nodes[n.right];
+    return count == 1 &&
+        times.kind == N_INTEGER &&
+        times.type_id == TYPE_I64 &&
+        times.integer == t.count &&
+        (times.flags & (F_CHECKED | bad)) == F_CHECKED;
+}
+
+// Resolve both arguments on exactly the same incoming call path. The
+// usual region walk stops at a possibly borrowed parameter. Here we may
+// still follow a plain, immutable fixed value. End at another formal,
+// a normal named owner, or a fresh array literal. Do not invent a shared
+// owner for temporaries or make this exception available to reads.
+fn perf_value_region(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    input: i64,
+    fresh: bool&,
+    fuel: i64&
+) -> PerfRegion {
+    let ty = p.nodes[input].type_id;
+    var at = input;
+    var level = path.count;
+    while at >= 0 && fuel > 0 {
+        fuel--;
+        let n = p.nodes[at];
+        if n.type_id != ty { break; }
+        if n.kind != N_NAME {
+            fresh = perf_array_argument(p, n, fuel);
+            break;
+        }
+        if n.symbol < 0 { break; }
+        if (p.symbols[n.symbol].flags & S_PARAMETER) == 0 {
+            return perf_region(p, x, PerfPath {}, at, fuel);
+        }
+        if !perf_value_parameter(p, at) { break; }
+        if level == 0 {
+            return PerfRegion { root: n.symbol };
+        }
+        level--;
+        at = perf_actual(p, path.calls[level], n.symbol);
+    }
+    return PerfRegion {};
+}
+
 struct PerfGrowth {
     site: i64,
     target: i64,
     source: i64,
     resize: bool,
     local_pair: bool = false,
+    value_input: bool = false,
 }
 
 recursive fn perf_growth_paths(
@@ -491,8 +574,13 @@ recursive fn perf_growth_paths(
         !param &&
         dst.root == p.nodes[op.target].symbol;
     if !distinct {
-        let src = perf_region(p, x, path, op.source, audit.fuel);
-        distinct = perf_separate(p, dst, src);
+        var src = perf_region(p, x, path, op.source, audit.fuel);
+        var fresh = false;
+        if src.root == -1 && op.value_input && (param || path.count > 0) {
+            src = perf_value_region(p, x, path, op.source, fresh, audit.fuel);
+            if fresh || src.root >= 0 { audit.value_input = true; }
+        }
+        distinct = fresh || perf_separate(p, dst, src);
         if !distinct && (!param || dst.root == src.root || !perf_base_parameter(p, src)) {
             audit.reason = "possible-overlap";
             audit.blocker = if path.count == 0 { p.nodes[op.source].token } else {
@@ -546,7 +634,8 @@ fn perf_growth_safe(
     };
     // Resolve only the immediate pair here. Two incoming arguments
     // can still alias and must go through the ordinary caller walk.
-    op.local_pair = rule == "bounded-append" && perf_local_pair(p, op.source, op.target);
+    op.value_input = rule == "bounded-append" && perf_value_parameter(p, op.source);
+    op.local_pair = op.value_input && perf_local_pair(p, op.source, op.target);
     var pair = -1;
     var other_input = -1;
     if rule == "append-concat" && op.site >= 0 {
@@ -594,6 +683,9 @@ fn perf_growth_safe(
         }
         else if op.local_pair {
             "fixed value parameter and fresh local destination"
+        }
+        else if audit.value_input {
+            "fixed value input separate on checked caller paths"
         }
         else if audit.separate_bindings {
             "checked mutable slice bindings separate from destination"

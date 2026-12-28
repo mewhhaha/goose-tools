@@ -715,6 +715,26 @@ fn main(){
     }
     print(total);
 }""", "for x in data{out.push(x);}", "out.append(data);"),
+    "bounded-append/value-path": ("""
+fn update(out:u16[..19]&,data:u16[16])->i64{
+    let observed=&data;
+    assert(out.cap-out.len>=16);
+    for i in 0..data.len{out.push(data[i]);}
+    return observed[0]+observed[15];
+}
+fn via(data:u16[16],dst:u16[..19]&)->i64{return update(dst,data);}
+fn main(){
+    var t:u16[..19]=[];
+    var total=3;
+    for it in 262144{
+        t.clear();
+        t.push((it%127) as! u16);
+        if it%2==1{t.push(91);}
+        total+=via([12;16],t);
+        total+=t[0]+t[t.len-1]+t.len;
+    }
+    print(total);
+}""", "for i in 0..data.len{out.push(data[i]);}", "out.append(data);"),
     "bounded-append/partial": partial_append(),
     "bounded-append/indexed": ("""
 fn build(data:u16[17],round:i64)->i64{
