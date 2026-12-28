@@ -38,11 +38,11 @@ fn perf_query_view(
     owner: i64,
     fuel: i64&
 ) -> PerfView {
-    let v = perf_view(p, id, owner);
-    if v.root >= 0 { return v; }
-    var call = perf_returned_binding(p, id, owner);
-    if call < 0 || x.changed[p.nodes[id].symbol] { return v; }
-    var composed = PerfView {};
+    var composed = perf_view(p, id, owner, true);
+    if composed.returned < 0 { return composed; }
+    let v = PerfView {};
+    var call = composed.returned;
+    if x.changed[composed.root] || x.changed[p.nodes[id].symbol] { return v; }
     for _i in 12 {
         if !perf_call(p, call) { return v; }
         let arg = p.nodes[call].first;
@@ -275,9 +275,35 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
     var fuel = 512;
     let owner = p.symbols[p.nodes[a].symbol].owner;
     let input = row.evidence.input;
-    if row.rule == "duplicate-hash" && perf_returned_binding(p, input, owner) >= 0 {
+    let view = if row.rule == "duplicate-hash" {
+        perf_view(p, input, owner, true)
+    } else { PerfView {} };
+    if view.returned >= 0 {
         let other = p.nodes[row.evidence.also].first;
-        if other < 0 || p.nodes[other].symbol != p.nodes[input].symbol { return false; }
+        if other < 0 { return false; }
+        // A shared return value permits two names only if composition
+        // selects the same relative interval. Require the complete
+        // storage walk as well, including exposure checks on each
+        // intermediate descriptor. Keep both sets of slice checks.
+        if p.nodes[other].symbol != view.root || p.nodes[input].symbol != view.root {
+            let second = perf_view(p, other, owner, true);
+            if second.root != view.root ||
+                second.returned != view.returned ||
+                second.low != view.low ||
+                second.high != view.high { return false; }
+            let left = perf_region(p, x, PerfPath {}, input, fuel);
+            let right = perf_region(p, x, PerfPath {}, other, fuel);
+            if left.root < 0 ||
+                left.root != right.root ||
+                left.field != right.field ||
+                left.axis != -1 ||
+                right.axis != -1 ||
+                left.offset != right.offset ||
+                !left.returned_view ||
+                !right.returned_view {
+                return false;
+            }
+        }
         let v = perf_query_view(p, x, input, owner, fuel);
         if v.root < 0 { return false; }
         let width = perf_snapshot_width(p, v);
@@ -289,7 +315,12 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
             row.detail = "No edit. A returned window of at most 24 bytes takes the short hash path. Sharing a short hash can lengthen the dependency chain.";
             return false;
         }
-        row.evidence.ownership = "same immutable returned slice binding";
+        row.evidence.ownership = if p.nodes[other].symbol == view.root &&
+            p.nodes[input].symbol == view.root {
+            "same immutable returned slice binding"
+        } else {
+            "same byte window of one immutable returned slice"
+        };
     }
     var count = 0;
     var calls = 0;

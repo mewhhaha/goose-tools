@@ -408,9 +408,9 @@ The **cost checks** for these proofs are separate.
 - Other queries need more work to justify reuse across stores. The hash must take
   its longer `hash_lanes` path, above 24 bytes. The four-byte limit still
   applies to `sum`. Other pairs across stores get no replacement.
-- For a returned byte window, both hashes must use the **same immutable
-  binding**. Follow the helper's checked return chain, composing both
-  endpoints through subviews and explicit scalar arguments. Require a
+- For a returned byte window, both hashes must read the **same byte interval
+  of one immutable result**. Follow the helper's checked return chain, composing
+  both endpoints through subviews and explicit scalar arguments. Require a
   finite end and at least 25 bytes. Independently resolve the underlying
   storage for every intervening write. In
   [hash_window.goose](tests/performance/hash_window.goose) the input
@@ -419,6 +419,14 @@ The **cost checks** for these proofs are separate.
   the shifted view. Two calls producing similar slices cannot establish
   binding identity. No caller samples establish non-aliasing between
   separate parameters.
+
+  For example, in [returned_subview.goose](tests/performance/returned_subview.goose),
+  `saved` starts at byte 3 and `mid` starts two bytes into `saved`.
+  Both `saved[5..37]` and `mid[3..35]` read bytes 8–39 of `data`.
+  Keep the original creation and bounds checks for every view, including
+  a declaration between the hashes. Resolve both names all the way to
+  storage. A different endpoint, exposed descriptor, opaque return, or
+  possible write to byte 8 blocks this edit. A write to byte 40 does not.
 - For `min` and `max`, require at least 16 bytes even on adjacent calls. Both
   conditionally update the best value. Changing the first comparison in `min`
   lost time across calls at lengths up to eight bytes. A four-byte `max`

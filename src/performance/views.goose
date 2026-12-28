@@ -7,6 +7,9 @@ struct PerfView {
     root: i64 = -1,
     low: i64 = 0,
     high: i64 = -1,
+    // Optional identity of one saved return value. Two invocations
+    // of the same helper are never the same snapshot.
+    returned: i64 = -1,
 }
 
 fn perf_endpoint(p: const Program&, id: i64) -> i64 {
@@ -134,7 +137,12 @@ fn perf_returned_binding(p: const Program&, arg: i64, owner: i64) -> i64 {
 // Follow *values*, not textual names. Compose each checked half-open
 // interval with its parent. All declarations and their bounds checks stay
 // in place, including the ones that could trap before the second query.
-fn perf_view(p: const Program&, id: i64, owner: i64) -> PerfView {
+fn perf_view(
+    p: const Program&,
+    id: i64,
+    owner: i64,
+    returns: bool = false
+) -> PerfView {
     let none = PerfView {};
     var r = PerfView {};
     var cursor = id;
@@ -168,6 +176,12 @@ fn perf_view(p: const Program&, id: i64, owner: i64) -> PerfView {
                 d.first >= 0 ||
                 d.right < 0 ||
                 p.nodes[d.right].next >= 0 { return none; }
+            if returns && perf_call(p, d.right) {
+                r.returned = perf_returned_binding(p, cursor, owner);
+                if r.returned < 0 { return none; }
+                r.root = n.symbol;
+                return r;
+            }
             if perf_snapshot(p, d.right, owner) {
                 r.root = n.symbol;
                 return r;
@@ -194,15 +208,20 @@ fn perf_view(p: const Program&, id: i64, owner: i64) -> PerfView {
     return none;
 }
 
-fn perf_same_input(p: const Program&, left: i64, right: i64) -> bool {
+fn perf_same_input(
+    p: const Program&,
+    left: i64,
+    right: i64,
+    returns: bool = false
+) -> bool {
     if left < 0 || right < 0 { return false; }
     let a = p.nodes[left];
     let b = p.nodes[right];
     if a.symbol < 0 || b.symbol < 0 || a.type_id != b.type_id { return false; }
     if a.symbol == b.symbol { return true; }
     let owner = p.symbols[a.symbol].owner;
-    let x = perf_view(p, left, owner);
-    let y = perf_view(p, right, owner);
+    let x = perf_view(p, left, owner, returns);
+    let y = perf_view(p, right, owner, returns);
     return x.root >= 0 && x.root == y.root && x.low == y.low && x.high == y.high;
 }
 

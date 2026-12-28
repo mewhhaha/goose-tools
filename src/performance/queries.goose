@@ -248,9 +248,7 @@ fn perf_query(
         if s.owner != owner ||
             s.type_id != a.type_id ||
             s.flags != S_PARAMETER &&
-            (!views ||
-                perf_view(p, arg, owner).root < 0 &&
-                (name != "hash" || perf_returned_binding(p, arg, owner) < 0)) {
+            (!views || perf_view(p, arg, owner, name == "hash").root < 0) {
             return "";
         }
         let t = p.types[a.type_id];

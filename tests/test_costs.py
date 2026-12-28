@@ -2926,6 +2926,72 @@ fn main(){var x:u8[8192]=[0;8192];var y:u8[8192]=[1;8192];read(x,y,0,1);}"""
             with self.subTest(term=term):
                 self.assertEqual(self.run_lint(code,0),[])
 
+    def test_hash_projections_of_one_return_value(self):
+        src="""import std;
+fn take(data:const u8[:],lo:i64,hi:i64)->const u8[:]{return data[lo..hi];}
+fn tail(data:const u8[:],lo:i64)->const u8[:]{return data[lo..];}
+fn go(z:u8[:],peer:u8[:]){
+ let h=SAVED;let x=LEFT;BEFORE
+ let a=hash(x);STORE AFTER let b=hash(y);print(a,b,z);
+}
+fn main(){var x:u8[80]=[7;80];var y:u8[80]=[3;80];go(x,y);go(x,x);}"""
+        for saved,left,second in [
+            ("take(z,3,74)","h[5..37]","let y=h[5..37];"),
+            ("take(z,3,74)","h[5..37]","let m=h[2..39];let y=m[3..35];"),
+            ("take(z,3,40)","h[5..]","let y=x;"),
+            ("take(z[1..],2,39)","h[5..]","let m=h[1..];let y=m[4..];"),
+            ("tail(z,3)","h[5..37]","let m=h[1..37];let y=m[4..];"),
+            ("tail(take(z,1,71),2)","h[5..37]","let m=h[1..];let y=m[4..36];"),
+        ]:
+            for late in (False,True):
+                for at in (7,8,39,40):
+                    with self.subTest(saved=saved,left=left,second=second,late=late,at=at):
+                        code=(src.replace("SAVED",saved).replace("LEFT",left)
+                              .replace("BEFORE","" if late else second).replace("AFTER",second if late else "")
+                              .replace("STORE",f"z[{at}]=7;"))
+                        row=self.verify(code,"duplicate-hash",at in (7,40),"overlapping-store")
+                        e=row["evidence"]
+                        self.assertEqual(e["readBytes"],{"start":8,"end":40})
+                        self.assertEqual(e["storeBounds"],{"start":at,"end":at+1})
+                        if "fix" in row:
+                            self.assertEqual(e["minimum"],32)
+                            self.assertEqual(row["fix"]["newText"],"a")
+                            self.assertIn(second,edit(code.encode(),[row["fix"]]).decode())
+
+    def test_hash_projections_require_same_checked_snapshot(self):
+        src="""import std;
+fn take(s:const u8[:],lo:i64,hi:i64)->const u8[:]{return s[lo..hi];}
+fn touch(s:const u8[:])->const u8[:]{print(2);return s[3..74];}
+fn go(z:u8[:],peer:u8[:],n:i64){
+ let h=take(z,3,74);let x=h[5..37];SECOND
+ let a=hash(x);STORE let b=hash(y);print(a,b,z);
+}
+fn main(){var x:u8[80]=[7;80];var y:u8[80]=[3;80];go(x,y,5);}"""
+        normal=src.replace("SECOND","let y=h[5..37];")
+        row=self.verify(normal.replace("STORE",""),"duplicate-hash",True)
+        self.assertIn("one immutable returned slice",row["evidence"]["ownership"])
+        self.verify(normal.replace("STORE","peer[7]=3;"),"duplicate-hash",False,"possible-overlap")
+        self.verify(normal.replace("STORE","").replace("5..37","5..29"),
+                    "duplicate-hash",False,"short-input")
+        for code in [
+            src.replace("SECOND",s) for s in (
+                "let y=h[6..38];","let y=h[5..36];","let y=h[n..37];",
+                "let y=h[5..];","var y=h[5..37];","let y=take(z,8,40);",
+                "let m=take(z,3,74);let y=m[5..37];",
+                "let m=take(peer,3,74);let y=m[5..37];",
+                "let m=h[1..];let r=&m;let y=m[4..36];print(r.len);",
+                "let y=h[5..37];let r=&x;print(r.len);",
+            )
+        ]+[
+            normal.replace("take(z,3,74)","touch(z)"),
+            normal.replace("take(z,3,74)","take(z,n,74)"),
+            normal.replace("let h=","var h="),
+            normal.replace("hash(","sum("),
+            normal.replace("STORE","let another=take(z,3,74);"),
+        ]:
+            with self.subTest(code=code):
+                self.assertEqual(self.run_lint(code.replace("STORE",""),0),[])
+
     def test_hash_of_a_returned_window(self):
         src = """import std;
 fn take(z:const u8[:],lo:i64,hi:i64)->const u8[:]{return z[lo..hi];}

@@ -188,6 +188,20 @@ def check_runtime_controls(path):
     short = strided.replace(b"data[0..16]", b"data[0..15]")
     assert short != strided
     check(path, "strided-bounds", short, 3, b"index")
+    views = COSTS.with_name("returned_subview.goose").read_bytes()
+    stale_hash(path, views, b"let f = hash(other);", b"let f = e;", "subview-overlap")
+    # Keep both the helper and the subview checks. Only the second
+    # input is too short to create the requested view.
+    check(path, "subview-bounds", b"""import std;
+fn tail(s:const u8[:])->const u8[:]{return s[1..];}
+fn read(s:const u8[:]){
+    let saved=tail(s);print(saved.len);
+    let x=saved[3..28];let a=hash(x);
+    let middle=saved[1..];let y=middle[2..27];let b=hash(y);
+    print(a,b);
+}
+fn main(){var x:u8[29]=[7;29];read(x);read(x[..28]);}
+""", 1, b"slice")
     tiled = COSTS.with_name("tiled_store.goose").read_bytes()
     stale_hash(path, tiled, b"let f = hash(key);", b"let f = e;", "tiled-overlap")
     # Reach the helper once, then pass an empty row. The store must

@@ -112,12 +112,13 @@ fn perf_quiet(p: const Program&, id: i64) -> bool {
 fn perf_same_inputs(
     p: const Program&,
     a: Node,
-    b: Node
+    b: Node,
+    returns: bool
 ) -> bool {
     var x = a.first;
     var y = b.first;
     while x >= 0 && y >= 0 {
-        if !perf_same_input(p, x, y) { return false; }
+        if !perf_same_input(p, x, y, returns) { return false; }
         x = p.nodes[x].next;
         y = p.nodes[y].next;
     }
@@ -235,7 +236,7 @@ fn perf_pair(
         !perf_same_input(p, a.first, b.first) &&
         perf_same_input(p, a.first, p.nodes[b.first].next) &&
         perf_same_input(p, b.first, p.nodes[a.first].next);
-    if !reversed && !perf_same_inputs(p, a, b) { return false; }
+    if !reversed && !perf_same_inputs(p, a, b, same && name == "hash") { return false; }
     if first.test != 0 || second.test != 0 && a.type_id == TYPE_BOOL {
         return perf_boolean_pair(
             p,
@@ -323,8 +324,15 @@ fn perf_pair(
     return true;
 }
 
-// Only long duplicate hashes have a cost check for keeping a result
-// live across forwarding calls. Retain all binding names for shadowing.
+// Only long duplicate hashes have cost data for keeping a result live
+// across forwarding calls or projections of saved return values.
+// Retain all binding names for shadowing.
+fn perf_keep_hashes(past: PerfQuery[>..]&) {
+    for &earlier in past {
+        if earlier.name != "hash" { earlier.name = ""; }
+    }
+}
+
 fn perf_store_window(
     p: const Program&,
     id: i64,
@@ -335,11 +343,7 @@ fn perf_store_window(
     if !perf_call(p, id) { return false; }
     var path = PerfPath {};
     if perf_store_helper(p, id, owner, path) < 0 { return false; }
-    if path.count > 1 {
-        for &earlier in past {
-            if earlier.name != "hash" { earlier.name = ""; }
-        }
-    }
+    if path.count > 1 { perf_keep_hashes(past); }
     return true;
 }
 
@@ -405,10 +409,14 @@ fn perf_bindings(
                 q.name = "";
             }
         }
-        if q.name.len == 0 && !perf_quiet(p, n.right) && perf_view(p, n.right, owner).root < 0 {
-            past.clear();
-            pos = 0;
-            continue;
+        if q.name.len == 0 && !perf_quiet(p, n.right) {
+            let view = perf_view(p, n.right, owner, true);
+            if view.root < 0 {
+                past.clear();
+                pos = 0;
+                continue;
+            }
+            if view.returned >= 0 { perf_keep_hashes(past); }
         }
         // A later let may hide a previous result even when the new
         // declaration is itself eligible for a different replacement.

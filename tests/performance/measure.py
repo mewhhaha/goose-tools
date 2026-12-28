@@ -913,6 +913,29 @@ fn main(){
     }
     print(total);
 }""", "let b=hash(key);", "let b=a;"),
+    "duplicate-hash/subview": ("""
+import std;
+fn cut(s:const u8[:],lo:i64,hi:i64)->const u8[:]{return s[lo..hi];}
+fn update(z:u8[:],q:u8)->i64{
+    let base=cut(z,2,41);
+    let left=base[4..36];
+    let a=hash(left);
+    z[5]=q;
+    let tail=base[1..37];
+    let right=tail[3..35];
+    let b=hash(right);
+    return ((a%257) as! i64)+((b%239) as! i64);
+}
+fn main(){
+    var z:u8[>..]=[];z.resize(43,83);
+    var total=3;
+    for it in 131072{
+        z[6+it%32]=it as! u8;
+        total+=update(z,(it*17+2) as! u8);
+        total+=z[5];
+    }
+    print(total);
+}""", "let b=hash(right);", "let b=a;"),
     "duplicate-hash/tile": ("""
 import std;
 fn update(z:u8[:],r:i64,col:i64,q:u8)->i64{
