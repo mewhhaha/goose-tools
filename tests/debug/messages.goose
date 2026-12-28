@@ -11,7 +11,9 @@ thread_fn producer(job: i64) {
 thread_fn consumer() {
     let job = qget<i64>();
     let seen = read_slot(0);
-    if job == seen { dispatch(job); }
+    if job == seen {
+        dispatch(job);
+    }
 }
 
 fn main() {

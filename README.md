@@ -1,24 +1,32 @@
 # goose-tools
 
-A formatter, language server and [interactive worker debugger](#interactive-worker-debugger)
+A formatter, linter, language server and [interactive worker debugger](#interactive-worker-debugger)
 for [Goose](https://github.com/aardappel/goose), written in Goose. You can build
 them without an upstream Goose installation.
 
 ```sh
 ./build.sh                          # Linux x86-64; fetches pinned tools
-bin/goose-tools fmt src             # rewrite files in the standard layout
-bin/goose-tools fmt --check src     # list the files that are not
+bin/goose-tools fmt src             # rewrite files in the project layout
+bin/goose-tools fmt --check src     # list files that need formatting
+bin/goose-tools fmt --diff src      # preview the formatting patch
+bin/goose-tools lint src/main.goose # check a program and its imports
 bin/goose-tools lsp                 # for an editor to start
 ```
 
 `goosew` compiles it to WebAssembly and `wtime-aot` that to one sandboxed executable. The pinned releases are in
-`build.sh`. The launcher gives the formatter and language server access to files and `$PWD`.
+`toolchain.sh`. The launcher gives the formatter, linter and language server access to files and `$PWD`.
 
 ## Formatter
 
-`fmt` takes the options of upstream `goose format`: files, directories, `-` for standard input, `--check` and
-`--verify`. Its output is byte for byte upstream's, as of commit `6a4acbf`. It exits 0 for formatted, 1 where `--check`
-found a file that is not, and 2 for an error.
+There is [one layout for review](STYLE.md) in the CLI and editor. It keeps field names and comments
+independent of neighboring lines, splits long conditions and keeps expanded lists vertical.
+Formatting never runs lint.
+
+`fmt` accepts files, directories, `-` for standard input, `--check`, `--diff` and `--verify`. It exits 0 for
+formatted, 1 when `--check` or `--diff` finds differences, and 2 for an error. The read-only `--diff`
+preview uses the editor’s token and comment positions to align repeated lines. It sorts and deduplicates
+input paths, shows three context lines and never emits a partial patch on a formatting error. When migrating a repository, make
+the initial formatting pass a separate commit so reviewers can skip it.
 
 With `GOOSE_UPSTREAM` set to `bin/goose-tools`, `goosew fmt` uses it:
 
@@ -26,13 +34,147 @@ With `GOOSE_UPSTREAM` set to `bin/goose-tools`, `goosew fmt` uses it:
 GOOSE_UPSTREAM=$PWD/bin/goose-tools goosew fmt src
 ```
 
-Where it differs from upstream:
+Compatibility and limits
 
-- It accepts `x[n as i64..m]`, as goosew does.
+- The layout differs from upstream Goose. It accepts `x[n as i64..m]`, as goosew does.
 - It checks syntax only. A few files that upstream refuses for their meaning, such as two types of one name, format.
 - Code nested more than about 2,000 brackets deep is an error.
 - It does not write through a symbolic link, and cannot see that writing standard output failed.
 - It follows links to directories. One that leads back up is skipped.
+
+## Linter
+
+`bin/goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--performance-only] [--advice] [--explain-skipped] [--stdlib dir] entry.goose` checks one file and its imports from disk. Give the
+program's entry file so imports and calls have their usual context. Run once per program. It uses the same pinned
+goosew front end as the language server, including lifetime checks after a successful type check. It never writes
+fixes or fetches packages. The wrapper supplies the standard library unless you override it.
+
+| Rule ID | What the checker found |
+| --- | --- |
+| `redundant-cast` | A cast whose operand already has the type or converts implicitly in context |
+| `redundant-reference` | An explicit `&` initializing a field that already binds by reference |
+| `constant-comparison` | An ordering comparison decided by the range of an integer type |
+| `goose-warning` | Any other front-end warning, such as a deprecated call |
+| `goose-error` | A source, syntax, type or lifetime error |
+
+Library warnings are omitted. Use the rule IDs for CI. The checker supplies the message wording, which can change
+with a compiler update. Exit status is **0** for clean, **1** for warnings and **2** for errors, including bad
+arguments and unreadable input. Errors take precedence. Usage and setup failures go to stderr.
+
+Except with `--diff`, diagnostics go to stdout in order of absolute path, start, end, severity (errors first), rule and message.
+Text output uses one-based positions, for example
+
+```text
+/project/main.goose:7:20-7:22: warning[redundant-cast]: redundant `as i64`: n converts implicitly to i64
+```
+
+`--json` emits an array of objects with `path`, `rule`, `severity` (`warning`, `error` or opt-in `advice`), `range` and `message`.
+The range has LSP-style `start` and `end` positions with zero-based `line` and `character`. Both formats count UTF-8
+bytes and exclude the end. Each performance finding also includes `evidence.fact` and `evidence.range`,
+which identify a supporting token such as a prior lookup or the only read of a temporary.
+A clean run prints nothing in text mode and `[]` in JSON mode.
+
+```sh
+bin/goose-tools lint --advice tests/performance/costs.goose
+bin/goose-tools lint tests/lint/clean.goose              # exits 0
+bin/goose-tools lint --json tests/lint/warnings.goose    # three warnings, exits 1
+```
+
+For a CI gate that only needs diagnostics, run `bin/goose-tools lint --no-fixes --json entry.goose`.
+The ownership and cost checks still run. This mode omits replacements and skips the second compiler
+pass on proposed edits. Combine it with `--advice` or `--performance-only`. A patch
+request (`--diff`) is incompatible with `--json`, `--sarif` and `--no-fixes`.
+
+Use `bin/goose-tools lint --sarif entry.goose >lint.sarif` to generate a SARIF 2.1.0 report. Run from
+the repository root for relative file URIs. Files outside that directory use absolute file URIs.
+The report includes the rule catalogue, related locations for supporting evidence and the same
+checked fixes as JSON. SARIF counts one-based lines and UTF-16 code units, with the end excluded.
+Suggestions and skipped candidates appear as notes when requested. Choose one output format.
+Exit codes stay the same.
+
+The rule catalogue is built into the executable. Lookups work without an entry file or a checkout.
+
+```sh
+bin/goose-tools lint --list-rules
+bin/goose-tools lint --explain shift-left
+bin/goose-tools lint --json --list-rules
+```
+
+In JSON, `--list-rules` returns a sorted array and `--explain RULE` returns one object.
+`enabledByDefault` distinguishes the opt-in suggestions. `canFix` describes a rule's capability.
+Check the actual finding for a `fix` before offering a replacement.
+
+### Review a patch
+
+`--performance-only` hides compiler warnings and excludes them from the exit status. Parse, type and
+lifetime errors always fail the check. Combine it with `--advice` to inspect performance in an existing
+project. Advice alone exits 0.
+
+`lint --diff` sends diagnostics to stderr and writes a unified patch to stdout. Only checked performance
+edits enter the patch. A warning without an edit can still give exit status 1 with an empty patch.
+The linter rechecks all proposed edits together against in-memory copies of the entry and imports
+before offering them in **any** output format. If the combined trial fails, it withholds replacements.
+In diff mode that failure exits 2. A successful recheck establishes that the program checks, while the
+[rule contracts](PERFORMANCE.md#why-the-query-edits-are-narrow) explain why each substitution is valid.
+
+Run both preview commands from the project root for Git paths. Files outside that directory use
+absolute display paths. Standard input uses `<stdin>`. Review a patch against the same snapshot.
+
+```sh
+bin/goose-tools lint --performance-only --advice tests/performance/buffers.goose
+# The fixture below triggers four warnings. Check the patch without editing anything.
+status=0
+bin/goose-tools lint --diff tests/performance/relations.goose >build/review.patch || status=$?
+test "$status" -eq 1 && git apply --check build/review.patch
+```
+
+### Performance
+
+After type and lifetime checking, 30 rules can warn about repeated work and supply a JSON `fix`
+with a source `range` and `newText`. Each rule has a [safety argument](PERFORMANCE.md) and
+the linter can withhold an otherwise legal change on cost grounds. For example, a short loop
+can run faster than setting up a bulk copy. A wide load can stall behind a narrow store
+through a different view of the same bytes. Even when two queries read identical
+bytes, sharing a result can slow down later divisions. Check the effect on your actual workload.
+`python3 -B tests/performance/measure.py wide-byte-load --rounds 32 --json` compares
+the CLI edits with the originals and shows counterexamples that lint leaves alone.
+Add `--require-gain` to flag CLI edits that lack a majority of faster pairs in
+either execution order for elapsed time or CPU time in either profile.
+See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
+
+For a trusted, standalone benchmark, [verify the actual patch](PERFORMANCE.md#check-a-workload-before-taking-a-patch)
+with `bin/goose-tools verify-gain /path/to/bench.goose --diff`.
+This separate command **executes** the benchmark. Ordinary lint never does.
+Repeat `--input FILE` to test different stdin cases independently. The whole
+patch and every edit must pass in both compiler profiles on each input.
+For up to four edits it tests every way to add one edit. It withholds
+the patch if output changes, if the gains are inconsistent or if the 90th
+percentile gets slower. Use `--json` to see the raw timings. Allow for
+startup cost and choose inputs that represent your workload.
+
+Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
+Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.
+When available, `evidence.blocker` points to the store, use or call that stopped the edit.
+A lower bound can have a `threshold` and an upper bound can have a `ceiling`, both in
+the units of `evidence.metric`.
+Add `--advice` to see the same checks for optional suggestions. Unrecognized or unsafe
+patterns can be silent in both modes.
+
+```sh
+bin/goose-tools lint --explain-skipped --performance-only tests/performance/runtime_controls.goose
+bin/goose-tools lint --explain-skipped --performance-only tests/performance/shrink.goose
+bin/goose-tools lint --json tests/performance/disjoint.goose
+```
+
+Lint never writes files. Apply independent edits to the exact input snapshot in descending byte
+order and recheck the result.
+
+`--advice` enables 90 more rules for loop work, buffers, materialization, repeated passes and
+dictionaries. Some observations describe a cost without recommending a substitution. For example,
+pre-sizing a conversion loop can add an initialization pass even on large inputs. Advice never
+carries edits or affects the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
+evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from
+the compiler diagnostics. Editor formatting, including on save, uses the [same layout](STYLE.md) as `fmt`.
 
 ## Language server
 
@@ -282,8 +424,13 @@ Debug guests always use checked `-O0`.
 ## Tests
 
 ```sh
+GOOSEW_DAEMON=0 GOOSE_TEST_PERFORMANCE=1 GOOSE_OPT=-O2 ./build.sh
+python3 tests/test_opinionated.py
 python3 tests/test_format.py
 python3 tests/test_lsp.py
+python3 tests/test_lint.py
+python3 tests/test_performance.py
+python3 tests/test_costs.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.

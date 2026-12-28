@@ -15,8 +15,14 @@ mkdir -p build
 work=$(mktemp -d build/frontend.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 git init -q "$work"
-git -C "$work" fetch -q --depth 1 "${GOOSE_TO_WASM:-https://github.com/mewhhaha/goose-to-wasm}" "$commit"
-git -C "$work" checkout -q "$commit" -- selfhost LICENSE
+git -C "$work" remote add origin "${GOOSE_TO_WASM:-https://github.com/mewhhaha/goose-to-wasm}"
+# The pinned tree includes large compiler fixtures. Only the files below
+# participate in checking, so let Git fetch their blobs on demand.
+git -C "$work" fetch -q --depth 1 --filter=blob:none origin "$commit"
+files=(/LICENSE)
+for m in "${modules[@]}"; do files+=("/selfhost/$m.goose"); done
+git -C "$work" sparse-checkout set --no-cone "${files[@]}"
+git -C "$work" checkout -q --detach "$commit"
 
 imports=""
 for m in "${modules[@]}"; do imports+="s/^import $m;/import frontend.$m;/;"; done
@@ -43,6 +49,17 @@ edit "$work/out/checker_rendering.goose" "p.nodes[destination].type_id = render_
     "let output_type = render_output_type(p) as i32; p.nodes[destination].type_id = output_type;"
 edit "$work/out/checker_rendering.goose" "p.nodes[descriptor].right = operation_type(p, render_reference(p, type_id), token) as i32;" \
     "let described = operation_type(p, render_reference(p, type_id), token) as i32; p.nodes[descriptor].right = described;"
+# Do not synthesize equality on an unresolved record. The helper looks up
+# the type of every field to decide between value and reference equality.
+edit "$work/out/checker.goose" 'return check_lower_operation(p, c, node, left, right, op_result, T_EQ);' \
+    'if p.diagnostics.len > 0 && p.types[op_result].kind == TY_STRUCT {
+                var field = p.types[op_result].first;
+                while field >= 0 {
+                    if p.nodes[field].type_id < 0 && (p.nodes[field].flags & F_PAD) == 0 { return -1; }
+                    field = p.nodes[field].next;
+                }
+            }
+            return check_lower_operation(p, c, node, left, right, op_result, T_EQ);'
 cp "$work/LICENSE" "$work/out/LICENSE"
 echo "$stamp" >"$work/out/STAMP"
 rm -rf src/frontend

@@ -3,14 +3,31 @@ import std;
 import os;
 
 // Paths, one after the other in `text`.
-struct PathSpan { start: i64, end: i64 }
-root struct Paths { text: u8[>..] = [], spans: PathSpan[>..] = [] }
-fn add_path(f: Paths&, dir: const u8[:], name: const u8[:]) {
+struct PathSpan {
+    start: i64,
+    end: i64
+}
+
+root struct Paths {
+    text: u8[>..] = [],
+    spans: PathSpan[>..] = []
+}
+
+fn add_path(
+    f: Paths&,
+    dir: const u8[:],
+    name: const u8[:]
+) {
     let start = f.text.len;
     f.text.append(dir);
-    if dir.len > 0 && name.len > 0 && dir[dir.len - 1] != '/' { f.text.push('/'); }
+    if dir.len > 0 && name.len > 0 && dir[dir.len - 1] != '/' {
+        f.text.push('/');
+    }
     f.text.append(name);
-    f.spans.push(PathSpan { start: start, end: f.text.len });
+    f.spans.push(PathSpan {
+        start: start,
+        end: f.text.len
+    });
 }
 
 // Appends the parts of `path` to `out`, "." and ".." resolved by name.
@@ -22,8 +39,12 @@ fn add_parts(path: const u8[:], out: u8[>..]&) {
         from = i + 1;
         if part.len == 0 || part == "." { continue; }
         if part == ".." {
-            while out.len > 0 && out[out.len - 1] != '/' { out.pop(); }
-            if out.len > 0 { out.pop(); }
+            while out.len > 0 && out[out.len - 1] != '/' {
+                out.pop();
+            }
+            if out.len > 0 {
+                out.pop();
+            }
             continue;
         }
         out.push('/');
@@ -45,7 +66,10 @@ fn has_parent_part(path: const u8[:]) -> bool {
 // goes up through "..", so such a path becomes an absolute one without.
 // False where that needs a working directory and $PWD does not say it.
 fn plain_path(path: const u8[:], out: u8[>..]&) -> bool {
-    if !has_parent_part(path) { out.append(path); return true; }
+    if !has_parent_part(path) {
+        out.append(path);
+        return true;
+    }
     return absolute_path(path, out);
 }
 
@@ -57,15 +81,23 @@ fn absolute_path(path: const u8[:], out: u8[>..]&) -> bool {
         add_parts(cwd, out);
     }
     add_parts(path, out);
-    if out.len == 0 { out.push('/'); }
+    if out.len == 0 {
+        out.push('/');
+    }
     return true;
 }
 
 // The directory a path is in, without its slash (but for "/").
 fn directory_of(path: const u8[:]) -> const u8[:] {
     var end = 0;
-    for c, i in path { if c == '/' { end = i; } }
-    return if end == 0 { path[..min(1, path.len)] } else { path[..end] };
+    for c, i in path {
+        if c == '/' {
+            end = i;
+        }
+    }
+    return if end == 0 {
+        path[..min(1, path.len)]
+    } else { path[..end] };
 }
 
 // Reads standard input to its end. goosew v2026.6-18 loses data where one

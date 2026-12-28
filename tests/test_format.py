@@ -1,4 +1,4 @@
-"""The formatter: upstream's layout cases, the command line, and hard input."""
+"""The formatter: project layout cases, the command line, and hard input."""
 import os
 import subprocess
 import tempfile
@@ -9,7 +9,7 @@ from format_cases import GOLDEN
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "bin/goose-tools"
-MESSY, TIDY = "fn f(){a;}\n", "fn f() { a; }\n"
+MESSY, TIDY = "fn f(){a;}\n", "fn f() {\n    a;\n}\n"
 
 
 def fmt(*args, stdin="", cwd=None):
@@ -29,7 +29,8 @@ class Layout(unittest.TestCase):
     def test_range_after_cast(self):
         # goosew accepts this; upstream reads the type as `i64..` and fails.
         source = "fn f(a: u8[:], n: u32) -> u8[:] { return a[n as i64..n as i64 + 1]; }\n"
-        self.assertEqual(fmt(stdin=source), (0, source, ""))
+        want = "fn f(a: u8[:], n: u32) -> u8[:] {\n    return a[n as i64..n as i64 + 1];\n}\n"
+        self.assertEqual(fmt(stdin=source), (0, want, ""))
 
     def test_deep_brackets(self):
         depth = 1000
@@ -59,7 +60,9 @@ class Layout(unittest.TestCase):
     def test_large_stdin(self):
         source = "".join(f"fn g{i}() -> i64 {{ return {i}; }}\n" for i in range(20000))
         code, out, _ = fmt(stdin=source)
-        self.assertEqual((code, out), (0, source))
+        want = "\n".join(f"fn g{i}() -> i64 {{\n    return {i};\n}}\n" for i in range(20000))
+        self.assertEqual(code, 0)
+        self.assertEqual(out, want)
 
 
 class CommandLine(unittest.TestCase):

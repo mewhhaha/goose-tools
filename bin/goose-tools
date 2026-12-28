@@ -3,6 +3,12 @@
 # and LSP keep their existing file and working-directory access.
 root=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd) || exit 2
 build=$root/build
+# Running a trusted benchmark is a separate host command. No lint
+# option, input program or editor request can invoke it.
+if [ "${1-}" = verify-gain ]; then
+    shift
+    exec bash "$root/bench/run.sh" "$@"
+fi
 if [ "${1-}" = debug ]; then
     shift
     if [ "$#" -eq 0 ] || [ "$1" = --help ]; then
@@ -19,8 +25,9 @@ if [ "${1-}" = debug ]; then
     [ -x "$build/debug.elf" ] || { echo 'Run ./build.sh --debug first' >&2; exit 2; }
     exec bash "$root/debug/interactive.sh" "$build/debug.elf" "$@"
 fi
-if [ "${1-}" = lsp ]; then
+if [ "${1-}" = lsp ] || [ "${1-}" = lint ]; then
+    command=$1
     shift
-    set -- lsp --stdlib "$build/stdlib" "$@"
+    set -- "$command" --stdlib "$build/stdlib" "$@"
 fi
 exec "$build/goose-tools.elf" --allow-files / --allow-env PWD -- "$@"
