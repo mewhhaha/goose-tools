@@ -248,6 +248,7 @@ struct PerfSearch {
     position: bool = false,
     repeated: bool = false,
     repeated_at: i64 = -1,
+    repeated_window: bool = false,
     minimum: i64 = 9223372036854775807,
     maximum: i64 = 0,
     gap: i64 = 9223372036854775807,
@@ -427,11 +428,16 @@ recursive fn perf_fits_on(
             result.direction,
             result.audit.fuel
         );
-        // A successful early match can still lose. On constant inputs
-        // inside a loop, making a cheap boundary test wait on the index
-        // took longer even when it removed calls and byte loads.
-        if result.boundary && !result.repeated && left.root < 0 && right.root < 0 {
+        // A boundary test can finish at its first byte. At the second
+        // start, the search can still compare the whole needle. Making
+        // the cheap test wait has lost time for both directions in loops.
+        // Match repetition to THIS pair. A repeated exact fit elsewhere
+        // must not disqualify an independent single call with two starts.
+        // With two literals even a first-position hit has lost time.
+        let constants = left.root < 0 && right.root < 0;
+        if result.boundary && !result.repeated && (constants || work == 2) {
             result.repeated = perf_repeated_pair(p, x, path, site, result);
+            result.repeated_window = result.repeated && !constants;
         }
         if work > result.starts {
             result.starts = work;
@@ -577,12 +583,19 @@ fn perf_search_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> 
             // An adjacent predicate pair can eliminate find altogether.
             // If that is impossible, retaining find for two booleans
             // has lost even when the second start was a guaranteed hit.
-            let ceiling = if row.rule == "reuse-prefix-test" { 1 } else { PERF_SEARCH_LIMIT };
+            let loop_window = result.repeated_window && result.starts == 2;
+            let ceiling = if row.rule == "reuse-prefix-test" || loop_window { 1 } else {
+                PERF_SEARCH_LIMIT
+            };
             row.evidence.ceiling = ceiling;
             if result.starts > ceiling {
-                row.evidence.blocker = result.limiting_call;
+                row.evidence.blocker = if loop_window { result.repeated_at } else {
+                    result.limiting_call
+                };
                 row.evidence.skipped = "search-window";
-                row.detail = if ceiling == 1 {
+                row.detail = if loop_window {
+                    "No edit. A second candidate can compare the entire needle while the boundary test can stop at one byte. Reusing the index has slowed this case in a loop. A single candidate on each repeated path was not established."
+                } else if ceiling == 1 {
                     "No edit. Keeping find for two prefix tests took longer even with a guaranteed hit at the second start. The scan could not be removed as part of this pair."
                 } else {
                     "No edit. A long first search can dominate a cheap second test. Reuse was slower in measured examples. A short enough search was not established for every call."

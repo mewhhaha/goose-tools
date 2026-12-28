@@ -418,6 +418,32 @@ fn main() {
 """.replace("READ", old).replace("INDEX", str(index)), old, new)
 
 
+def two_starts(reverse):
+    # The boundary can fail on the first byte. The other start compares
+    # all 128. Keep the two searches separate in these repeated cases.
+    first, second, fix, seed = (
+        ("rfind(s,t)", "ends_with(s,t)", "a >= 0 && a + t.len == s.len", "t[0]=98;")
+        if reverse else ("find(s,t)", "starts_with(s,t)", "a == 0", ""))
+    source = f"""
+import std;
+fn pair(s:const u8[:],t:const u8[:])->i64{{
+    let a={first};
+    let b={second};
+    return a+(if b{{3}}else{{0}});
+}}
+fn main(){{
+    var s:u8[>..]=[];s.resize(129,97);
+    var t:u8[>..]=[];t.resize(128,97);
+    var total=0;
+    for it in 393216{{
+        s[0]=98;{seed}
+        total+=pair(s,t);
+    }}
+    print(total);
+}}"""
+    return source, "let b="+second, "let b="+fix
+
+
 def early_match():
     source, old, new = query("position(s,q)", "contains(s,q)", HIT, "a >= 0")
     return (source.replace("in 96", "in 1048576")
@@ -1749,6 +1775,8 @@ fn main(){
     print(total);
 }
 """, "let b = ends_with(s,t);", "let b = a >= 0 && a + t.len == s.len;"),
+    "reuse-prefix/two-starts": two_starts(False),
+    "reuse-suffix/two-starts": two_starts(True),
     "reuse-prefix/distant": ("""
 import std;
 fn pair(s:const u8[:],t:const u8[:])->i64{
@@ -1998,6 +2026,7 @@ CONTROLS = {
     "duplicate-scan/empty-needle", "duplicate-scan/two-literals",
     "duplicate-scan/branch-mask", "duplicate-scan/changing-key", "duplicate-scan/two-targets",
     "duplicate-boundary/literals", "duplicate-boundary/too-long",
+    "reuse-prefix/two-starts", "reuse-suffix/two-starts",
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",
     "resize-zero/index", "resize-zero/expression",

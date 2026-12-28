@@ -149,8 +149,8 @@ site, use `--explain-skipped`. Lint never times or runs the target.
 | `duplicate-comparison` | Same lexicographic byte comparison twice | Reuse the first i64. | Both results must have live uses. A divide or remainder can turn sharing into a longer dependency chain. |
 | `duplicate-membership` | Same byte `contains` twice | Reuse the first boolean. | Across a write, require four initial nonmatching bytes and prove that the intervening stores miss the input. |
 | `reuse-membership` | `position(s,q)` then `contains(s,q)` with four initial nonmatching bytes | Test `index >= 0`. | An immediate hit can be cheaper. Check the first four bytes and every write that could change them. |
-| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a bounded first search | Test `first == 0`. | Waiting for the index can be slower than testing the boundary independently. Allow at most two candidate starts in the first search. |
-| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a bounded first search | Test `last >= 0 && last + t.len == s.len`. | Count starts from the right. Withhold the edit when the reverse search may have to visit more than two positions. |
+| `reuse-prefix` | `find(s,t)` then `starts_with(s,t)` with a bounded first search | Test `first == 0`. | A prefix can fail at byte one while the next candidate compares the whole needle. Require at most one start on repeated paths and two elsewhere. |
+| `reuse-suffix` | `rfind(s,t)` then `ends_with(s,t)` with a bounded first search | Test `last >= 0 && last + t.len == s.len`. | Count from the right. A suffix can fail immediately and the reverse scan still has work left. Allow one start on repeated paths and at most two elsewhere. |
 | `reverse-comparison` | `compare(s,t)` then `compare(t,s)` | Negate the preceding order. | Negating the order still makes the second use wait for the first. Reject dependent division and unobserved results. |
 | `reuse-search-hit` | Both byte searches only need to agree on a hit | Test the earlier index or reuse the earlier boolean. | Check that the needle is nonempty and fits. If the first search must remain, bound its work before sharing the hit. |
 | `reuse-byte-test` | Equivalent byte tests with four initial nonmatching bytes | Reuse the boolean with the correct polarity. | Keep both tests if an early byte match is possible or a caller can discard either result. |
@@ -351,6 +351,15 @@ The **cost checks** for these proofs are separate.
   unchanged const slice parameters. For literals, the checker supplies the
   decoded bytes of short patterns for an exact comparison. Take the largest bound
   over paired callers and flag the limiting call with `search-window`.
+  For an index followed by a prefix or suffix test, tighten the ceiling to
+  one on each repeated path. Consider a 129-byte buffer starting with
+  `b` followed by 128 copies of `a`. Searching for 128 copies of `a`
+  visits just two starts. The prefix test can stop at byte one. Reusing
+  the index makes the test wait for the full comparison at the second
+  start. That dependency has cost time in both directions. Check repetition
+  and the search bound on the same path. A separate call outside the loop
+  can still visit two starts. A second full search for a hit uses the
+  original two-start bound.
   For two prefix predicates, if the edit has to keep `find`, the ceiling falls
   to one. Keeping the scan for a guaranteed hit at the second position has
   also lost time. An adjacent pair that eliminates `find`, equal queries

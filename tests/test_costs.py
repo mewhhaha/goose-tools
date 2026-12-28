@@ -4454,6 +4454,51 @@ fn main(){var s:u8[>..]=[];s.resize(64,97);var t:u8[>..]=[];t.resize(4,98);
  print(run(ARG,s,t));}""".replace("ARG", arg)
                 self.verify(source, "prefix-test", allow, "needle-size")
 
+    def test_repeated_boundary_window(self):
+        for rule,first,second in [
+            ("reuse-prefix","find(s,t)","starts_with(s,t)"),
+            ("reuse-suffix","rfind(s,t)","ends_with(s,t)"),
+            ("reuse-search-hit","rfind(s,t)","find(s,t)>=0"),
+            ("reuse-search-hit","find(s,t)","rfind(s,t)>=0"),
+        ]:
+            for label,calls,guard,maximum in [
+                ("single","run(v,t);",False,2),
+                ("once","relay(v,t,1);",False,2),
+                ("one-start","relay(v[..128],t,8);",False,1),
+                ("first-view","relay(v,v[..128],8);",first.startswith("rfind"),2 if first.startswith("rfind") else 1),
+                ("last-view","relay(v,v[1..],8);",first.startswith("find"),2 if first.startswith("find") else 1),
+                ("inner","relay(v,t,2);",True,2),
+                ("outer","for i in 4{relay(v,t,1);}",True,2),
+                ("mixed","relay(v,t,1);relay(v[..128],t,2);",False,2),
+                ("mixed-back","relay(v[..128],t,2);relay(v,t,1);",False,2),
+                ("unsafe-first","relay(v,t,8);relay(v[..128],t,1);",True,2),
+                ("unsafe-last","relay(v[..128],t,1);relay(v,t,8);",True,2),
+                ("direct","for i in 8{run(v,t);}",True,2),
+                ("long","for i in 8{run(v,t[..127]);}",False,3),
+            ]:
+                source="""import std;
+fn run(s:const u8[:],t:const u8[:]){
+    let a=FIRST;let b=SECOND;print(a,b);
+}
+fn relay(v:const u8[:],t:const u8[:],n:i64){
+    for j in n{run(v,t);}
+}
+fn main(){
+    var v:u8[129]=[97;129];v[0]=98;
+    var t:u8[128]=[97;128];
+    CALLS
+}""".replace("FIRST",first).replace("SECOND",second).replace("CALLS",calls)
+                with self.subTest(rule=rule,first=first,case=label):
+                    tight = guard and rule != "reuse-search-hit"
+                    allowed = maximum<=2 and not tight
+                    row=self.verify(source,rule,allowed,"search-window")
+                    e=row["evidence"]
+                    self.assertEqual(e["maximum"],maximum)
+                    self.assertEqual(e["ceiling"],1 if tight else 2)
+                    if tight:
+                        self.assertIn("second candidate",row["message"])
+                        self.assertIn(e["blocker"]["range"]["start"]["line"],(5,10))
+
     def test_first_search_window(self):
         for rule, before, after in [
             ("reuse-prefix", "find(s,t)", "starts_with(s,t)"),
@@ -4516,7 +4561,10 @@ fn main(){
             ("alias", "for i in 12{run();}", 'let s="abcda";pass(s,"d");', False),
             ("in-pair", "run();", "CALL", False),
             ("in-pass", "run();", "CALL", False),
-            ("other", "run();for i in 12{data[0]=i as! u8;pass(data[..5],data[3..4]);}", "CALL", True),
+            # The single literal call can take two starts. Keep the
+            # second call independent. Its own repeated window matters.
+            ("other", "run();for i in 12{data[0]=i as! u8;pass(data[..5],data[4..5]);}", "CALL", True),
+            ("other-second", "run();for i in 12{data[0]=i as! u8;pass(data[..5],data[3..4]);}", "CALL", False),
         ]:
             with self.subTest(case=label):
                 source = """import std;
@@ -4531,7 +4579,8 @@ fn main(){var data:u8[>..]=[];data.resize(5,97);TOP}"""
                 if label == "in-pass":
                     source = source.replace("pair(x,y);", "for i in 12{pair(x,y);}")
                 source = source.replace("TOP", top).replace("BODY", helper.replace("CALL",'pass("abcda","d");'))
-                row = self.verify(source, "reuse-suffix", allow, "repeated-input")
+                reason = "search-window" if label=="other-second" else "repeated-input"
+                row = self.verify(source, "reuse-suffix", allow, reason)
                 self.assertEqual(row["evidence"]["maximum"], 2)
                 if not allow:
                     self.assertIn("blocker", row["evidence"])
