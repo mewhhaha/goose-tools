@@ -14,7 +14,7 @@ bin/goose-tools lsp                 # for an editor to start
 ```
 
 `goosew` compiles it to WebAssembly and `wtime-aot` that to one sandboxed executable. The pinned releases are in
-`build.sh`. The launcher gives the formatter, linter and language server access to files and `$PWD`.
+`toolchain.sh`. The launcher gives the formatter, linter and language server access to files and `$PWD`.
 
 ## Formatter
 
@@ -143,11 +143,14 @@ either execution order for elapsed time or CPU time in either profile.
 See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
 
 For a trusted, standalone benchmark, [verify the actual patch](PERFORMANCE.md#check-a-workload-before-taking-a-patch)
-with `python3 -B tests/performance/verify_gain.py /path/to/bench.goose --diff`.
-This separate command **executes** the benchmark. It requires a consistent gain
-with matching output in both profiles for the full patch and for each edit
-tested both alone and on top of all the others.
-Repeat `--input FILE` to require the gain on each supplied stdin case separately.
+with `bin/goose-tools verify-gain /path/to/bench.goose --diff`.
+This separate command **executes** the benchmark. Ordinary lint never does.
+Repeat `--input FILE` to test different stdin cases independently. The whole
+patch and every edit must pass in both compiler profiles on each input.
+For up to four edits it tests every way to add one edit. It withholds
+the patch if output changes, if the gains are inconsistent or if the 90th
+percentile gets slower. Use `--json` to see the raw timings. Allow for
+startup cost and choose inputs that represent your workload.
 
 Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
 Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.

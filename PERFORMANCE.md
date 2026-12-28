@@ -1206,21 +1206,26 @@ stores rise. Use the uninstrumented timing script for wall time.
 
 For a stronger test, use a **trusted** standalone Goose benchmark with fixed inputs and
 a printed checksum. The following command **compiles and runs the benchmark** on
-Linux x86-64. Normal lint never runs it. Use the same toolchain as above. The file is
-copied into a temporary directory. Use only the standard library. Avoid sibling
+Linux x86-64. Normal lint never runs it. Use Python 3 and run `./build.sh` first.
+The launcher uses the build's compiler lookup without downloading anything.
+It accepts the same `GOOSEW` and `WTIME_AOT` overrides. Use Git for `--diff`.
+File and input paths are relative to the caller. Use the benchmark file directly.
+The verifier checks for the same lint results and identical original Wasm
+in the real directory and a temporary directory. It only measures variants built
+in that temporary directory. Use only the standard library. Avoid sibling
 files, arguments and side effects. Include the same consumers, aliasing and proportions
 of early exits as the workload you care about. Make each run long enough that startup
 is a small fraction of it.
 
 ```sh
-python3 -B tests/performance/verify_gain.py /path/to/bench.goose --rounds 48 --diff >build/bench.patch
+bin/goose-tools verify-gain /path/to/bench.goose --rounds 48 --diff >build/bench.patch
 ```
 
 When the benchmark reads stdin, repeat `--input FILE` to require a gain on
 **each case**. For example, test a search on both early hits and misses.
 
 ```sh
-python3 -B tests/performance/verify_gain.py /path/to/bench.goose \
+bin/goose-tools verify-gain /path/to/bench.goose \
     --input early.bin --input misses.bin --rounds 48 --json
 ```
 
@@ -1232,8 +1237,8 @@ The second command may decline changes that pass on the busy case alone.
 printf x >build/busy
 printf '\000' >build/cold
 bench=tests/performance/benchmarks/copies.goose
-python3 -B tests/performance/verify_gain.py "$bench" --input build/busy --json
-python3 -B tests/performance/verify_gain.py "$bench" --input build/busy --input build/cold --diff
+bin/goose-tools verify-gain "$bench" --input build/busy --json
+bin/goose-tools verify-gain "$bench" --input build/busy --input build/cold --diff
 ```
 
 With no files the program gets empty stdin. Otherwise the harness reads each
@@ -1244,22 +1249,30 @@ input handling. Use up to 4096 bytes per `read_stdin` call.
 The harness measures each CLI edit alone and the whole patch against the
 original. Then it compares the patch against **each version with one edit
 left out**. For example, two edits may both beat a 100 ms original yet take
-80 ms together when the first alone took 70 ms. That patch fails. With
-`n > 1` edits there are `2n + 1` comparisons per input and profile. This
-tests both ends of each edit's interaction with the others. It does not
-search all subsets.
+80 ms together when the first alone took 70 ms. That patch fails.
+
+For **up to four edits**, also measure adding each edit to every subset of
+the others. This catches a bad interaction that a third edit might conceal.
+For one, two, three and four edits the totals are 1, 5, 13 and 33 comparisons
+per input and profile. For larger sets, test each edit alone and added last,
+plus the full patch (`2n + 1` comparisons). Those checks can miss intermediate
+interactions. Keep benchmarks small to cover every subset.
 
 For each comparison, in **each** profile (`-O0`, `-O2`), order (baseline first,
 edited first) and metric (elapsed, child CPU), the harness requires
-at least 75% of pairs to improve by at least 2% **and** at least 2% less total time.
+at least 75% of pairs to improve by at least 2%, at least 2% less total time
+and no increase in the 90th percentile. Sort each side independently and use the
+nearest rank within that group. For example, with 16 samples per order the
+15th fastest edited time must be no greater than the 15th fastest baseline.
 A single failure withholds the entire patch. The thresholds are a conservative
 decision rule for these data. They cannot establish a universal speedup or predict
 a different mix of inputs. All executions of a given case must exit successfully
 with identical nonempty stdout and empty stderr, including warm-ups. Matching a checksum cannot
 prove equivalence on untested inputs.
 
-Use `--json` instead of `--diff` to see individual samples, group totals, edit indexes
+Use `--json` instead of `--diff` to see individual samples, totals, `p90_ms`, edit indexes
 and input indexes (zero based), source and input hashes and a digest of each output.
+The report records `contexts` as `all` or `alone-and-last`.
 Each check records both sides as `baseline_edits` / `before` and `edits` / `after`
 (indexes and SHA-256). The order label `original-first` refers to that comparison’s
 baseline, which may already contain the other edits. The harness never applies edits to

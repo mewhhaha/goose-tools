@@ -7,6 +7,7 @@ const USAGE: const u8[:] = """
     usage: goose-tools fmt [--check | --diff | --verify] [path...]
            goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--explain-skipped] [--performance-only] [--stdlib dir] entry.goose
            goose-tools lint [--json] (--list-rules | --explain RULE)
+           goose-tools verify-gain [--json | --diff] [--rounds N] [--input FILE]... TRUSTED.goose
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version

@@ -2,11 +2,16 @@
 import ast
 import json
 import re
+import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
-from client import ROOT
+from client import ROOT, TOOL
 from test_lint import lint
+
+sys.path.insert(0, str(ROOT))
 
 COSTS = ROOT / "tests/performance/costs.goose"
 CONTROLS = COSTS.with_name("controls.goose")
@@ -165,6 +170,46 @@ class Performance(unittest.TestCase):
             "minimum": 0, "maximum": 3, "ceiling": 4,
         }))
 
+    def test_gain_launcher_keeps_lint_nonexecuting(self):
+        # Resolve all relative files in the caller's directory. This path
+        # must fail before any compiler or benchmark can run.
+        self.entry.write_text("fn main(){print(42);}")
+        before = self.entry.read_bytes()
+        help_text = subprocess.run([TOOL, "verify-gain", "--help"], cwd=self.entry.parent,
+                                   capture_output=True, check=True)
+        self.assertIn(b"EXECUTES", help_text.stdout)
+        self.assertIn(b"verify-gain", subprocess.check_output([TOOL, "--help"]))
+        self.assertFalse(help_text.stderr)
+        self.assertEqual(lint("--verify-gain", self.entry)[0], 2)
+        env = dict(os.environ, GOOSEW="/no-compiler", WTIME_AOT="/no-runtime")
+        for extra, message in [([], b"at least one performance edit"),
+                               (["--input", "missing"], b"regular file"),
+                               (["--rounds", "31"], b"even and at least 32"),
+                               (["--json"], b"not allowed")]:
+            p = subprocess.run([TOOL, "verify-gain", self.entry.name, "--diff", *extra],
+                               cwd=self.entry.parent, env=env, capture_output=True)
+            self.assertEqual((p.returncode, p.stdout), (2, b""), p.stderr)
+            self.assertIn(message, p.stderr)
+            self.assertEqual(self.entry.read_bytes(), before)
+
+    def test_gain_corrupt_cache_cannot_leak_into_patch(self):
+        import shutil
+
+        root = self.entry.parent
+        for name in ("bin", "bench", "build", "tmp"):
+            (root/name).mkdir()
+        for name in ("bin/goose-tools", "bench/run.sh", "toolchain.sh"):
+            shutil.copy(ROOT/name, root/name)
+        (root/"build/goose-tools.elf").symlink_to(ROOT/"build/goose-tools.elf")
+        for digest in re.findall("[0-9a-f]{64}", (root/"toolchain.sh").read_text()):
+            (root/"build"/(digest + ".tar.gz")).write_bytes(b"bad archive")
+        env = dict(os.environ, HOME=str(root), TMPDIR=str(root/"tmp"), GOOSEW="", WTIME_AOT="")
+        p = subprocess.run([root/"bin/goose-tools", "verify-gain", self.entry, "--diff"],
+                           cwd=root, env=env, capture_output=True)
+        self.assertEqual((p.returncode, p.stdout), (2, b""), p.stderr)
+        self.assertIn(b"sha256sum", p.stderr)
+        self.assertEqual(list((root/"tmp").iterdir()), [])
+
     def test_gain_check_requires_both_metrics_and_orders(self):
         # Only deterministic synthetic samples belong in the unit suite.
         from performance.measure import gain_issues
@@ -189,11 +234,11 @@ class Performance(unittest.TestCase):
             self.assertIsNone(gain_issues({"category":category}))
 
     def test_gain_gate_by_order(self):
-        from performance.verify_gain import consistent_gain
+        from bench.verify_gain import consistent_gain
 
         # Exact boundary, net saving, order sensitivity and missing data.
         good = [(100, 98)] * 32
-        cpu = [(100, 90)] * 24 + [(100, 102)] * 8
+        cpu = [(100, 90)] * 24 + [(100, 100)] * 8
         report = dict(rounds=32, samples_ms=good, cpu=dict(samples_ms=cpu))
         self.assertTrue(all(g["passed"] for g in consistent_gain(report)))
         good[0] = (100, 175)
@@ -205,9 +250,66 @@ class Performance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 consistent_gain(dict(report, samples_ms=rows))
 
+    def test_gate_p90_rejects_tail_regression(self):
+        from bench.verify_gain import consistent_gain
+
+        # Two slower pairs in one order raise its nearest-rank p90
+        # despite 14/16 wins and a large positive net saving.
+        for n in (32, 40, 42):
+            for metric in ("elapsed", "cpu"):
+                for offset in range(2):
+                    cpu, wall = [(100, 60)]*n, [(100, 60)]*n
+                    series = cpu if metric == "cpu" else wall
+                    stats = dict(rounds=n, samples_ms=wall, cpu=dict(samples_ms=cpu))
+                    for i in range(n//20):
+                        series[offset+2*i] = (100, 101)
+                    self.assertTrue(all(g["passed"] for g in consistent_gain(stats)))
+                    series[offset+2*(n//20)] = (100, 101)
+                    bad, = [g for g in consistent_gain(stats) if not g["passed"]]
+                    self.assertEqual((bad["metric"], bad["order"], bad["p90_ms"]),
+                                     (metric, ("original-first", "edited-first")[offset], [100, 101]))
+                    self.assertLess(bad["total_percent"], -2)
+                    self.assertGreaterEqual(4*bad["wins"], 3*bad["pairs"])
+
+    def test_gate_requires_real_file_and_matching_compilation(self):
+        from unittest.mock import patch
+        from bench import verify_gain as gate
+
+        original = COSTS.read_bytes()
+        self.entry.write_bytes(original)
+        link = self.entry.with_name("link.goose")
+        link.symlink_to(self.entry)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            gate.check(link, 32, True)
+        read = gate.read_edits
+
+        def changed(src):
+            rows = read(src)
+            if src != self.entry:
+                rows[0]["rule"] = "changed"
+            return rows
+
+        with patch.object(gate, "read_edits", side_effect=changed), \
+                patch.object(gate, "compile_wasm") as compile_wasm:
+            with self.assertRaisesRegex(ValueError, "lint results differ"):
+                gate.check(self.entry, 32, True)
+            compile_wasm.assert_not_called()
+
+        def lower(src, profile, wasm):
+            self.assertEqual(src.read_bytes(), original)
+            self.assertNotEqual(wasm.parent, self.entry.parent)
+            wasm.write_bytes(b"caller" if src == self.entry else b"scratch")
+
+        with patch.object(gate, "compile_wasm", side_effect=lower), \
+                patch.object(gate.measure, "collect") as collect:
+            with self.assertRaisesRegex(ValueError, "Wasm differs"):
+                gate.check(self.entry, 32, True)
+            collect.assert_not_called()
+        self.assertEqual(self.entry.read_bytes(), original)
+
     def test_gate_compares_all_output_including_warmups(self):
         from unittest.mock import patch
-        from performance import measure
+        from bench import samples as measure
 
         for result in ((b"", b""), (b"x", b"error"), (b"different", b"")):
             with patch.object(measure, "child_ms", side_effect=[1, 2]):
@@ -216,7 +318,7 @@ class Performance(unittest.TestCase):
 
     def test_gain_gate_keeps_inputs_separate(self):
         from unittest.mock import patch
-        from performance import verify_gain as gate
+        from bench import verify_gain as gate
 
         original = COSTS.with_name("resets.goose").read_bytes()
         self.entry.write_bytes(original)
@@ -249,7 +351,7 @@ class Performance(unittest.TestCase):
                 path.write_bytes(data)
             seen.clear()
             with patch.object(gate, "command", side_effect=command), \
-                    patch.object(gate, "executable", side_effect=lambda src, data, opt, name: (opt, name)), \
+                    patch.object(gate, "executable", side_effect=lambda src, data, opt, name, **kw: (opt, name)), \
                     patch.object(gate.measure, "collect", side_effect=sample):
                 if mutate:
                     with self.assertRaisesRegex(ValueError, "input changed"):
@@ -269,7 +371,7 @@ class Performance(unittest.TestCase):
     def test_gain_gate_checks_each_edit_and_patch(self):
         # Use the real linter and patch. Only the binaries and samples are synthetic.
         from unittest.mock import patch
-        from performance import verify_gain as gate
+        from bench import verify_gain as gate
 
         original = COSTS.with_name("resets.goose").read_bytes()
         self.entry.write_bytes(original)
@@ -285,7 +387,7 @@ class Performance(unittest.TestCase):
 
         for failing in (0, 1, 2, 3, 4, 5, 6, 8, 10):
             calls.clear()
-            with patch.object(gate, "executable", side_effect=lambda src, data, opt, name: (opt, data)), \
+            with patch.object(gate, "executable", side_effect=lambda src, data, opt, name, **kw: (opt, data)), \
                     patch.object(gate.measure, "collect", side_effect=sample):
                 report, diff = gate.check(self.entry, 32, True)
             expected = [([], [0]), ([], [1]), ([], [0,1]), ([1], [0,1]), ([0], [0,1])]
@@ -313,7 +415,7 @@ class Performance(unittest.TestCase):
         # be slower than the best subset. Use actual CLI edits and simulate
         # just the timings to make this ordering reproducible on any host.
         from unittest.mock import patch
-        from performance import verify_gain as gate
+        from bench import verify_gain as gate
 
         original = COSTS.with_name("resets.goose").read_bytes()
         self.entry.write_bytes(original)
@@ -327,7 +429,7 @@ class Performance(unittest.TestCase):
             timed = [(a,b)]*rounds
             return dict(rounds=rounds,samples_ms=timed,cpu=dict(samples_ms=timed)), (b"ok",b"")
 
-        with patch.object(gate, "executable", side_effect=lambda src,data,opt,name:data), \
+        with patch.object(gate, "executable", side_effect=lambda src,data,opt,name,**kw:data), \
                 patch.object(gate.measure, "collect", side_effect=sample):
             report, diff = gate.check(self.entry,32,True)
         self.assertFalse(report["passed"])
@@ -336,24 +438,55 @@ class Performance(unittest.TestCase):
                          [[0],[0]])
         self.assertEqual(self.entry.read_bytes(),original)
 
+    def test_gate_rejects_a_loss_only_in_a_partial_patch(self):
+        from unittest.mock import patch
+        from bench import verify_gain as gate
+
+        original = COSTS.with_name("strided_store.goose").read_bytes()
+        self.entry.write_bytes(original)
+        changes = [r["fix"] for r in gate.read_edits(self.entry)]
+        self.assertEqual(len(changes), 3)
+        # 0 saves more alone than with 1. Adding 2 hides that loss from
+        # all comparisons against the original and the complete patch.
+        costs = [100, 70, 90, 75, 85, 55, 60, 30]
+        times = {edit(original, [f for i,f in enumerate(changes) if mask & (1<<i)]):cost
+                 for mask,cost in enumerate(costs)}
+
+        def sample(pair, rounds, *, wanted, program):
+            timed = [tuple(times[v] for v in pair)]*rounds
+            return dict(rounds=rounds,samples_ms=timed,cpu=dict(samples_ms=timed)), (b"ok",b"")
+
+        with patch.object(gate, "executable", side_effect=lambda src,data,opt,name,**kw:data) as build, \
+                patch.object(gate.measure, "collect", side_effect=sample):
+            report, diff = gate.check(self.entry,32,True)
+        self.assertEqual((report["contexts"], report["passed"], diff), ("all",False,b""))
+        self.assertEqual((len(report["checks"]), build.call_count), (26,16))
+        self.assertEqual([(x["baseline_edits"],x["edits"]) for x in report["checks"] if not x["passed"]],
+                         [([0],[0,1])]*2)
+        self.assertEqual(self.entry.read_bytes(),original)
+
     def test_gate_contexts_apply_original_ranges(self):
         # Different replacement lengths change later offsets. Always build
         # each side from the same original UTF-8 bytes.
-        from performance import verify_gain as gate
+        from bench import verify_gain as gate
 
-        original = COSTS.read_bytes()
+        original = COSTS.with_name("bounded.goose").read_bytes()
         self.entry.write_bytes(original)
         rows = gate.read_edits(self.entry)
-        self.assertEqual(len(rows),4)
-        for count in (1,2,3,4):
+        self.assertEqual(len(rows),5)
+        for count,total in enumerate((1,5,13,33,11), 1):
             cases = list(gate.comparisons(original,rows[:count]))
-            self.assertEqual(len(cases), 1 if count==1 else 2*count+1)
+            self.assertEqual(len(cases), total)
             for base,left,applied,right in cases:
                 self.assertEqual(left,edit(original,[rows[i]["fix"] for i in base]))
                 self.assertEqual(right,edit(original,[rows[i]["fix"] for i in applied]))
                 if base:
                     self.assertEqual(len(set(applied)-set(base)),1)
-                    self.assertEqual(applied,list(range(count)))
+                    self.assertTrue(set(base) < set(applied))
+                    if count>4:
+                        self.assertEqual(applied,list(range(count)))
+                else:
+                    self.assertIn(len(applied), (1,count))
             self.assertEqual(len({(left,right) for _,left,_,right in cases}),len(cases))
 
     def test_timing_inputs_match_the_cli(self):

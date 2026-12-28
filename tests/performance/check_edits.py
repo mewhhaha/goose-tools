@@ -235,19 +235,29 @@ def check_enclosing_values(path):
 def check_gain_inputs(path):
     # Exercise the actual stdin, compilation, timing and edit plumbing, without
     # a speed threshold in CI. The small run is for output agreement only.
-    import verify_gain as gate
-
     source = (COSTS.parent / "benchmarks/copies.goose").read_bytes()
     path.write_bytes(source.replace(b"32768", b"16"))
     inputs = [path.with_name(name) for name in ("cold", "busy")]
     for item, data in zip(inputs, (b"\0", b"x")):
         item.write_bytes(data)
     original = path.read_bytes()
-    report, patch = gate.check(path, 32, True, inputs)
+    command = [TOOL, "verify-gain", path.name, "--json"]
+    for item in inputs:
+        command.extend(["--input", item.name])
+    result = subprocess.run(command, cwd=path.parent, env=ENV, capture_output=True, timeout=180)
+    assert result.returncode in (0, 1) and not result.stderr, result.stderr[:500]
+    report = json.loads(result.stdout)
+    assert report["passed"] == (result.returncode == 0)
     assert len(report["edits"]) == 2
-    assert len(report["checks"]) == 20
+    assert report["contexts"] == "all" and len(report["checks"]) == 20
+    for row in report["checks"]:
+        assert len(row["groups"]) == 4
+        for group in row["groups"]:
+            if group["passed"]:
+                a, b = group["p90_ms"]
+                assert 0 < b <= a
     assert len({i["stdout_sha256"] for i in report["inputs"]}) == 2
-    assert bool(patch) == report["passed"] and path.read_bytes() == original
+    assert path.read_bytes() == original and [p.read_bytes() for p in inputs] == [b"\0", b"x"]
     assert all(r["before"] != r["after"] for r in report["checks"])
     print("gain checks", len(report["checks"]), "matched two stdin cases", flush=True)
 
