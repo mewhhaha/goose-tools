@@ -257,6 +257,106 @@ fn perf_writes_element(p: const Program&, x: const PerfContext&, base: i64, inde
         (store.flags & (F_CHECKED | F_LINEAR_MOVE | F_DISPATCH)) == F_CHECKED;
 }
 
+// A field assignment can leave exported provenance describing only
+// the last value. Start with a literal of fixed layout and check every
+// initial slice and every direct replacement. This proof never kills a
+// loan at an assignment. The initial storage still has to be separate.
+recursive fn perf_holder_value(
+    p: const Program&,
+    x: const PerfContext&,
+    dst: PerfRegion,
+    id: i64,
+    type_id: i64,
+    depth: i64,
+    fuel: i64&
+) -> bool {
+    if depth <= 0 || fuel <= 0 || id < 0 || type_id < 0 { return false; }
+    fuel--;
+    let n = p.nodes[id];
+    let ty = p.types[type_id];
+    if (n.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC | F_DEFAULT | F_REFERENCE |
+        F_LINEAR_MOVE | F_RETURN_MOVE | F_REUSABLE)) != F_CHECKED { return false; }
+    if type_id >= TYPE_BOOL && type_id <= TYPE_F64 {
+        return n.type_id >= TYPE_BOOL && n.type_id <= TYPE_F64;
+    }
+    if ty.kind == TY_SLICE {
+        if ty.storage != 0 ||
+            ty.length_storage >= 0 ||
+            (ty.flags & ~TF_CONST) != 0 ||
+            ty.element < TYPE_BOOL ||
+            ty.element > TYPE_F64 ||
+            n.type_id < 0 ||
+            p.types[n.type_id].kind != TY_SLICE ||
+            p.types[n.type_id].element != ty.element { return false; }
+        return perf_separate_binding(p, x, dst, id, 8, fuel);
+    }
+    if n.type_id != type_id || !perf_fixed_holder(ty) || n.first < 0 { return false; }
+    if ty.kind == TY_ARRAY {
+        if n.kind != N_ARRAY || n.right >= 0 || n.third >= 0 { return false; }
+        var entry = n.first;
+        var count = 0;
+        while entry >= 0 && fuel > 0 {
+            if !perf_holder_value(p, x, dst, entry, ty.element, depth - 1, fuel) { return false; }
+            count++;
+            entry = p.nodes[entry].next;
+        }
+        return entry < 0 && count == ty.count;
+    }
+    if n.kind != N_RECORD || ty.first < 0 { return false; }
+    // check_record puts bindings in declaration order. The right
+    // child can hold the original source ordinals, not field values.
+    // Require an explicit binding for each field by declaration ID.
+    var field = ty.first;
+    var at = n.first;
+    while field >= 0 && fuel > 0 {
+        fuel--;
+        let decl = p.nodes[field];
+        if decl.kind != N_FIELD ||
+            (decl.flags & (F_PAD | F_HIDDEN | F_REFERENCE | F_REUSABLE)) != 0 {
+            return false;
+        }
+        if at < 0 ||
+            p.nodes[at].kind != N_BINDING ||
+            p.nodes[at].symbol != field ||
+            (p.nodes[at].flags & F_DEFAULT) != 0 ||
+            !perf_holder_value(p, x, dst, p.nodes[at].right, decl.type_id, depth - 1, fuel) {
+            return false;
+        }
+        field = decl.next;
+        at = p.nodes[at].next;
+    }
+    return field < 0 && at < 0 && fuel > 0;
+}
+
+// Track only a projection on the LHS. Indexing the holder can select
+// any of its fixed cells. Every cell and every assigned slice must
+// independently pass, even across a loop back edge. No pointer hops.
+fn perf_holder_target(p: const Program&, x: const PerfContext&, id: i64, fuel: i64&) -> i64 {
+    var at = id;
+    while fuel > 0 {
+        fuel--;
+        let up = x.links[at].parent;
+        if up < 0 || p.nodes[at].type_id < 0 { return -1; }
+        let n = p.nodes[up];
+        if n.left != at { return -1; }
+        if n.kind == N_ASSIGN { return at; }
+        let ty = p.types[p.nodes[at].type_id];
+        if !perf_fixed_holder(ty) ||
+            (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE |
+                F_LINEAR_MOVE | F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC)) != F_CHECKED { return -1; }
+        if n.kind == N_MEMBER {
+            if ty.kind != TY_STRUCT ||
+                n.symbol < 0 ||
+                p.nodes[n.symbol].kind != N_FIELD ||
+                p.nodes[n.symbol].type_id != n.type_id { return -1; }
+        } else if n.kind != N_INDEX || ty.kind != TY_ARRAY || ty.element != n.type_id {
+            return -1;
+        }
+        at = up;
+    }
+    return -1;
+}
+
 // A slice assignment (= or .=) rebinds the descriptor. Like
 // life_mod_find_reads, distinguish it from a write through a reference.
 // The final exported provenance cannot describe earlier bindings. Check
@@ -271,27 +371,33 @@ fn perf_disjoint_bindings(
     blocker: i64&
 ) -> bool {
     let s = p.symbols[symbol];
-    if s.flags != S_MUTABLE || s.node < 0 || s.type_id < 0 ||
+    if (s.flags & ~S_MUTABLE) != 0 || s.node < 0 || s.type_id < 0 ||
         x.links[s.node].exposed { return false; }
     let ty = p.types[s.type_id];
     let d = p.nodes[s.node];
     let container_id = x.links[s.node].parent;
-    if ty.kind != TY_SLICE ||
-        ty.element < TYPE_BOOL ||
-        ty.element > TYPE_F64 ||
-        ty.storage != 0 ||
-        ty.length_storage >= 0 ||
-        (ty.flags & ~TF_CONST) != 0 ||
+    let holder = perf_fixed_holder(ty) && life_holds(p, s.type_id);
+    if (!holder &&
+        (s.flags != S_MUTABLE ||
+            ty.kind != TY_SLICE ||
+            ty.element < TYPE_BOOL ||
+            ty.element > TYPE_F64 ||
+            ty.storage != 0 ||
+            ty.length_storage >= 0 ||
+            (ty.flags & ~TF_CONST) != 0 ||
+            (d.flags & F_VAR) == 0)) ||
         d.kind != N_VARIABLE ||
         d.symbol != symbol ||
         d.right < 0 ||
         d.first >= 0 ||
         p.nodes[d.right].next >= 0 ||
-        (d.flags & (F_VAR | F_MULTI | F_SYNTHETIC | F_REUSABLE | F_REFERENCE |
-            F_LINEAR_MOVE | F_CHECKED)) != (F_VAR | F_CHECKED) ||
+        (d.flags & (F_MULTI | F_SYNTHETIC | F_REUSABLE | F_REFERENCE |
+            F_LINEAR_MOVE | F_CHECKED)) != F_CHECKED ||
         container_id < 0 ||
         p.nodes[container_id].kind != N_BLOCK { return false; }
-    if !perf_separate_binding(p, x, dst, d.right, 8, fuel) { return false; }
+    if holder {
+        if !perf_holder_value(p, x, dst, d.right, s.type_id, 8, fuel) { return false; }
+    } else if !perf_separate_binding(p, x, dst, d.right, 8, fuel) { return false; }
     var edge = x.first_read[symbol];
     var assigned = false;
     while edge >= 0 && fuel > 0 {
@@ -300,25 +406,35 @@ fn perf_disjoint_bindings(
         edge = x.reads[edge].next;
         let up = x.links[at].parent;
         if up < 0 || perf_statement(p, x, at, container_id, fuel) < 0 { return false; }
-        let n = p.nodes[up];
-        if n.kind != N_ASSIGN || n.left != at {
-            if !perf_writes_element(p, x, at, up) &&
+        let target = if holder {
+            perf_holder_target(p, x, at, fuel)
+        } else { at };
+        let parent = if target < 0 { -1 } else { x.links[target].parent };
+        if parent < 0 || p.nodes[parent].kind != N_ASSIGN || p.nodes[parent].left != target {
+            if (holder || !perf_writes_element(p, x, at, up)) &&
                 !perf_observed_projection(p, x, at, fuel) { return false; }
             continue;
         }
+        let n = p.nodes[parent];
         if n.right < 0 ||
             p.nodes[n.right].next >= 0 ||
             p.nodes[at].type_id != s.type_id ||
             (n.integer != T_ASSIGN && n.integer != T_DOTASSIGN) ||
             (n.flags & (F_CHECKED | F_DISPATCH | F_SYNTHETIC |
                 F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE)) != F_CHECKED { return false; }
-        if !perf_separate_binding(p, x, dst, n.right, 8, fuel) {
+        let separate = if holder {
+            perf_holder_value(p, x, dst, n.right, p.nodes[target].type_id, 8, fuel)
+        }
+        else {
+            perf_separate_binding(p, x, dst, n.right, 8, fuel)
+        };
+        if !separate {
             blocker = n.token;
             return false;
         }
         assigned = true;
     }
-    return fuel > 0 && (!x.changed[symbol] || assigned);
+    return fuel > 0 && (assigned || !holder && !x.changed[symbol]);
 }
 
 fn perf_unloaned(

@@ -760,6 +760,16 @@ element selections through to the builtin that consumes them or a scalar copied 
 for a returned slice or a conditional using exported provenance, require an immutable binding and check **every**
 local owner in goosew's exact provenance list. An overwritten field or an escaped
 projection cannot establish separation from the final list alone.
+
+For a record or fixed array with reassigned slices, check each explicit literal
+initializer and every direct assignment in its block, including assignments in
+nested loops or after growth. For example, `let h = Hold { b[..] };`
+followed by `h.v = c[..]; grow(a); print(h.v);` can qualify with three
+separate arrays. Every possible cell of `holders[i].v` has to pass. For this
+proof, allow plain scalar fields, scalar slices, fixed arrays and nested records.
+Reject an implicit default, a descriptor passed by address, an escape, a copy
+of a holder or an unsupported use. A later assignment cannot erase a conflict.
+
 Unknown holders veto the resize suggestion. Both inputs to a concatenation must
 be separate from its destination. The input slices may overlap each other.
 

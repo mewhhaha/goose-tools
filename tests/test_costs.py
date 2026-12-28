@@ -283,6 +283,9 @@ var c:u8[>..]=[];c.resize(64,3); BODY print(a.len,b.len);}"""
         ("nested-copy", "let g=Group{Hold{a[..]}};let h=g.h;g.h.v=c[..];fill(a,24);print(h.v.len);", False),
         ("nested-closure", "let g=Group{Hold{a[..]}};fn get()->i64{return g.h.v.len;}fill(a,24);print(get());", False),
         ("nested-fresh-backedge", "let g=Group{Hold{b[..]}};for i in 2{fill(a,24);print(g.h.v.len);g.h.v=a[..];}g.h.v=c[..];", False),
+        ("nested-peer-update", "let g=Group{Hold{b[..]}};g.h.v=c[..];fill(a,24);print(g.h.v);", True),
+        ("nested-peer-replace", "let g=Group{Hold{b[..]}};g.h=Hold{c[..]};fill(a,24);print(g.h.v);", True),
+        ("fixed-peer-update", "let g=[Hold{b[..]},Hold{c[..]}];g[a.len%2].v=b[..];fill(a,24);print(g[0].v.len);", True),
         ("fixed-rebound", "let g=[Hold{b[..]},Hold{c[..]}];g[1].v=a[..];fill(a,24);print(g[1].v.len);g[1].v=c[..];", False),
         ("fixed-alias-copy", "let g=[Hold{b[..]},Hold{a[..]}];let h=g[1];g[1].v=c[..];fill(a,24);print(h.v.len);", False),
         ("fixed-shifted", "let g=[Hold{b[..]},Hold{c[..]}];let i=a.len%2;g[i].v=a[..];fill(a,24);print(g[i].v.len);g[i].v=c[..];", False),
@@ -2330,6 +2333,64 @@ fn main(){
                                       allow, manual=not bounded)
                     if allow:
                         self.assertIn("prior views",row["evidence"]["ownership"])
+
+    def test_rebound_holder_fields(self):
+        for label, init, first, last, allow in [
+            ("field","Hold{b[..]}","h.v=c[1..];","print(h.v);",True),
+            ("nested","Group{Hold{b[..]}}","h.h.v=c[..];","print(h.h.v.len);",True),
+            ("mixed","Pair{x:b[..],y:c[..]}","h.y=b[..];","print(h.x,h.y.len);",True),
+            ("opposite-order","Pair{y:left,x:right}","h.x=c[..];","print(h.y);",True),
+            ("scalar","Span{b[..],3}","h.pos=2;h.v=c[..];","print(h.v[0],h.pos);",True),
+            ("scalar-live","Span{b[..],3}","h.pos=2;h.v=a[..];","print(h.v[0],h.pos);",False),
+            ("replace","Group{Hold{b[..]}}","h.h=Hold{c[..]};","print(h.h.v);",True),
+            ("replace-alias","Group{Hold{b[..]}}","h.h=Hold{a[..]};","print(h.h.v);",False),
+            ("default","Maybe{v:b[..]}","h.v=c[..];","print(h.v);",False),
+            ("other-field","Pair{b[..],a[..]}","h.x=c[..];","print(h.x,h.y);",False),
+            ("pick","Hold{b[..]}","h.v=if a.len>4{b[..]}else{c[..]};","print(h.v);",True),
+            ("pick-alias","Hold{b[..]}","h.v=if a.len>4{b[..]}else{a[..]};","print(h.v);",False),
+            ("index-use","Span{b[..],3}","h.pos=2;h.v=c[..];","print(h.v[h.pos]);",False),
+            ("initial","Hold{a[..]}","h.v=c[..];","print(h.v);",False),
+            ("current","Hold{b[..]}","h.v=a[..];","print(h.v);",False),
+            ("previous","Hold{b[..]}","h.v=a[..];h.v=c[..];","print(h.v);",False),
+            ("late","Hold{b[..]}","h.v=c[..];","print(h.v);h.v=a[..];",False),
+            ("later-peer","Hold{b[..]}","","print(h.v);h.v=c[..];",True),
+            ("repeat","Hold{b[..]}","for j in 2{","print(h.v);h.v=c[..];}",True),
+            ("carried","Hold{b[..]}","for j in 2{","print(h.v);h.v=a[..];}",False),
+            ("array","[Hold{c[..]},Hold{b[..]}]","h[k].v=c[..];","print(h[k].v);",True),
+            ("array-peer","[Hold{c[..]},Hold{b[..]}]","h[1].v=b[..];","print(h[0].v);",True),
+            ("array-alias","[Hold{c[..]},Hold{a[..]}]","h[0].v=b[..];","print(h[1].v);",False),
+            ("array-write","[Hold{c[..]},Hold{b[..]}]","h[k].v=a[..];","print(h[k].v);",False),
+            ("escaped","Hold{b[..]}","let r=&h;r.v=c[..];","print(r.v);",False),
+            ("unknown","Hold{b[..]}","change(h,c);","print(h.v);",False),
+            ("indirect","Hold{b[..]}","change(h,a);","print(h.v);h.v=c[..];",False),
+            ("saved","Hold{b[..]}","let v=h.v;h.v=c[..];","print(v);",False),
+            ("stored","Hold{b[..]}","let r=&h.v[0];h.v=c[..];","print(r);",False),
+            ("closure","Hold{b[..]}","fn read()->i64{return h.v.len;}h.v=c[..];","print(read());",False),
+            ("deferred","Hold{b[..]}","defer {print(h.v);}h.v=c[..];","",False),
+        ]:
+            for bounded in (True,False):
+                with self.subTest(case=label,bounded=bounded):
+                    ty="u8[..128]" if bounded else "u8[>..]"
+                    action="assert(dst.cap-dst.len>=32);for i in 32" if bounded else "for i in n"
+                    src="""struct Hold{v:const u8[:]}
+struct Group{h:Hold}
+struct Pair{x:const u8[:],y:const u8[:]}
+struct Span{v:const u8[:],pos:i64}
+struct Maybe{v:const u8[:],pos:i64=0}
+fn change(x:Hold&,y:const u8[:]){x.v=y;}
+fn fill(dst:TYPE&,n:i64){ACTION{dst.push(42);}}
+fn relay(b:TYPE&){fill(b,32);}
+fn main(){
+ var a:TYPE=[];a.resize(32,3);
+ var b:TYPE=[];b.resize(32,4);
+ var c:TYPE=[];c.resize(32,5);
+ let k=a.len%2;let left=b[..];let right=c[..];let h=INIT;
+ BEFORE relay(a); AFTER print(a.len,b.len,c.len);
+}""".replace("TYPE",ty).replace("ACTION",action).replace("INIT",init)
+                    src=src.replace("BEFORE",first).replace("AFTER",last)
+                    row=self.verify(src,"bounded-fill" if bounded else "fill-loop",
+                                    allow,manual=not bounded)
+                    if allow:self.assertIn("slice bindings",row["evidence"]["ownership"])
 
     def test_mutable_slice_loans(self):
         for label, start, before, after, allow in [

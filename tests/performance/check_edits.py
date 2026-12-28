@@ -188,6 +188,12 @@ def check_runtime_controls(path):
     short = strided.replace(b"data[0..16]", b"data[0..15]")
     assert short != strided
     check(path, "strided-bounds", short, 3, b"index")
+    # A reassigned holder is separate even when its index is dynamic.
+    # An out-of-bounds assignment must still trap before the fill.
+    holder = COSTS.with_name("rebound_fields.goose").read_bytes()
+    short = holder.replace(b"update(1);", b"update(2);")
+    assert short != holder
+    check(path, "holder-index", short, 1, b"index")
     views = COSTS.with_name("returned_subview.goose").read_bytes()
     stale_hash(path, views, b"let f = hash(other);", b"let f = e;", "subview-overlap")
     # Keep both the helper and the subview checks. Only the second

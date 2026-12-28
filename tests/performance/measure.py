@@ -701,6 +701,28 @@ fn main(){
     }
     print(total);
 }""", "for i in 3..67{out.push(v);}", "out.resize(out.len + 64, v);"),
+    "bounded-fill/rebound": ("""
+struct View{v:const u8[:]}
+fn fill(out:u8[..64]&,value:u8) {
+    assert(out.cap-out.len>=64);
+    for j in 64{out.push(value);}
+}
+fn main(){
+    var a:u8[..64]=[];
+    var b:u8[16]=[3;16];
+    var c:u8[16]=[5;16];
+    var total=3;
+    for it in 131072{
+        a.clear();
+        let k=it%2;
+        let h=[View{b[..]},View{c[..]}];
+        c[it%16]=it as! u8;
+        h[k].v=c[1..];
+        fill(a,it as! u8);
+        total+=a[it%64]+h[k].v[k]+a.len;
+    }
+    print(total);
+}""", "for j in 64{out.push(value);}", "out.resize(out.len + 64, value);"),
     "bounded-fill/spent": spent_fill(65),
     "bounded-fill/net-pops": net_fill(),
     "bounded-fill/spent-short": spent_fill(9),
