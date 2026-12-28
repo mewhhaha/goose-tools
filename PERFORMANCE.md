@@ -160,7 +160,7 @@ to each read. A sibling with the same field name cannot supply the bytes.
 | `wide-byte-load` | Separate reads assemble disjoint lanes, with checked write history and uses of the word. | Use shift and OR to expose a single wide load to direct Wasm. |
 | `shift-left` | A forward loop copies at least 64 integer elements to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
 | `shift-right` | A descending unit-step loop shifts at least 32 elements of up to 16 bytes each. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
-| `bounded-fill` | At least 16 pushes of an integer literal fit in unloaned storage. | Use one `resize` with that fill. |
+| `bounded-fill` | At least 16 pushes of one integer literal or saved value fit in unloaned storage. | Use one `resize` with that fill. |
 | `bounded-append` | A separate fixed integer input of at least eight elements fits in the destination. | Append the entire input once. |
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
 | `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. |
@@ -547,7 +547,8 @@ discarded elements. Replacing a short loop can add a branch and length arithmeti
 ### Bulk edits with a space proof
 
 A single push must write an ordinary integer to a stable local buffer, a checked reference
-or a direct array field. A fill needs at least 16 iterations of a literal count. An append
+or a direct array field. A fill needs at least 16 iterations of a literal count or
+half-open range with nonnegative literal endpoints through 2,147,483,647. An append
 needs at least eight elements in a separate fixed array, declared locally or passed by value.
 The cutoffs account for the setup cost of a resize on previously used storage
 and of a bulk copy. The `bounded-append/short-words` benchmark exercises a
@@ -555,6 +556,20 @@ seven-element copy where replacing the loop has been slower.
 Neither operation may discard calls, casts, reference bindings, effects or early exits.
 Line breaks stay inside the replacement so later `src_line()` observations agree.
 Comments or line breaks inside a discarded header or method call prevent a fix.
+
+The fill can be an integer literal, an immutable local or a by-value parameter
+of the exact element type. A read of a saved integer cannot change during these
+pushes. Its initializer still runs once before the loop, even if it reads from
+the same array or traps. An indexed expression in the loop, a reference, a
+mutable variable or the loop binding itself does not qualify. A previous push
+of a saved integer spends one slot. For example, in
+[saved_fill.goose](tests/performance/saved_fill.goose), after establishing
+room for 17 elements, `out.push(color);` leaves 16. The following
+`for i in 9..25 { out.push(color); }` can become
+`out.resize(out.len + 16, color);`. The length arithmetic fits the earlier
+capacity bound. The pinned backend evaluates the resize fill once and
+publishes length once. It may still use a loop to store individual elements.
+Try `python3 -B tests/performance/measure.py bounded-fill/saved`.
 
 The indexed spelling also qualifies for `bounded-append` when every iteration copies
 exactly one element, in order, from the same complete fixed array. Accept `for i in

@@ -687,6 +687,20 @@ fn main() {
     print(total);
 }
 """, "dst.push(121); dst.push(122);", "dst.append([121,122]);"),
+    "bounded-fill/saved": ("""
+fn fill(out:i64[>..]&,v:i64){
+    out.pop_n(64);
+    for i in 3..67{out.push(v);}
+}
+fn main(){
+    var out:i64[>..]=[];out.resize(67,3);
+    var total=3;
+    for it in 131072{
+        fill(out,it);
+        total+=out[0]+out[out.len-1]+out.len;
+    }
+    print(total);
+}""", "for i in 3..67{out.push(v);}", "out.resize(out.len + 64, v);"),
     "bounded-fill/spent": spent_fill(65),
     "bounded-fill/net-pops": net_fill(),
     "bounded-fill/spent-short": spent_fill(9),

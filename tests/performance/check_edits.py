@@ -198,6 +198,18 @@ def check_runtime_controls(path):
     short = forwarding.replace(b"data[3..]", b"data[3..15]")
     assert short != forwarding
     check(path, "forwarded-bounds", short, 3, b"index")
+    # Keep evaluation of a saved operand at its declaration. Once
+    # successful, then trapping, with visible output before the trap.
+    check(path, "saved-fill-operand", b"""fn paint(n:i64) {
+    var values: i64[2] = [8, 3];
+    print(n);
+    let saved = values[n];
+    var pixels: i64[..16] = [];
+    for k in 5..21 { pixels.push(saved); }
+    print(pixels);
+}
+fn main() { paint(1); paint(2); }
+""", 1, b"index")
     # Enter the fill, then fail the capacity assertion before the
     # second loop. Match output, trap text and the operation that fails.
     guarded = COSTS.with_name("asserted.goose").read_bytes()

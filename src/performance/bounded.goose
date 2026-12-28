@@ -399,6 +399,32 @@ fn perf_room(
     return none;
 }
 
+// A checked by-value integer has no reads from the receiver. Its name
+// must designate a parameter or an immutable local, never the loop
+// counter. Keep any initializer, including its effects, before the loop.
+fn perf_saved_fill(p: const Program&, arg: i64) -> bool {
+    if arg < 0 { return false; }
+    let n = p.nodes[arg];
+    if n.kind != N_NAME ||
+        n.token < 0 ||
+        p.tokens[n.token].kind != T_IDENT ||
+        n.type_id < TYPE_I8 ||
+        n.type_id > TYPE_U64 ||
+        (n.flags & (F_CHECKED | F_REACHABLE | F_DISPATCH | F_REFERENCE |
+            F_LINEAR_MOVE | F_REFERENCE_CONTEXT | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) ||
+        !perf_scalar(p, arg) { return false; }
+    let s = p.symbols[n.symbol];
+    if s.owner < 0 { return false; }
+    let decl = p.nodes[s.node];
+    if s.flags == S_PARAMETER { return decl.kind == N_PARAM; }
+    return decl.kind == N_VARIABLE &&
+        decl.symbol == n.symbol &&
+        decl.right >= 0 &&
+        decl.first < 0 &&
+        (decl.flags & (F_MULTI | F_VAR | F_CONST | F_REFERENCE | F_LINEAR_MOVE |
+            F_SYNTHETIC | F_REUSABLE)) == 0;
+}
+
 // Only literal counts, decoded string payloads and plain fixed arrays.
 // Unknown calls, mutable size expressions, and potentially effectful
 // push arguments are barriers, even when the expected net change is zero.
@@ -411,7 +437,9 @@ fn perf_size_change(p: const Program&, at: i64, arg: i64, elem: i64) -> i64 {
         let n = perf_small_count(p, arg);
         return if n < 0 { unknown } else { -n };
     }
-    if perf_builtin(p, at, 24) && item.kind == N_INTEGER && item.type_id == elem { return 1; }
+    if perf_builtin(p, at, 24) &&
+        item.type_id == elem &&
+        (item.kind == N_INTEGER || perf_saved_fill(p, arg)) { return 1; }
     if perf_builtin(p, at, 25) {
         if item.kind == N_STRING && elem == TYPE_U8 && item.token >= 0 {
             let text = p.tokens[item.token];
@@ -555,6 +583,26 @@ fn perf_indexed_source(
     return read.left;
 }
 
+// A literal half-open range has exactly end - start visits. Keep
+// both endpoints nonnegative and small. Flatten no hidden expressions.
+fn perf_fill_range(p: const Program&, n: Node, open: i64) -> bool {
+    let seq = p.nodes[n.left];
+    let start = n.token + 3;
+    return seq.kind == N_RANGE &&
+        (seq.flags & (F_INCLUSIVE | F_UNSIGNED | F_FROM_END | F_TO_END |
+            F_DISPATCH | F_REFERENCE | F_SYNTHETIC)) == 0 &&
+        open == start + 3 &&
+        start >= 0 &&
+        open < p.tokens.len &&
+        perf_small_count(p, seq.left) >= 0 &&
+        perf_small_count(p, seq.right) >= 0 &&
+        p.nodes[seq.left].token == start &&
+        p.nodes[seq.right].token == start + 2 &&
+        p.tokens[start].kind == T_INTLIT &&
+        p.tokens[start + 1].kind == T_DOTDOT &&
+        p.tokens[start + 2].kind == T_INTLIT;
+}
+
 fn perf_bounded(
     p: const Program&,
     step: PerfStep,
@@ -584,15 +632,16 @@ fn perf_bounded(
     let seq = p.nodes[n.left];
     if value.type_id != elem || elem < TYPE_I8 || elem > TYPE_U64 { return false; }
     let indexed = value.kind == N_INDEX;
+    let range = !indexed && perf_fill_range(p, n, body.token);
     var source: i64 = n.left;
     var count = perf_iterations(p, source);
     if indexed {
         source = perf_indexed_source(p, n, value, body.token, op.token, elem);
         if source < 0 { return false; }
         count = p.types[p.nodes[source].type_id].count;
-    } else if seq.token != n.token + 3 ||
-        body.token != n.token + 4 ||
-        value.token != op.token + 2 { return false; }
+    } else if value.token != op.token + 2 ||
+        !range &&
+        (seq.token != n.token + 3 || body.token != n.token + 4) { return false; }
     let end = op.token + (if indexed { 8 } else { 5 });
     if count < 8 || count > 2147483647 ||
         !perf_simple_push(p, n, body.token, op, end) { return false; }
@@ -604,17 +653,23 @@ fn perf_bounded(
         count
     );
     if e.token < 0 { return false; }
-    if seq.kind == N_INTEGER &&
+    let named = perf_saved_fill(p, arg);
+    if (range ||
+        seq.kind == N_INTEGER &&
         seq.type_id == TYPE_I64 &&
-        p.tokens[seq.token].kind == T_INTLIT &&
-        value.kind == N_INTEGER &&
-        p.tokens[value.token].kind == T_INTLIT {
+        p.tokens[seq.token].kind == T_INTLIT) &&
+        (named || value.kind == N_INTEGER && p.tokens[value.token].kind == T_INTLIT) {
+        if named { e.input = arg; }
         perf_note(
             p,
             rows,
             n.token,
             "bounded-fill",
-            "Every push writes the same integer literal and publishes length. Space for the full loop is proven. Resize with that fill to publish one final length.",
+            if named {
+                "Each push publishes length after writing the same saved integer. The entire fill fits. Resize once using that value."
+            } else {
+                "Every push writes the same integer literal and publishes length. Space for the full loop is proven. Resize with that fill to publish one final length."
+            },
             false,
             body.token,
             end,
@@ -655,7 +710,6 @@ fn perf_bulk_replacement(
     let dst = perf_label(p, op.first, p.tokens[open].source);
     let fill = row.rule == "bounded-fill";
     let source = if fill { n.left } else { row.evidence.input };
-    let seq = token_text(p, p.nodes[source].token);
     out.append(dst);
     out.append(if fill { ".resize(" } else { ".append(" });
     let gap = p.text[p.tokens[open].end..p.tokens[open + 1].start];
@@ -666,7 +720,11 @@ fn perf_bulk_replacement(
         out.append(dst);
         out.append(".len + ");
     }
-    out.append(seq);
+    if fill && p.nodes[source].kind == N_RANGE {
+        format(out, row.evidence.iterations);
+    } else {
+        out.append(token_text(p, p.nodes[source].token));
+    }
     if fill {
         out.append(", ");
         out.append(token_text(p, op.token + 2));

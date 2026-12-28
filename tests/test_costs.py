@@ -350,6 +350,77 @@ class Costs(unittest.TestCase):
             self.assertEqual(self.run_lint(edit(source.encode(), [fix]).decode(), 0), [])
         return row
 
+    def test_saved_integer_fills(self):
+        for ty in ("u8","i8","u16","i16","u32","i32","u64","i64"):
+            for count,header in [(15,"15"),(16,"16"),(32,"0..32"),(16,"2147483631..2147483647")]:
+                for saved in (False,True):
+                    name="value" if saved else "v"
+                    decl="let value=v;" if saved else ""
+                    src=f"""fn visit(v:{ty}){{
+    {decl}
+    var a:{ty}[..32]=[];
+    for i in {header} {{ a.push({name}); }}
+    print(a);
+}}
+fn main(){{visit(5); visit(7);}}"""
+                    with self.subTest(ty=ty,header=header,name=name):
+                        row=self.verify(src,"bounded-fill",count>=16,"short-fill")
+                        e=row["evidence"]
+                        self.assertEqual((e["input"],e["iterations"],e["spaceFor"]),(name,count,32))
+                        if count>=16:
+                            self.assertEqual(row["fix"]["newText"],f"a.resize({count}, {name});")
+        # A previous saved operand consumes exactly one slot.
+        src="""fn visit(v:u8){
+    var a:u8[..17]=[];a.push(v);
+    for i in 1..17 {a.push(v);}
+    print(a);
+}
+fn main(){visit(5);}"""
+        row=self.verify(src,"bounded-fill",True)
+        self.assertEqual(row["fix"]["newText"],"a.resize(a.len + 16, v);")
+        self.assertEqual(row["evidence"]["spaceFor"],16)
+        self.assertEqual(self.run_lint(src.replace("..17]","..16]"),0),[])
+        crlf=src.replace(" {a.push(v);}"," {\n        a.push(v);\n    }").replace("\n","\r\n")
+        row=self.verify(crlf,"bounded-fill",True)
+        self.assertEqual(row["fix"]["newText"],"a.resize(\r\n        a.len + 16, v\r\n    );")
+
+    def test_saved_fill_barriers(self):
+        for decl,header,value in [
+            ("","16","i"), ("","3..19","i"),
+            ("var b=v;","16","b"), ("","16","v+1"),
+            ("","16","next(v)"), ("","16","n[0]"), ("","16","bump(n)"),
+            ("","16","(v)"), ("","16","/*keep*/v"), ("","16","v/*keep*/"),
+            ("","16","\n v"), ("","0/*keep*/..16","v"), ("","1..(17)","v"),
+            ("","v..17","v"), ("","0..v","v"), ("","(16)","v"),
+            ("","17..1","v"), ("","0..2147483648","v"), ("","v","v"),
+        ]:
+            with self.subTest(value=value,header=header):
+                src=f"""fn next(a:i64)->i64{{print(a);return a;}}
+fn bump(a:i64[2]&)->i64{{a[0]+=1;return a[0];}}
+fn visit(v:i64){{
+    var n:i64[2]=[1,2];
+    {decl}
+    var a:i64[..32]=[];
+    for i in {header} {{a.push({value});}}
+    print(a,n);
+}}
+fn main(){{visit(16);}}"""
+                self.assertEqual(self.run_lint(src,0),[])
+        src="""fn fill(a:u8[..]&,v:u8){
+    assert(a.cap-a.len>=16);
+    for i in 16{a.push(v);}
+}
+fn main(){
+    var a:u8[..]=[..36];a.resize(20,1);
+    let slice=a[..3];
+    fill(a,9);
+    print(a,slice);
+}"""
+        self.verify(src,"bounded-fill",False,"possible-loan")
+        released=src.replace("fill(a,9);","print(slice);fill(a,9);").replace("print(a,slice)","print(a)")
+        self.verify(released,"bounded-fill",True)
+        self.verify(released.replace("fn fill","export fn fill"),"bounded-fill",False,"open-caller")
+
     def test_dictionary_probe_share(self):
         for size in (1, 2, 4, 5, 8, 15, 16, 17, 63, 512, 4096):
             for hits in sorted({1, 4, size, (size+3)//4, (size+3)//4-1}):

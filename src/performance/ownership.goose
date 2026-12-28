@@ -648,7 +648,9 @@ fn perf_growth_safe(
             if other_input >= 0 { op.source = p.nodes[call].first; }
         }
     }
-    if rule == "bulk-push" { op.source = -1; }
+    // A named bounded fill reads an immutable integer, never a
+    // slice or array. Check destination loans exactly as for a literal.
+    if rule == "bulk-push" || rule == "bounded-fill" { op.source = -1; }
     if rule == "contiguous-appends" && op.site >= 0 {
         let slice = perf_second(p, op.site);
         if slice >= 0 { op.source = p.nodes[slice].left; }
