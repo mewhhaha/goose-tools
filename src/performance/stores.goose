@@ -245,15 +245,27 @@ fn perf_target_clear(
     };
     var src_base = 0;
     var dst_base = 0;
-    if !possible &&
-        (!byte ||
-            !read.wide ||
-            !perf_page_hazard(p, read.region, read.width, dst, read.carried, src_base, dst_base)) {
-        return true;
-    }
+    let src = read.region;
+    let page = !possible &&
+        byte &&
+        read.wide &&
+        perf_page_hazard(p, src, read.width, dst, read.carried, src_base, dst_base);
+    // Even disjoint bytes can lose time on a hot two-byte read when
+    // both views cross return boundaries. Restrict this empirical veto
+    // to the repeated store/load pair. Preserve stronger alias evidence.
+    let pair = !possible &&
+        byte &&
+        read.wide &&
+        read.width == 2 &&
+        read.carried >= 0 &&
+        src.returned_view &&
+        dst.returned_view &&
+        src.root >= 0 &&
+        src.root == dst.root &&
+        src.field == dst.field;
+    if !possible && !page && !pair { return true; }
     // These are enclosing intervals, never a claim that every address
     // in the interval is touched, or that a stall is inevitable.
-    let src = read.region;
     if byte &&
         src.root >= 0 &&
         dst.root == src.root &&
@@ -266,7 +278,8 @@ fn perf_target_clear(
         audit.store_end = dst_base + dst.high + 1;
         audit.carried = read.carried >= 0;
     }
-    audit.reason = if !possible { "page-offset" } else if dst.root < 0 { "unknown-storage" } else {
+    audit.reason = if page { "page-offset" } else if pair { "paired-views" }
+    else if dst.root < 0 { "unknown-storage" } else {
         "possible-overlap"
     };
     return false;
@@ -555,6 +568,8 @@ fn perf_store_evidence(audit: PerfAudit, e: PerfEvidence&) {
     e.back_edge = audit.carried;
     e.ownership = if audit.reason == "page-offset" {
         "disjoint accesses within one owner can share an offset modulo 4096"
+    } else if audit.reason == "paired-views" {
+        "disjoint read and store through two returned views of one buffer in a loop"
     } else if audit.carried {
         "possible overlap in the same storage across loop iterations"
     } else {
@@ -576,7 +591,9 @@ fn perf_read_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bo
         row.detail = "No edit. A two-byte load has lost time on scattered reads. Could not establish a fixed offset, a simple increasing index or a small displacement window on every path.";
         return false;
     }
-    row.detail = if audit.reason == "page-offset" {
+    row.detail = if audit.reason == "paired-views" {
+        "No edit. A two-byte load and a byte store use separate ranges of the same buffer through returned views in a loop. Combining the loads saved one read but increased elapsed time in some x86-64 runs."
+    } else if audit.reason == "page-offset" {
         "No edit. The write and read are disjoint, but bytes can have matching offsets within 4 KiB pages. Wide loads lost time in this pattern on x86-64."
     } else {
         "No edit. A wide load can stall behind a smaller overlapping store. Storage, write order and disjointness could not all be established on every path."

@@ -1442,6 +1442,15 @@ fn names(b:const u8[:])->const u8[:]{let x=b[2..];let y=x[1..];return y[1..];}
 fn bridge(b:const u8[:])->const u8[:]{let x=trim(b);return part(x[..29])[1..];}
 fn chain(b:const u8[:])->const u8[:]{return part(part(b));}
 fn writable(b:u8[:])->u8[:]{let x=write(b);return x[2..];}
+fn cut(b:const u8[:],lo:i64)->const u8[:]{return b[lo..];}
+fn window(b:const u8[:],lo:i64,hi:i64)->const u8[:]{return b[lo..hi];}
+fn bound(b:const u8[:],hi:i64)->const u8[:]{return b[..hi];}
+fn sub(b:const u8[:],end:i64,n:i64)->const u8[:]{let a=window(b,n,end);return cut(a,2);}
+fn prefix(b:const u8[:])->const u8[:]{return sub(b[3..],44,7);}
+fn writable_at(b:u8[:],lo:i64)->u8[:]{let x=b[lo..];return x[1..];}
+fn math_at(b:const u8[:],lo:i64)->const u8[:]{return b[lo+1..];}
+fn guessed(b:const u8[:],lo:i64=4)->const u8[:]{return b[lo..];}
+fn opaque_bound(b:const u8[:])->i64{print(b[1]);return 4;}
 fn spare(b:const u8[:])->const u8[:]{let x=b[3..];return b[4..];}
 fn extra(b:const u8[:])->const u8[:]{let x=b[3..];let k=x.len;return x[1..];}
 fn changed(b:const u8[:])->const u8[:]{var x=b[3..];x=b[2..];return x[2..];}
@@ -1462,6 +1471,18 @@ fn main(){
             ("composition","bridge(a)",7,True),
             ("returned-call","chain(a)",8,True),
             ("returned-write","writable(a)",4,True),
+            ("argument","cut(a,5)",5,True),
+            ("window","window(a[2..],4,48)",6,True),
+            ("high","bound(a[1..],19)",1,True),
+            ("reverse-formals","sub(a,44,7)",9,True),
+            ("forwarded","prefix(a)",12,True),
+            ("nested-bound","cut(window(a,5,45),4)",9,True),
+            ("mutable-bound","writable_at(a,8)",9,True),
+            ("expr-bound","math_at(a,3)",4,False),
+            ("implicit-bound","guessed(a)",4,False),
+            ("overridden-default","guessed(a,7)",7,False),
+            ("effect-bound","cut(a,opaque_bound(b))",4,False),
+            ("bad-range","window(a,17,5)",17,False),
             ("spare","spare(a)",4,False),
             ("unrelated","extra(a)",4,False),
             ("changed","changed(a)",4,False),
@@ -1488,14 +1509,64 @@ fn main(){
             ("call-across", "print(word(v));set(w,3);", False),
             ("far", "w[4098]=7;print(word(v));", False),
             ("other", "set(write(b[i..]),2);print(word(v));", True),
+            ("range-left", "set(writable_at(a[i..],2),0);print(word(v));", True),
+            ("range-lane", "set(writable_at(a[i..],2),1);print(word(v));", False),
+            ("range-carry", "print(word(v));set(writable_at(a[i..],2),3);", False),
+            ("range-page", "set(writable_at(a[i..],2),4097);print(word(v));", False),
         ]:
             with self.subTest(case=label):
                 code = head + "for i in 64{let v=part(a[i..]);let w=write(a[i..]);" + line + "}}"
                 row = self.verify(code,"wide-byte-load",allow)
-                if label in ("next","call-across"):
+                if label in ("next","call-across","range-carry"):
                     self.assertTrue(row["evidence"]["backEdge"])
-                if label=="far":
+                if label in ("far","range-page"):
                     self.assertEqual(row["evidence"]["skipped"],"page-offset")
+
+    def test_returned_views_sharing_storage_in_a_loop(self):
+        for width in (2, 4):
+            ty = f"u{8*width}"
+            expr = "b[0]" + "".join(f"+((b[{i}] as {ty})<<{8*i})" for i in range(1, width))
+            pre = f"""fn word(b:const u8[:])->{ty}{{if b.len<{width}{{return 0;}}return {expr};}}
+fn view(b:const u8[:])->const u8[:]{{return b[8..];}}
+fn window(b:const u8[:],lo:i64)->const u8[:]{{return b[lo..];}}
+fn writer(b:u8[:])->u8[:]{{return b[3..];}}
+fn sub(b:u8[:],n:i64)->u8[:]{{return b[n..];}}
+fn poke(s:u8[:],n:i64){{s[n]=13;}}
+fn main(){{
+    var a:u8[>..]=[];a.resize(8192,17);
+    var b:u8[>..]=[];b.resize(8192,27);
+"""
+            for label, src, dst, body, skip in [
+                ("both","view(a)","writer(a)","w[4]=13;print(word(v));","paired-views"),
+                ("bounds","window(a,8)","sub(a,3)","w[9]=13;print(word(v));","paired-views"),
+                ("mixed","window(a,8)","writer(a)","print(word(v));poke(w,4);","paired-views"),
+                ("through","view(a)","sub(a,3)","poke(w,4);print(word(v));","paired-views"),
+                ("either","view(a)","writer(a)","if i>1{poke(w,9);}print(word(v));","paired-views"),
+                ("escaped","view(a)","writer(a)","let r=v[1..];poke(w,4);print(word(r));","paired-views"),
+                ("mixed-sites","view(a)","writer(a)","print(word(b));poke(w,9);print(word(v));","paired-views"),
+                ("alias","view(a)","writer(a)","w[5]=13;print(word(v));","possible-overlap"),
+                ("before","view(a)","writer(a)","w[4101]=13;print(word(v));","page-offset"),
+                ("left","a[8..]","writer(a)","w[4]=13;print(word(v));",""),
+                ("right","view(a)","a[3..]","w[4]=13;print(word(v));",""),
+                ("distinct","view(a)","writer(b)","w[4]=13;print(word(v));",""),
+                ("once","view(a)","writer(a)","w[4]=13;print(word(v));",""),
+                ("read","view(a)","writer(a)","print(w[4],word(v));",""),
+                ("dead","view(a)","writer(a)","if false{w[4]=13;}print(word(v));",""),
+            ]:
+                with self.subTest(width=width,case=label):
+                    if skip=="paired-views" and width>2:
+                        skip=""
+                    if label!="once":
+                        body="for i in 12{"+body+"}"
+                    code=pre+f"let v={src};let w={dst};"+body+"}"
+                    row=self.verify(code,"wide-byte-load",not skip,skip or None)
+                    if skip=="paired-views":
+                        e=row["evidence"]
+                        self.assertTrue(e["backEdge"])
+                        self.assertIn("disjoint",e["ownership"])
+                        self.assertIn("blocker",e)
+                        self.assertEqual(e["readBytes"]["end"]-e["readBytes"]["start"],2)
+                        self.assertEqual(e["storeBounds"]["end"]-e["storeBounds"]["start"],1)
 
     def test_false_page_dependencies(self):
         for width in (2, 4, 8):
@@ -1628,6 +1699,12 @@ fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
             ("returned-defer", "let w=view(v);defer{see(w);}STEP", False),
             ("callee-extra", "let w=trace(v);print(w);STEP", False),
             ("forwarded-local", "let w=names(v);see(w);STEP", True),
+            ("bounded-use", "let w=window(v,0,3);see(w);STEP", True),
+            ("bounded-after", "let w=window(v,0,3);STEP see(w);", False),
+            ("bounded-defer", "let w=window(v,0,3);defer{see(w);}STEP", False),
+            ("bounded-owner", "let h=H{window(v,0,3)};print(h.s.len);STEP", True),
+            ("bounded-escape", "let h=H{window(v,0,3)};STEP print(h.s.len);", False),
+            ("bounded-repeat", "let w=window(v,0,3);for i in 2{see(w);STEP}", False),
             ("local-capture", "let w=names(v);STEP print(w.len);", False),
             ("deferred-local", "let w=names(v);defer{see(w);}STEP", False),
             ("repeated-local", "let w=names(v);for i in 2{see(w);STEP}", False),
@@ -1673,6 +1750,7 @@ fn main(){var a:u8[>..]=[];a.resize(16384,97);a[4096]=98;print(trial(a,98));}"""
                     ty = "u8[..192]" if bounded else "u8[>..]"
                     action = "dst.clear();for i in 32" if bounded else "for i in n"
                     src = """fn fill(dst:TYPE&,n:i64){ACTION{dst.push(42);}}
+fn window(b:const u8[:],lo:i64,hi:i64)->const u8[:]{return b[lo..hi];}
 fn see(s:const u8[:]){print(s.len);}
 fn pair(s:const u8[:],t:const u8[:]){print(s.len,t.len);}
 fn pass(s:const u8[:]){see(s);}

@@ -558,6 +558,19 @@ fn main(){
     print(word(at(a[..3])));
 }
 """, 1, b"bounds")
+        check(path, "trapping-window", b"""
+fn cut(s:const u8[:],lo:i64,hi:i64)->const u8[:]{return s[lo..hi];}
+fn sub(s:const u8[:],end:i64,n:i64)->const u8[:]{return cut(s,n,end)[2..];}
+fn word(b:const u8[:])->u32{
+    if b.len<4{return 0;}
+    return b[0]+((b[1] as u32)<<8)+((b[2] as u32)<<16)+((b[3] as u32)<<24);
+}
+fn main(){
+    var a:u8[32]=[3;32];
+    print(word(sub(a,24,5)));
+    print(word(sub(a[..23],24,5)));
+}
+""", 1, b"bounds")
         check(path, "trapping-alias-bound", b"""
 import std;
 fn trial(a:const u8[:]){

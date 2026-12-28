@@ -24,6 +24,9 @@ struct PerfRegion {
     // -1 unknown. -2 a string literal in immutable storage.
     root: i64 = -1,
     literal: i64 = -1,
+    // Preserve the fact that a slice crossed a return boundary, even
+    // when the exact storage and displacement can be recovered.
+    returned_view: bool = false,
     field: i64 = -1,
     // Outermost field above, nested field declarations innermost
     // first below. Offsets and store bounds are relative to the
@@ -218,8 +221,9 @@ fn perf_region(
             continue;
         }
         if n.kind == N_CALL && ty.kind == TY_SLICE {
-            let delta = perf_return_offset(p, x, cursor, n.first, true, 12, fuel);
+            let delta = perf_return_offset(p, x, cursor, n.first, true, PerfViewBounds {}, 12, fuel);
             if delta < 0 { return unknown; }
+            r.returned_view = true;
             let actual = perf_receiver(p, n.first);
             if actual < 0 { return unknown; }
             let input = p.types[actual];

@@ -529,8 +529,9 @@ void result and only supported observations, such as a length, element read or
 print. Capturing the argument or passing it through an opaque call blocks the proof.
 
 Returning a view **transfers** the loan. Follow a direct helper with one
-`const` slice parameter when the entire body returns that parameter, a literal
-subview, or the result of another such helper. Trace the result through
+`const` slice parameter when the entire body returns that parameter, a
+subview with known bounds, or the result of another such helper. The
+bounds may be literals supplied at the call site. Trace the result through
 local records, fixed arrays and read-only projections. Demand an immutable
 binding with checker provenance for each aggregate. For example, after
 `let w = tail(v);` and `let h = Hold{w};`, the last use of `h.part`
@@ -747,6 +748,17 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   read, a deferred read or a surviving reference to the same element
   would block the resize. Unknown offsets, unrelated statements, mutable bindings and
   functions choosing between two inputs do not supply this proof.
+- A slice helper may also take one or two explicit `i64` bounds. Resolve
+  ordinary literal arguments at each call, following the corresponding
+  formal symbols through nested helpers, even in a different order.
+  In [window_bounds.goose](tests/performance/window_bounds.goose),
+  `project(a[i..], 32, 6)` starts at `i + 8`. A four-byte load reads
+  `[i + 8, i + 12)`. The store through `write_view(a[i..], 2)[4]` hits
+  `i + 7`. Changing that index to 5 would block widening. No view,
+  argument evaluation or bounds check is removed by this analysis.
+  An expression, unknown call, second input slice or default-bearing
+  parameter stops the proof. The checker clones default initializers
+  into the argument list, so an argument count alone is insufficient.
 - Even disjoint accesses can have matching offsets within 4 KiB pages. In the measured
   x86-64 workload, widening a two-byte read at 4095 after a byte store at 8191 lost
   time. The `page-offset` veto checks for overlap modulo 4096 in the same owner.
@@ -756,6 +768,14 @@ little-endian load in ordinary memory. Other backends and memory modes can diffe
   keeping the same nested record. The pass makes no prediction about separately
   allocated arrays, exact physical addresses or the cause of a CPU stall.
   This veto applies only to load widening. It never invalidates a disjointness proof.
+- In a loop, even disjoint byte ranges can be a poor trade when the
+  store and load use two helper-returned views of one buffer. Suppress
+  widening a two-byte read in this case (`paired-views`). This veto is
+  independent of argument order and applies to returns with either literal
+  or supplied bounds. The measured `wide-byte-load/paired-views` control
+  stores byte 7 and reads bytes 8 and 9. The original loop had one more
+  load yet ran faster in some optimized Linux x86-64 runs. The test
+  does not establish a hardware cause or an effect on other processors.
 - In one strided walk over 128 KiB, widening a two-byte read lost time
   at `-O0` even with no later writes. Require a constant offset, a simple
   increasing index or a small irregular displacement. For `i & mask`

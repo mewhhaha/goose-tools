@@ -38,7 +38,32 @@ fn perf_slice_formal(
     return formal;
 }
 
-// The callee returns its only parameter through a chain of literal
+// A returned subview can take up to two explicit i64 bounds. Resolve
+// each one at this call, by symbol. A wrapper may swap them or pass
+// the same bound twice. A different invocation has its own values.
+struct PerfViewBounds {
+    formals: i64[2] = [-1; 2],
+    values: i64[2] = [-1; 2],
+}
+
+fn perf_view_bound(p: const Program&, env: PerfViewBounds, id: i64) -> i64 {
+    if id < 0 { return -1; }
+    let n = p.nodes[id];
+    if n.kind == N_INTEGER { return perf_endpoint(p, id); }
+    if n.kind != N_NAME ||
+        n.symbol < 0 ||
+        n.type_id != TYPE_I64 ||
+        (n.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+            F_REUSABLE | F_FROM_END | F_TO_END | F_DEFAULT | F_SYNTHETIC)) != F_CHECKED {
+        return -1;
+    }
+    for i in env.formals.len {
+        if env.formals[i] == n.symbol { return env.values[i]; }
+    }
+    return -1;
+}
+
+// The callee returns its sole slice parameter through a chain of
 // subviews, immutable locals and other such helpers. A descriptor still carries the
 // loan. Neither a shared owner nor an empty effect list proves this
 // shape. Check the entire body, down to the actual bound symbol.
@@ -50,16 +75,40 @@ recursive fn perf_return_offset(
     call: i64,
     arg: i64,
     writable: bool,
+    outer: PerfViewBounds,
     depth: i64,
     fuel: i64&
 ) -> i64 {
     if depth <= 0 || fuel <= 0 || arg < 0 { return -1; }
     fuel--;
     let n = p.nodes[call];
-    if n.first != arg || p.nodes[arg].next >= 0 { return -1; }
+    if n.first != arg { return -1; }
     let formal = perf_slice_formal(p, x, call, arg, writable, fuel);
     if formal < 0 || n.type_id != p.symbols[formal].type_id { return -1; }
     let f = p.nodes[p.symbols[formal].owner];
+    // perf_slice_formal already checked the full argument list, with
+    // no defaulting or spread. No other slice or effectful argument
+    // can supply the owner or change a bound while it is evaluated.
+    var bounds = PerfViewBounds {};
+    var actual = p.nodes[arg].next;
+    var param = p.nodes[f.first].next;
+    for i in bounds.formals.len {
+        if actual < 0 { break; }
+        if param < 0 || fuel <= 0 { return -1; }
+        fuel--;
+        let symbol = p.nodes[param].symbol;
+        if symbol < 0 ||
+            p.symbols[symbol].flags != S_PARAMETER ||
+            p.symbols[symbol].type_id != TYPE_I64 ||
+            x.changed[symbol] { return -1; }
+        let bound = perf_view_bound(p, outer, actual);
+        if bound < 0 { return -1; }
+        bounds.formals[i] = symbol;
+        bounds.values[i] = bound;
+        actual = p.nodes[actual].next;
+        param = p.nodes[param].next;
+    }
+    if actual >= 0 || param >= 0 { return -1; }
     let body = p.nodes[f.right];
     if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return -1; }
     // Every statement must be part of the one chain, in order.
@@ -111,12 +160,12 @@ recursive fn perf_return_offset(
         var delta = 0;
         if value.kind == N_SLICE {
             if value.right >= 0 {
-                delta = perf_endpoint(p, value.right);
+                delta = perf_view_bound(p, bounds, value.right);
             }
-            if value.third >= 0 && perf_endpoint(p, value.third) < delta { return -1; }
+            if value.third >= 0 && perf_view_bound(p, bounds, value.third) < delta { return -1; }
             cursor = value.left;
         } else if value.kind == N_CALL {
-            delta = perf_return_offset(p, x, cursor, value.first, writable, depth - 1, fuel);
+            delta = perf_return_offset(p, x, cursor, value.first, writable, bounds, depth - 1, fuel);
             cursor = value.first;
         } else { return -1; }
         if delta < 0 || delta > 2147483647 - offset { return -1; }
@@ -144,7 +193,7 @@ fn perf_transferred_value(
         if up < 0 { return -1; }
         let n = p.nodes[up];
         if n.kind == N_CALL {
-            if perf_return_offset(p, x, up, at, false, depth, fuel) < 0 { return at; }
+            if perf_return_offset(p, x, up, at, false, PerfViewBounds {}, depth, fuel) < 0 { return at; }
             at = up;
             continue;
         }

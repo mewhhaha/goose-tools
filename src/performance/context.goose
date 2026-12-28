@@ -229,7 +229,9 @@ fn perf_incoming(p: const Program&, x: const PerfContext&, owner: i64) -> i64 {
 }
 
 // Only ordinary direct calls with the checker's full positional parameter
-// list. A default, a spread or an implicit argument can have its own effects.
+// list. check_parameter_default clones a parameter initializer, and
+// the checked actual need not carry F_DEFAULT. Do not rely on that
+// flag alone. Exclude default-bearing formals even if overridden.
 fn perf_actual(p: const Program&, call: i64, symbol: i64) -> i64 {
     if call < 0 || symbol < 0 || !perf_call(p, call) { return -1; }
     let s = p.symbols[symbol];
@@ -245,6 +247,7 @@ fn perf_actual(p: const Program&, call: i64, symbol: i64) -> i64 {
     while a >= 0 && param >= 0 {
         let formal = p.nodes[param];
         if formal.kind != N_PARAM ||
+            formal.right >= 0 ||
             formal.symbol < 0 ||
             p.symbols[formal.symbol].slot != slot ||
             (p.nodes[a].flags & (F_DEFAULT | F_DISPATCH | F_LINEAR_MOVE)) != 0 {

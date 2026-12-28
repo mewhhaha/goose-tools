@@ -360,6 +360,47 @@ fn reader(s: const u8[:]) -> const u8[:] { let tail = cut(s); return cut(tail); 
             .replace("fn writer(s: u8[:]) -> u8[:] { return s[1..]; }", writer), old, new)
 
 
+def load_window(offset):
+    """Pass the two byte offsets to bounds-checked slice helpers."""
+    src, old, new = load_through_view(offset)
+    defs = """
+fn writer(s: u8[:], lo: i64) -> u8[:] { return s[lo..]; }
+fn cut(s: const u8[:], lo: i64, hi: i64) -> const u8[:] { return s[lo..hi]; }
+fn reader(s: const u8[:], end: i64, start: i64) -> const u8[:] {
+    let v = cut(s, start, end);
+    return v[1..];
+}
+"""
+    return (defs + src.replace("data[1..]", "writer(data,1)")
+            .replace("word(data[2..])", "word(reader(data,32,1))"), old, new)
+
+
+def narrow_views():
+    """Disjoint intervals in the same growable array, both returned."""
+    old = "b[0] + ((b[1] as u16) << 8)"
+    return ("""
+fn reader(b: const u8[:]) -> const u8[:] { return b[8..64]; }
+fn writer(b: u8[:]) -> u8[:] { let x = b[2..]; return x[1..]; }
+fn word(b: const u8[:]) -> u16 {
+    if b.len < 2 { return 0; }
+    return READ;
+}
+fn main() {
+    var data: u8[>..] = [];
+    data.resize(8192,13);
+    let dst = writer(data);
+    let src = reader(data);
+    var total = 0;
+    for it in 4194305 {
+        dst[4] = it as! u8;
+        total += word(src) & 255;
+        total += dst[4];
+    }
+    print(total);
+}
+""".replace("READ",old), old, old.replace(" + ", " | "))
+
+
 def packed_word(index):
     """Two distinct inline byte arrays, optionally one page apart."""
     old = "b[0] + ((b[1] as u16) << 8)"
@@ -680,6 +721,9 @@ fn main() {
     "wide-byte-load/returned-adjacent": load_returned(5),
     "wide-byte-load/named-overlap": load_named(1),
     "wide-byte-load/named-adjacent": load_named(5),
+    "wide-byte-load/window-overlap": load_window(1),
+    "wide-byte-load/window-adjacent": load_window(5),
+    "wide-byte-load/paired-views": narrow_views(),
     "wide-byte-load/packed-page": packed_word(1),
     "wide-byte-load/packed-neighbor": packed_word(3),
     "reuse-membership/early": early_match(),
@@ -1566,7 +1610,8 @@ CONTROLS = {
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "wide-byte-load/returned-overlap",
-    "wide-byte-load/named-overlap", "wide-byte-load/packed-page",
+    "wide-byte-load/named-overlap", "wide-byte-load/window-overlap",
+    "wide-byte-load/paired-views", "wide-byte-load/packed-page",
     "reuse-membership/early",
     "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",
     "shift-right/wide", "shift-left/offset-short", "bounded-truncate/single",
