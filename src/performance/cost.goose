@@ -6,18 +6,7 @@ import performance.ownership;
 import performance.consumers;
 import performance.gaps;
 import performance.trim_cost;
-import performance.removal;
-
-fn perf_predecessor(p: const Program&, x: const PerfContext&, site: i64) -> i64 {
-    let edge = x.links[site];
-    if edge.parent < 0 { return -1; }
-    let parent = p.nodes[edge.parent];
-    if parent.kind == N_BLOCK { return edge.previous; }
-    if parent.kind == N_RETURN && (parent.flags & F_IMPLICIT_RETURN) != 0 {
-        return x.links[edge.parent].previous;
-    }
-    return -1;
-}
+import performance.probe_cost;
 
 // A length check proves safety inside a branch. It cannot prove that
 // the branch ever succeeds. Establish a separate bound before evaluating
@@ -144,103 +133,6 @@ fn perf_minimum_work(
     let stop = perf_amount(p, x, limit, site, 28, fuel);
     if stop.high < stop.low || fuel <= 0 { return -1; }
     return if stop.high >= top { 0 } else { top - stop.high };
-}
-
-recursive fn perf_insert_value(p: const Program&, id: i64, fuel: i64&) -> bool {
-    if id < 0 || fuel <= 0 { return false; }
-    let n = p.nodes[id];
-    if n.kind == N_BINARY &&
-        n.type_id >= TYPE_I8 &&
-        n.type_id <= TYPE_U64 &&
-        (n.flags & (F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE)) == 0 {
-        fuel--;
-        return perf_insert_value(p, n.left, fuel) && perf_insert_value(p, n.right, fuel);
-    }
-    return perf_cursor_read(p, id, fuel);
-}
-
-// A probe is duplicated only on a hit. For the pinned dictionary, insert
-// leaves its integer key present both on a new entry and on replacement.
-// Accept a point insertion or a contiguous run, with no possible side
-// effects in the value expression and no intervening write.
-fn perf_inserted(
-    p: const Program&,
-    dict: i64,
-    at: i64,
-    receiver: i64
-) -> i64 {
-    if at < 0 ||
-        perf_std(p, dict, at) != "insert" ||
-        !perf_same_place(p, receiver, perf_borrowed_place(p, at)) { return -1; }
-    let key = perf_second(p, at);
-    if key < 0 || p.nodes[key].next < 0 { return -1; }
-    let value = p.nodes[key].next;
-    var fuel = 48;
-    if p.nodes[value].next >= 0 || !perf_insert_value(p, value, fuel) { return -1; }
-    return key;
-}
-
-fn perf_probe_hits(
-    p: const Program&,
-    x: const PerfContext&,
-    dict: i64,
-    row: LintRow,
-    fuel: i64&
-) -> i64 {
-    let key = row.evidence.input;
-    let receiver = row.evidence.receiver;
-    if row.site < 0 || key < 0 || receiver < 0 || p.nodes[receiver].kind != N_NAME { return -1; }
-    let repeated = row.rule == "remove-loop";
-    var before = perf_predecessor(p, x, row.site);
-    if before < 0 && !repeated {
-        let outer = x.links[row.site].parent;
-        if outer >= 0 &&
-            p.nodes[outer].kind == N_IF &&
-            p.nodes[outer].third == row.site &&
-            perf_quiet(p, p.nodes[outer].left) {
-            before = perf_predecessor(p, x, outer);
-        }
-    }
-    if before < 0 { return -1; }
-    if !repeated {
-        let single = perf_inserted(p, dict, before, receiver);
-        if single >= 0 && perf_equal_value(p, single, key) { return 1; }
-    }
-    var start = key;
-    if repeated {
-        let cursor = p.nodes[key].symbol;
-        let decl = p.nodes[before];
-        if cursor < 0 ||
-            decl.kind != N_VARIABLE ||
-            decl.symbol != cursor ||
-            decl.first >= 0 ||
-            decl.right < 0 ||
-            (decl.flags & (F_REFERENCE | F_LINEAR_MOVE | F_SYNTHETIC | F_MULTI)) != 0 { return -1; }
-        start = decl.right;
-        before = perf_predecessor(p, x, before);
-    }
-    if before < 0 { return -1; }
-    let init = p.nodes[before];
-    if init.kind != N_FOR ||
-        init.first < 0 ||
-        init.left < 0 ||
-        init.right < 0 ||
-        p.nodes[init.first].next >= 0 ||
-        (init.flags & (F_REFERENCE | F_SYNTHETIC | F_DIVERGES)) != 0 { return -1; }
-    let body = p.nodes[init.right];
-    if body.kind != N_BLOCK ||
-        body.first < 0 ||
-        body.right >= 0 ||
-        p.nodes[body.first].next >= 0 { return -1; }
-    let inserted = perf_inserted(p, dict, body.first, receiver);
-    if !perf_binding(p, inserted, p.nodes[init.first].symbol) { return -1; }
-    let count = perf_amount(p, x, init.left, before, 24, fuel);
-    let at = perf_amount(p, x, start, row.site, 24, fuel);
-    if at.high < at.low || count.high < count.low || at.high >= count.low { return -1; }
-    if !repeated { return 1; }
-    let update = p.nodes[p.nodes[p.nodes[row.site].right].first].next;
-    if update < 0 { return -1; }
-    return if p.nodes[update].integer == T_PLUSEQ { count.low - at.high } else { at.low + 1 };
 }
 
 fn perf_needs_context(rule: const u8[:]) -> bool {
@@ -1068,15 +960,7 @@ fn perf_cost(
         return perf_reset_cost(p, x, row);
     }
     if rule == "remove-once" || rule == "remove-loop" {
-        let hits = perf_probe_hits(p, x, dict, row, fuel);
-        let threshold = if rule == "remove-loop" { 4 } else { 1 };
-        row.evidence.minimum = hits;
-        row.evidence.threshold = threshold;
-        row.evidence.metric = "successful probes";
-        if hits >= threshold && fuel > 0 { return true; }
-        row.evidence.skipped = "hit-rate";
-        row.detail = "No edit. Only successful lookups repeat the probe. Too few hits are established to rule out the slower miss path.";
-        return false;
+        return perf_probe_cost(p, x, dict, row, fuel);
     }
     let forward = rule == "shift-left";
     let move = forward || rule == "shift-right";

@@ -73,6 +73,9 @@ fn lint_json_facts(
     if e.iterations >= 0 {
         format(out, ",\"iterations\":", e.iterations);
     }
+    if e.setup_max >= 0 {
+        format(out, ",\"setupInsertionsMax\":", e.setup_max);
+    }
     if e.operations >= 0 {
         format(out, ",\"operations\":", e.operations);
     }
@@ -229,6 +232,9 @@ fn lint_evidence(
         }
         if e.paths > 0 {
             format(out, ", checked storage paths ", e.paths);
+        }
+        if e.setup_max >= 0 {
+            format(out, ", preceding inserts at most ", e.setup_max);
         }
         if e.metric.len > 0 {
             if e.maximum >= 0 && e.maximum == e.minimum {

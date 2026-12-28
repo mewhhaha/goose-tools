@@ -350,6 +350,147 @@ class Costs(unittest.TestCase):
             self.assertEqual(self.run_lint(edit(source.encode(), [fix]).decode(), 0), [])
         return row
 
+    def test_dictionary_probe_share(self):
+        for size in (1, 2, 4, 5, 8, 15, 16, 17, 63, 512, 4096):
+            for hits in sorted({1, 4, size, (size+3)//4, (size+3)//4-1}):
+                if hits > size or hits<=0:
+                    continue
+                for direction in ("up","down"):
+                    pos = size-hits if direction=="up" else hits-1
+                    step = "+=" if direction=="up" else "-="
+                    if hits==1:
+                        rule = "remove-once"
+                        body = f"if d.contains({pos}){{d.remove({pos});}}"
+                    else:
+                        rule = "remove-loop"
+                        body = f"var k={pos};while d.contains(k){{d.remove(k);k{step}1;}}"
+                    src = f"""import std;
+import dictionary;
+fn main(){{
+    var d=dictionary<i64,i64>{{}};
+    for it in 9{{
+        for j in {size}{{d.insert(j,it+j);}}
+        {body}
+    }}
+    print(d.count);
+}}"""
+                    with self.subTest(size=size,hits=hits,direction=direction):
+                        minimum = 1 if hits==1 else 4
+                        per_hit = 2 if hits==1 else 4
+                        allowed = hits>=minimum and per_hit*hits>=size
+                        why = "hit-rate" if hits<minimum else "setup-share"
+                        row=self.verify(src,rule,allowed,why)
+                        facts=row["evidence"]
+                        self.assertEqual(facts["setupInsertionsMax"],size)
+                        self.assertEqual(facts["minimum"],hits)
+                        self.assertEqual(facts["threshold"],
+                                         max(minimum,(size+per_hit-1)//per_hit))
+                        if not allowed and hits>=minimum:
+                            lo,hi=span(src.encode(),facts["blocker"]["range"])
+                            self.assertEqual(src[lo:hi],"for")
+
+    def test_competing_dictionary_work_in_callers(self):
+        prefix="""import std;
+import dictionary;
+fn point(d:dictionary<i64,i64>&,k:i64){
+    d.insert(k,k);
+    if d.contains(k){d.remove(k);}
+}
+fn relay(k:i64,d:dictionary<i64,i64>&){point(d,k);}
+fn mix(k:i64)->i64 {var v=k;for j in 128 {v+=j;}return v;}
+fn main(){
+    var d=dictionary<i64,i64>{};
+    var other=dictionary<i64,i64>{};
+    var total=3;
+    relay(9,d);
+"""
+        setup="for j in 512{d.insert(j,it+j);}"
+        for before,after,call,allowed in [
+            ("","","relay(k,d);",True),
+            ("let y=it+1;","total+=it;","point(d,k);",True),
+            (setup,"","relay(k,d);",False),
+            ("",setup,"relay(k,d);",False),
+            (setup.replace("d.insert","other.insert"),"","relay(k,d);",False),
+            (setup,"","if it%2==0{point(d,k);}",False),
+            ("","print(d.count);","point(d,k);",False),
+            ("","","point(d,mix(k));",False),
+            ("","","point(d,(k+it)%128);",True),
+            ("","","point(d,(k+it)%127);",False),
+            ("var a:i64[32]=[1;32];","","point(d,a[it%32]);",False),
+            ("","total+=it;"*5,"point(d,k);",True),
+            ("","total+=it;"*6,"point(d,k);",False),
+            ("","total+=it;"*5,"relay(k,d);",False),
+            ("","total+=(total+it)%117;"*4,"relay(k,d);",False),
+        ]:
+            with self.subTest(before=before,after=after,call=call):
+                src=prefix+f"""    for it in 64{{
+        {before}
+        let k=it%128;
+        {call}
+        {after}
+        total+=d.count+it;
+    }}
+    print(total,other.count,d.count);
+}}"""
+                row=self.verify(src,"remove-once",allowed,"competing-work")
+                self.assertEqual(row["evidence"]["setupInsertionsMax"],1)
+                if not allowed:
+                    self.assertIn("blocker",row["evidence"])
+        solo=prefix+"print(d.count);}"
+        self.verify(solo,"remove-once",True)
+        self.verify(solo.replace("fn point","export fn point"),"remove-once",False,"open-caller")
+
+    def test_scalar_work_in_repeated_deletions(self):
+        src="""import std;
+import dictionary;
+fn again(i:i64)->bool{var t=i;for j in 64{t+=j;}return t<4096;}
+fn main(){
+    var d=dictionary<i64,i64>{};
+    var i=0;
+    var a:i64[32]=[1;32];
+    while TEST {
+        let k=i%128;
+        d.insert(k,VALUE);
+        if d.contains(k){d.remove(k);}
+        i+=1;
+    }
+    print(d.count,i,a.len);
+}"""
+        for condition,expr,allowed in [
+            ("i<16","i",True),
+            ("i<16","i*2+k",True),
+            ("i<16","(i*2+k)+1",False),
+            ("i<16","a[2]",False),
+            ("i<16","i%127",False),
+            ("again(i)","i",False),
+        ]:
+            with self.subTest(condition=condition,expr=expr):
+                body=src.replace("VALUE",expr).replace("TEST",condition)
+                row=self.verify(body,"remove-once",allowed,"competing-work")
+                if not allowed:
+                    self.assertIn("blocker",row["evidence"])
+
+    def test_batch_share_at_every_call(self):
+        src="""import std;
+import dictionary;
+fn visit(n:i64,start:i64){
+    var d=dictionary<i64,i64>{};
+    for j in n{ d.insert(j,j); }
+    var k=start;
+    while d.contains(k){ d.remove(k); k+=1; }
+    print(k,d.count);
+}
+fn main(){ visit(16,12); visit(16,5); }"""
+        self.verify(src,"remove-loop",True)
+        mixed=src.replace("visit(16,5);","visit(4096,4092);")
+        self.verify(mixed,"remove-loop",False)
+        unknown=src.replace("visit(16,5);","visit(16,17);")
+        self.verify(unknown,"remove-loop",False,"hit-rate")
+        long=src.replace("visit(16,5);","visit(17,12);")
+        row=self.verify(long,"remove-loop",False,"setup-share")
+        self.assertEqual(row["evidence"]["minimum"],4)
+        self.assertEqual(row["evidence"]["setupInsertionsMax"],17)
+
     def test_runtime_controls(self):
         src = (Path(__file__).parent / "performance" / "runtime_controls.goose").read_text()
         self.assertEqual(self.run_lint(src, 0, "--advice"), [])

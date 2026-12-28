@@ -1380,6 +1380,55 @@ fn main() {
     print(total,d.count);
 }
 """, "while d.contains(k) { d.remove(k);", "loop { if !d.remove(k) { break; }"),
+    "remove-loop/setup": ("""
+import std;
+import dictionary;
+fn main(){
+    var d=dictionary<i64,i64>{};
+    var total=3;
+    for it in 512{
+        for j in 512{d.insert(j,it+j);}
+        var k=508;
+        while d.contains(k) { d.remove(k); k+=1; }
+        total+=k+d.count+it;
+    }
+    print(total,d.count);
+}""", "while d.contains(k) { d.remove(k);", "loop { if !d.remove(k) { break; }"),
+    "remove-once/caller-loop": ("""
+import std;
+import dictionary;
+fn erase(d:dictionary<i64,i64>&,k:i64,it:i64){
+    d.insert(k,it);
+    if d.contains(k) { d.remove(k); }
+}
+fn main(){
+    var d=dictionary<i64,i64>{};
+    var total=3;
+    for it in 16384{
+        let k=it%128;
+        for j in 32{d.insert(j,it+j);}
+        erase(d,k,it);
+        total+=d.count+it;
+    }
+    print(total,d.count);
+}""", "if d.contains(k) { d.remove(k); }", "d.remove(k);"),
+    "remove-once/scalars": ("""
+import std;
+import dictionary;
+fn main(){
+    var d=dictionary<i64,i64>{};
+    var v=3;
+    for it in 524288{
+        let k=it%128;
+        d.insert(k,it);
+        if d.contains(k) { d.remove(k); }
+        v+=(v+0)%117;
+        v+=(v+1)%117;
+        v+=(v+2)%117;
+        v+=(v+3)%117;
+    }
+    print(d.count,v);
+}""", "if d.contains(k) { d.remove(k); }", "d.remove(k);"),
     "remove-once": ("""
 import std;
 import dictionary;
@@ -1741,7 +1790,8 @@ CONTROLS = {
     "reuse-membership/early",
     "guarded-pop/rare", "guarded-pop/single", "resize-zero/nonempty", "shift-right/short",
     "shift-right/wide", "shift-left/offset-short", "bounded-truncate/single",
-    "remove-once/mixed", "bounded-fill/spent-short", "bounded-append/short-words",
+    "remove-loop/setup", "remove-once/caller-loop", "remove-once/mixed", "remove-once/scalars",
+    "bounded-fill/spent-short", "bounded-append/short-words",
 }
 
 

@@ -209,6 +209,17 @@ fn perf_context(p: const Program&, scopes: const Scopes&, walked: const bool[:],
     }
 }
 
+fn perf_predecessor(p: const Program&, x: const PerfContext&, site: i64) -> i64 {
+    let edge = x.links[site];
+    if edge.parent < 0 { return -1; }
+    let parent = p.nodes[edge.parent];
+    if parent.kind == N_BLOCK { return edge.previous; }
+    if parent.kind == N_RETURN && (parent.flags & F_IMPLICIT_RETURN) != 0 {
+        return x.links[edge.parent].previous;
+    }
+    return -1;
+}
+
 fn perf_owner(p: const Program&, scopes: const Scopes&, id: i64) -> i64 {
     if id < 0 { return -1; }
     let scope = p.nodes[id].scope;

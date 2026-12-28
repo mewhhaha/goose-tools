@@ -17,6 +17,7 @@ struct PerfEvidence {
     iterations: i64 = -1,
     element_bytes: i64 = -1,
     operations: i64 = -1,
+    setup_max: i64 = -1,
     // Source payload if the run completes. Never a count of physical
     // writes, newly allocated bytes or bytes saved by a replacement.
     appended_bytes: i64 = -1,

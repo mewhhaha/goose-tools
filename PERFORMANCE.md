@@ -53,6 +53,9 @@ They have `severity: advice`, `evidence.skipped`, no replacement and no exit pen
   A search or a trim can instead have a `ceiling`. In that case the upper bound must fit under
   that ceiling on every path. An unknown or larger upper bound blocks the edit.
   A missing minimum is unknown. A capacity gives only an upper bound on length.
+- For dictionary deletion, `setupInsertionsMax` bounds calls to `insert` in the
+  setup that establishes the hits. It counts replacements too. It does not give the
+  size of the table or the number of new keys.
 - `checkedPaths` counts successful paths through direct calls or storage checks. An edit
   requiring multiple checks can inspect the same call more than once.
 - `ownership` describes the relation established at that site. `disjointStores` counts
@@ -404,6 +407,30 @@ Misses matter. Removing the guard can cost more on a miss. For a recommendation 
 an immediately preceding insertion of the same key or a checked consecutive run with
 a known starting key. For `remove-loop`, at least four distinct hits must follow from that
 run. The terminating miss and the original update's overflow behavior still matter.
+
+A guaranteed hit alone does not predict the running time. On Linux x86-64, skipping
+four lookups after 4096 inserts sometimes took longer than leaving the checks in place.
+For a run, require one guaranteed hit for every four insertions, rounded up, in addition
+to the four-hit minimum. For a single deletion accept at most two setup insertions.
+Use the smallest proven hit count and largest setup across calls. `setup-share`
+identifies an edit withheld for this reason. For example, starting at 12 after
+inserting keys 0 through 15 meets the threshold. Inserting keys 0 through 511
+and starting at 508 does not.
+
+For both rules, check each caller path back to the nearest enclosing iteration.
+A second loop, even one in a helper argument or writing another dictionary, can
+dominate the saved probe. `competing-work` also covers indexed loads, divisions
+without a recognized cheap lowering, and long scalar calculations. Allow up to
+five checked scalar nodes per insertion value and twelve more across neighboring
+assignments, declarations, scalar arguments and a repeated `while` test. Count each
+operand, integer operator and cast once. A direct field or length read counts as one.
+Borrowing a named place does not use this budget. A one-off path has no enclosing
+iteration to charge. These cutoffs reflect measured workloads. The linter cannot
+predict probe-chain length, cache behavior or the cost of the surrounding program.
+
+Run `python3 -B tests/performance/measure.py remove-loop` to compare complete
+removal against four hits after a longer setup. Use `remove-once` for direct,
+caller-loop and mixed-hit cases. These controls time the withheld changes too.
 
 ### Buffer edits
 
