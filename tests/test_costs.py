@@ -2027,6 +2027,78 @@ fn main(){var a:u8[48]=[0;48];f(a,4);}""".replace("TRIPS",trips)
                 if trips == "5":
                     self.assertEqual(row["evidence"]["storeBounds"], {"start":4, "end":9})
 
+    def test_hash_of_a_returned_window(self):
+        src = """import std;
+fn take(z:const u8[:],lo:i64,hi:i64)->const u8[:]{return z[lo..hi];}
+fn trim(z:const u8[:],lo:i64)->const u8[:]{return z[lo..];}
+fn crop(z:const u8[:])->const u8[:]{let a=take(z,2,49);return take(a,3,36)[1..];}
+fn last(z:const u8[:])->const u8[:]{return trim(take(z,3,43),7);}
+fn first(z:const u8[:])->const u8[:]{return take(trim(z,5),2,38);}
+fn write(z:u8[:])->u8[:]{return z[2..];}
+fn put(z:u8[:],n:i64){z[n]=9;}
+fn noise(z:const u8[:])->const u8[:]{print(z.len);return z[3..43];}
+fn choice(a:const u8[:],b:const u8[:])->const u8[:]{return if a.len>0{a[3..43]}else{b[3..43]};}
+fn go(z:u8[:],other:u8[:],n:i64){
+ let x=VIEW;let w=write(z);
+ let a=hash(x); STORE let b=hash(x);print(a,b,z);
+}
+fn main(){var a:u8[96]=[3;96];var b:u8[96]=[4;96];go(a,b,3);go(a,a,4);}"""
+        for view,lo,hi in [
+            ("take(z,6,31)",6,31),
+            ("take(z[2..],4,29)",6,31),
+            ("crop(z)",6,38),
+            ("last(z)",10,43),
+            ("first(z)",7,43),
+            ("trim(take(z,3,43),7)",10,43),
+            ("take(trim(z,5),2,38)",7,43),
+        ]:
+            for index in (lo-1,lo,hi-1,hi):
+                for form in ("z[AT]=7;", "w[SUB]=7;", "put(z,AT);"):
+                    with self.subTest(view=view, at=index, form=form):
+                        store=form.replace("AT",str(index)).replace("SUB",str(index-2))
+                        code=src.replace("VIEW",view).replace("STORE",store)
+                        allow=not lo<=index<hi
+                        row=self.verify(code,"duplicate-hash",allow,"overlapping-store")
+                        e=row["evidence"]
+                        if allow:
+                            self.assertEqual(e["minimum"],hi-lo)
+                            self.assertEqual(e["disjointStores"],1)
+                            self.assertEqual(row["fix"]["newText"],"a")
+                            self.assertIn(store,edit(code.encode(),[row["fix"]]).decode())
+                        else:
+                            self.assertEqual(e["readBytes"],{"start":lo,"end":hi})
+                            self.assertEqual(e["storeBounds"],{"start":index,"end":index+1})
+        for view,store,allow in [
+            ("take(z,2,48)","",True), ("take(z,2,48)","z[0]=7;w[47]=9;",True),
+            ("take(z,2,48)","z[0]=7;w[2]=9;",False),
+            ("take(z,2,48)","other[5]=7;",False),
+            ("take(z,2,48)","z[n]=7;",False),
+            ("take(z,2,26)","z[0]=7;",False),
+            ("take(z,2,26)","",False),
+            ("take(z,2,2)","",False),
+            ("trim(z,12)","z[1]=7;",False),
+            ("take(z,n,48)","z[0]=7;",False),
+            ("noise(z)","z[1]=7;",False),
+            ("choice(z,other)","z[1]=7;",False),
+        ]:
+            with self.subTest(view=view,store=store):
+                code=src.replace("VIEW",view).replace("STORE",store)
+                rows=self.run_lint(code,int(allow))
+                self.assertEqual(len(rows),int(allow))
+                if allow:
+                    self.assertEqual(rows[0]["evidence"]["minimum"],46)
+                else:
+                    self.assertEqual(self.run_lint(code,0,"--no-fixes"),[])
+        for size in (24,25,26):
+            with self.subTest(division=size):
+                code=src.replace("VIEW",f"take(z,4,{4+size})").replace("STORE","z[3]=9;")
+                code=code.replace("print(a,b,z);","print(a%257,b%239,z);")
+                row=self.verify(code,"duplicate-hash",size>=25,"short-input")
+                self.assertEqual(row["evidence"]["minimum"],size)
+        # Re-evaluating the same helper does not identify a snapshot.
+        other=src.replace("VIEW","take(z,2,40)").replace("STORE","let y=take(z,2,40);")
+        self.assertEqual(self.run_lint(other.replace("b=hash(x)","b=hash(y)"),0),[])
+
     def test_intervening_stores(self):
         for label, store, allowed in [
             ("below", "z[1]=7;", 1), ("above", "z[27]=7;", 1),

@@ -647,7 +647,7 @@ fn perf_pair_width(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
         fuel--;
         let n = p.nodes[at];
         if n.type_id != TYPE_U8 && n.symbol >= 0 {
-            let view = perf_view(p, at, p.symbols[n.symbol].owner);
+            let view = perf_query_view(p, x, at, p.symbols[n.symbol].owner, fuel);
             let width = perf_snapshot_width(p, view);
             let b = if width >= 0 { perf_exact(width) } else {
                 perf_argument_width(p, x, at, row.evidence.query, fuel)
@@ -700,6 +700,10 @@ fn perf_pair_cost(
     let hashing = row.rule == "duplicate-hash";
     var size = PerfBounds {};
     if hashing {
+        // For this rule a minimum can already have been established
+        // from the exact returned window or all disjoint-store inputs.
+        // Do not discard it and guess again from current callers.
+        if e.minimum >= 25 { return true; }
         var fuel = 4096;
         size = perf_argument_width(p, x, e.input, e.query, fuel);
         if fuel <= 0 { size = PerfBounds {}; }

@@ -628,6 +628,20 @@ fn main(){
             "let b=hash(v);", "let b=a;")
 
 
+def returned_hash(width):
+    """Same retained store, both hash results feed a remainder."""
+    src, old, new = hash_around_stores(False)
+    helper = """
+fn cut(s:const u8[:],lo:i64,hi:i64)->const u8[:]{return s[lo..hi];}
+fn drop(s:const u8[:],n:i64)->const u8[:]{return s[n..];}
+"""
+    src = (src.replace("fn pair(", helper+"fn pair(")
+           .replace("let v:const u8[:]=data[2..8194];", "let v=drop(cut(data,1,8194),1);")
+           .replace("8194",str(width+2)).replace("8195",str(width+3))
+           .replace("for i in 4096", "for i in 131072"))
+    return src, old, new
+
+
 PAIRS = {
     "dictionary-seen/hits": frequent_hits(
         "if d.contains(k) {continue;} d.insert(k,3);", "if !d.insert(k,3) {continue;}"),
@@ -739,6 +753,8 @@ fn main() {
     "duplicate-reduction/min-calls": minimum_around_stores(24),
     "duplicate-hash/disjoint": hash_around_stores(False),
     "duplicate-hash/calls": hash_around_stores(True),
+    "duplicate-hash/window": returned_hash(32),
+    "duplicate-hash/short-window": returned_hash(24),
     "duplicate-hash": query("hash(s)", "hash(s)", "widen(a as! u8) + widen(b as! u8)", "a"),
     "duplicate-comparison": query("compare(s,t)", "compare(s,t)", "a + b*3", "a"),
     "duplicate-membership": query("contains(s,q)", "contains(s,q)", BOTH, "a"),
@@ -1608,6 +1624,7 @@ CONTROLS = {
     "duplicate-reduction/short-min", "duplicate-reduction/short-max", "duplicate-scan/early-store",
     "wide-byte-load/page-offset", "wide-byte-load/narrow-choice", "wide-byte-load/scattered",
     "prefix-test/unknown", "prefix-test/early", "duplicate-hash/tiny-remainder",
+    "duplicate-hash/short-window",
     "wide-byte-load/lookup-divide", "wide-byte-load/field-divide", "reuse-byte-test/early", "reuse-suffix/too-long",
     "wide-byte-load/remainder", "wide-byte-load/view-overlap", "wide-byte-load/returned-overlap",
     "wide-byte-load/named-overlap", "wide-byte-load/window-overlap",

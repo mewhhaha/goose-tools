@@ -307,6 +307,17 @@ The **cost checks** for these proofs are separate.
   queries need more work to justify reuse across stores. The hash must take
   its longer `hash_lanes` path, above 24 bytes. The four-byte limit still
   applies to `sum`. Other pairs across stores get no replacement.
+- For a returned byte window, both hashes must use the **same immutable
+  binding**. Follow the helper's checked return chain, composing both
+  endpoints through subviews and explicit scalar arguments. Require a
+  finite end and at least 25 bytes. Independently resolve the underlying
+  storage for every intervening write. In
+  [hash_window.goose](tests/performance/hash_window.goose) the input
+  covers `data[6..44]`. Writes to bytes 5 and 44 can stay in place while
+  the second hash reuses the first. Byte 6 vetoes reuse, including through
+  the shifted view. Two calls producing similar slices cannot establish
+  binding identity. No caller samples establish non-aliasing between
+  separate parameters.
 - For `min` and `max`, require at least 16 bytes even on adjacent calls. Both
   conditionally update the best value. Changing the first comparison in `min`
   lost time across calls at lengths up to eight bytes. A four-byte `max`

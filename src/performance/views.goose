@@ -83,6 +83,54 @@ fn perf_snapshot(p: const Program&, id: i64, owner: i64) -> bool {
     return false;
 }
 
+// Walk outwards. A missing high endpoint follows the end of the
+// enclosing descriptor. A known high can only narrow that endpoint.
+// Never promote call-site estimates or overflowing sums into offsets.
+fn perf_compose_view(r: PerfView&, low: i64, high: i64) -> bool {
+    if low < 0 ||
+        low > 2147483647 ||
+        r.low > 2147483647 - low ||
+        r.high > 2147483647 - low { return false; }
+    if high >= 0 && (high < low || r.low > high - low || r.high > high - low) {
+        return false;
+    }
+    r.low += low;
+    r.high = if r.high < 0 { high } else { low + r.high };
+    return true;
+}
+
+// Only an immutable descriptor already materialized in a single
+// binding. This is a candidate, not an alias or effect proof. A call
+// itself must never qualify as a quiet statement between the queries.
+fn perf_returned_binding(p: const Program&, arg: i64, owner: i64) -> i64 {
+    if arg < 0 { return -1; }
+    let n = p.nodes[arg];
+    if n.kind != N_NAME ||
+        n.symbol < 0 ||
+        n.type_id < 0 ||
+        (n.flags & (F_CHECKED | F_REACHABLE | F_REFERENCE | F_LINEAR_MOVE |
+            F_REUSABLE | F_DISPATCH | F_SYNTHETIC)) != (F_CHECKED | F_REACHABLE) { return -1; }
+    let s = p.symbols[n.symbol];
+    if s.owner != owner || s.node < 0 || s.type_id != n.type_id || s.flags != 0 { return -1; }
+    let t = p.types[s.type_id];
+    if t.kind != TY_SLICE ||
+        t.flags != TF_CONST ||
+        t.element != TYPE_U8 ||
+        t.storage != 0 ||
+        t.length_storage >= 0 ||
+        t.holds_linear { return -1; }
+    let d = p.nodes[s.node];
+    if d.kind != N_VARIABLE ||
+        d.symbol != n.symbol ||
+        d.first >= 0 ||
+        (d.flags & (F_CHECKED | F_VAR | F_CONST | F_MULTI | F_SYNTHETIC |
+            F_REFERENCE | F_REUSABLE | F_LINEAR_MOVE | F_DISPATCH)) != F_CHECKED ||
+        !perf_call(p, d.right) ||
+        p.nodes[d.right].type_id != n.type_id ||
+        p.nodes[d.right].next >= 0 { return -1; }
+    return d.right;
+}
+
 // Follow *values*, not textual names. Compose each checked half-open
 // interval with its parent. All declarations and their bounds checks stay
 // in place, including the ones that could trap before the second query.
@@ -130,7 +178,6 @@ fn perf_view(p: const Program&, id: i64, owner: i64) -> PerfView {
         }
         if n.kind != N_SLICE || n.left < 0 || p.nodes[n.left].type_id != n.type_id { return none; }
         let low = if n.right < 0 { 0 } else { perf_endpoint(p, n.right) };
-        if low < 0 || r.low > 2147483647 - low || r.high > 2147483647 - low { return none; }
         var high = -1;
         if n.third >= 0 {
             if perf_builtin(p, n.third, 21) {
@@ -138,11 +185,10 @@ fn perf_view(p: const Program&, id: i64, owner: i64) -> PerfView {
                     !perf_same_place(p, n.left, p.nodes[n.third].first) { return none; }
             } else {
                 high = perf_endpoint(p, n.third);
-                if high < low || r.low > high - low || r.high > high - low { return none; }
+                if high < 0 { return none; }
             }
         }
-        r.low += low;
-        r.high = if r.high < 0 { high } else { low + r.high };
+        if !perf_compose_view(r, low, high) { return none; }
         cursor = n.left;
     }
     return none;

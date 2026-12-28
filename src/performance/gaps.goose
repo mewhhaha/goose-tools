@@ -3,6 +3,7 @@
 // as a semantic proof that an intervening write is harmless.
 import performance.origin;
 import performance.views;
+import performance.transfers;
 
 fn perf_binding_for(p: const Program&, x: const PerfContext&, call: i64) -> i64 {
     if call < 0 { return -1; }
@@ -25,6 +26,37 @@ fn perf_snapshot_width(p: const Program&, view: PerfView) -> i64 {
     if n.kind != N_SLICE || n.third < 0 { return -1; }
     let lo = if n.right < 0 { 0 } else { perf_endpoint(p, n.right) };
     return perf_endpoint(p, n.third) - lo - view.low;
+}
+
+// A forwarded slice with a checked finite end is its own snapshot.
+// Keep its identity separate from the owner. perf_region independently
+// follows that owner to place a store relative to the original bytes.
+fn perf_query_view(
+    p: const Program&,
+    x: const PerfContext&,
+    id: i64,
+    owner: i64,
+    fuel: i64&
+) -> PerfView {
+    let v = perf_view(p, id, owner);
+    if v.root >= 0 { return v; }
+    var call = perf_returned_binding(p, id, owner);
+    if call < 0 || x.changed[p.nodes[id].symbol] { return v; }
+    var composed = PerfView {};
+    for _i in 12 {
+        if !perf_call(p, call) { return v; }
+        let arg = p.nodes[call].first;
+        let range = perf_return_view(p, x, call, arg, false, PerfViewBounds {}, 12, fuel);
+        if range.root < 0 || fuel <= 0 ||
+            !perf_compose_view(composed, range.low, range.high) { return v; }
+        if composed.high >= 0 {
+            return PerfView { root: p.nodes[id].symbol, high: composed.high - composed.low };
+        }
+        // A tail can inherit a finite end from its actual argument.
+        // Do not infer this extent from one observed caller or a test.
+        call = arg;
+    }
+    return v;
 }
 
 // Nested selections have already passed perf_embed at each step.
@@ -81,7 +113,7 @@ fn perf_gap_clear(
         fuel--;
         let n = p.nodes[arg];
         if n.type_id != TYPE_U8 {
-            let view = perf_view(p, arg, owner);
+            let view = perf_query_view(p, x, arg, owner, fuel);
             if view.root < 0 { return false; }
             let src = perf_region(p, x, PerfPath {}, arg, fuel);
             if src.root < 0 ||
@@ -145,6 +177,24 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
     }
     var at = p.nodes[a].next;
     var fuel = 512;
+    let owner = p.symbols[p.nodes[a].symbol].owner;
+    let input = row.evidence.input;
+    if row.rule == "duplicate-hash" && perf_returned_binding(p, input, owner) >= 0 {
+        let other = p.nodes[row.evidence.also].first;
+        if other < 0 || p.nodes[other].symbol != p.nodes[input].symbol { return false; }
+        let v = perf_query_view(p, x, input, owner, fuel);
+        if v.root < 0 { return false; }
+        let width = perf_snapshot_width(p, v);
+        row.evidence.minimum = width;
+        row.evidence.threshold = 25;
+        row.evidence.metric = "bytes in the returned hash input";
+        if width < 25 {
+            row.evidence.skipped = "short-input";
+            row.detail = "No edit. A returned window of at most 24 bytes takes the short hash path. Sharing a short hash can lengthen the dependency chain.";
+            return false;
+        }
+        row.evidence.ownership = "same immutable returned slice binding";
+    }
     var count = 0;
     var calls = 0;
     for _i in 8 {
@@ -158,7 +208,6 @@ fn perf_same_bytes(p: const Program&, x: const PerfContext&, row: LintRow&) -> b
         }
         if at < 0 { return false; }
         if p.nodes[at].kind != N_VARIABLE {
-            let owner = p.symbols[p.nodes[a].symbol].owner;
             let stores = perf_gap_stores(p, x, owner, at, row.evidence, fuel);
             if stores < 0 {
                 row.evidence.blocker = p.nodes[at].token;

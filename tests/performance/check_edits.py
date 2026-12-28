@@ -174,6 +174,8 @@ def check_runtime_controls(path):
     stale_hash(path, src, b"let b = hash(key);", b"let b = a;", "overlapping-store")
     packed = COSTS.with_name("packed_fields.goose").read_bytes()
     stale_hash(path, packed, b"let d = hash(v);", b"let d = c;", "nested-field")
+    window = COSTS.with_name("hash_window.goose").read_bytes()
+    stale_hash(path, window, b"let d = hash(key);", b"let d = c;", "returned-window")
 
 
 def stale_hash(path, src, old, bad, label):
@@ -569,6 +571,22 @@ fn main(){
     var a:u8[32]=[3;32];
     print(word(sub(a,24,5)));
     print(word(sub(a[..23],24,5)));
+}
+""", 1, b"bounds")
+        check(path, "trapping-hash-window", b"""
+import std;
+fn cut(s:const u8[:],lo:i64,hi:i64)->const u8[:]{return s[lo..hi];}
+fn trial(a:u8[:],n:i64){
+    let x=cut(a,4,36);
+    let first=hash(x);
+    a[36]=7;
+    let last=hash(x);
+    print(first,last,n);
+}
+fn main(){
+    var a:u8[37]=[3;37];
+    trial(a,1);
+    trial(a[..36],2);
 }
 """, 1, b"bounds")
         check(path, "trapping-alias-bound", b"""

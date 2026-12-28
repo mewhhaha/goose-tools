@@ -67,9 +67,9 @@ fn perf_view_bound(p: const Program&, env: PerfViewBounds, id: i64) -> i64 {
 // subviews, immutable locals and other such helpers. A descriptor still carries the
 // loan. Neither a shared owner nor an empty effect list proves this
 // shape. Check the entire body, down to the actual bound symbol.
-// Return the displacement in elements. Only byte arrays can convert
-// this directly into an offset for the load and store analysis.
-recursive fn perf_return_offset(
+// Return the exact half-open range relative to the formal, in
+// elements. An open end is never evidence for a finite byte extent.
+recursive fn perf_return_view(
     p: const Program&,
     x: const PerfContext&,
     call: i64,
@@ -78,13 +78,14 @@ recursive fn perf_return_offset(
     outer: PerfViewBounds,
     depth: i64,
     fuel: i64&
-) -> i64 {
-    if depth <= 0 || fuel <= 0 || arg < 0 { return -1; }
+) -> PerfView {
+    let none = PerfView {};
+    if depth <= 0 || fuel <= 0 || arg < 0 { return none; }
     fuel--;
     let n = p.nodes[call];
-    if n.first != arg { return -1; }
+    if n.first != arg { return none; }
     let formal = perf_slice_formal(p, x, call, arg, writable, fuel);
-    if formal < 0 || n.type_id != p.symbols[formal].type_id { return -1; }
+    if formal < 0 || n.type_id != p.symbols[formal].type_id { return none; }
     let f = p.nodes[p.symbols[formal].owner];
     // perf_slice_formal already checked the full argument list, with
     // no defaulting or spread. No other slice or effectful argument
@@ -94,84 +95,99 @@ recursive fn perf_return_offset(
     var param = p.nodes[f.first].next;
     for i in bounds.formals.len {
         if actual < 0 { break; }
-        if param < 0 || fuel <= 0 { return -1; }
+        if param < 0 || fuel <= 0 { return none; }
         fuel--;
         let symbol = p.nodes[param].symbol;
         if symbol < 0 ||
             p.symbols[symbol].flags != S_PARAMETER ||
             p.symbols[symbol].type_id != TYPE_I64 ||
-            x.changed[symbol] { return -1; }
+            x.changed[symbol] { return none; }
         let bound = perf_view_bound(p, outer, actual);
-        if bound < 0 { return -1; }
+        if bound < 0 { return none; }
         bounds.formals[i] = symbol;
         bounds.values[i] = bound;
         actual = p.nodes[actual].next;
         param = p.nodes[param].next;
     }
-    if actual >= 0 || param >= 0 { return -1; }
+    if actual >= 0 || param >= 0 { return none; }
     let body = p.nodes[f.right];
-    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return -1; }
+    if body.kind != N_BLOCK || body.first < 0 || body.right >= 0 { return none; }
     // Every statement must be part of the one chain, in order.
     // The presence of an unused local, even of the right type, is
     // not permission to skip its initializer or its effects.
     var last = body.first;
     var locals = 0;
     while last >= 0 && p.nodes[last].kind == N_VARIABLE {
-        if fuel <= 0 || locals >= 12 { return -1; }
+        if fuel <= 0 || locals >= 12 { return none; }
         fuel--;
         locals++;
         last = p.nodes[last].next;
     }
-    if last < 0 { return -1; }
+    if last < 0 { return none; }
     let ret = p.nodes[last];
     if ret.kind != N_RETURN ||
         ret.next >= 0 ||
         ret.first < 0 ||
         ret.symbol != f.symbol ||
-        p.nodes[ret.first].next >= 0 { return -1; }
+        p.nodes[ret.first].next >= 0 { return none; }
     var cursor = ret.first;
-    var offset = 0;
+    var result = PerfView { root: formal };
     while cursor >= 0 && fuel > 0 {
         fuel--;
         let value = p.nodes[cursor];
         if value.type_id != n.type_id ||
             (value.flags & (F_CHECKED | F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
                 F_RETURN_MOVE | F_REUSABLE | F_SYNTHETIC | F_FROM_END |
-                F_TO_END | F_INCLUSIVE)) != F_CHECKED { return -1; }
+                F_TO_END | F_INCLUSIVE)) != F_CHECKED { return none; }
         if value.kind == N_NAME {
             if locals == 0 {
-                return if value.symbol == formal { offset } else { -1 };
+                return if value.symbol == formal { result } else { none };
             }
             let prev = x.links[last].previous;
             if prev < 0 ||
                 value.symbol < 0 ||
                 p.symbols[value.symbol].node != prev ||
-                x.changed[value.symbol] { return -1; }
+                x.changed[value.symbol] { return none; }
             let d = p.nodes[prev];
             if d.kind != N_VARIABLE ||
                 d.right < 0 ||
                 d.next != last ||
-                perf_local_transfer(p, x, d.right) != value.symbol { return -1; }
+                perf_local_transfer(p, x, d.right) != value.symbol { return none; }
             cursor = d.right;
             last = prev;
             locals--;
             continue;
         }
-        var delta = 0;
+        var low = 0;
+        var high = -1;
         if value.kind == N_SLICE {
             if value.right >= 0 {
-                delta = perf_view_bound(p, bounds, value.right);
+                low = perf_view_bound(p, bounds, value.right);
             }
-            if value.third >= 0 && perf_view_bound(p, bounds, value.third) < delta { return -1; }
+            if value.third >= 0 {
+                high = perf_view_bound(p, bounds, value.third);
+                if high < 0 { return none; }
+            }
             cursor = value.left;
         } else if value.kind == N_CALL {
-            delta = perf_return_offset(p, x, cursor, value.first, writable, bounds, depth - 1, fuel);
+            let frame = perf_return_view(
+                p,
+                x,
+                cursor,
+                value.first,
+                writable,
+                bounds,
+                depth - 1,
+                fuel
+            );
+            if frame.root < 0 { return none; }
+            low = frame.low;
+            high = frame.high;
             cursor = value.first;
-        } else { return -1; }
-        if delta < 0 || delta > 2147483647 - offset { return -1; }
-        offset += delta;
+        } else { return none; }
+        if !perf_compose_view(result, low, high) { return none; }
     }
-    return -1;
+    return none;
 }
 
 // A constructor, a read-only projection, a subview and a validated
@@ -193,7 +209,7 @@ fn perf_transferred_value(
         if up < 0 { return -1; }
         let n = p.nodes[up];
         if n.kind == N_CALL {
-            if perf_return_offset(p, x, up, at, false, PerfViewBounds {}, depth, fuel) < 0 { return at; }
+            if perf_return_view(p, x, up, at, false, PerfViewBounds {}, depth, fuel).root < 0 { return at; }
             at = up;
             continue;
         }

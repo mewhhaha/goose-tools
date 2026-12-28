@@ -221,8 +221,9 @@ fn perf_region(
             continue;
         }
         if n.kind == N_CALL && ty.kind == TY_SLICE {
-            let delta = perf_return_offset(p, x, cursor, n.first, true, PerfViewBounds {}, 12, fuel);
-            if delta < 0 { return unknown; }
+            let view = perf_return_view(p, x, cursor, n.first, true, PerfViewBounds {}, 12, fuel);
+            if view.root < 0 { return unknown; }
+            let delta = view.low;
             r.returned_view = true;
             let actual = perf_receiver(p, n.first);
             if actual < 0 { return unknown; }
