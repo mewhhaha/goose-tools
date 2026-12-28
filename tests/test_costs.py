@@ -851,6 +851,42 @@ fn main(){{run([3;16]);}}"""
                         "a.resize(16, 42);" if empty else "a.resize(a.len + 16, 42);")
                     self.assertEqual(row["fix"]["newText"], expected)
 
+    def test_value_input_and_fresh_destination(self):
+        # Printing a complete integer array may introduce an implicit
+        # borrow. That is not evidence that these two buffers overlap.
+        for ty in ("u8", "u16", "u32", "i64"):
+            for kind, init, first in [
+                ("..18", "[]", ""),
+                ("..18", "[]", "print(data);"),
+                (">..", "[..18]", "let v=&data;print(v[1]);"),
+                ("..", "[..18]", "let v=data[..];print(v[1]);"),
+                (">..", "[]", ""),
+            ]:
+                with self.subTest(ty=ty, kind=kind, first=first):
+                    reserve = "a.resize(18,9);a.clear();" if (kind,init)==(">..","[]") else ""
+                    src = f"""fn run(data:{ty}[16]){{
+    {first}var a:{ty}[{kind}]={init};{reserve}a.push(1);a.push(2);
+    for x in data{{a.push(x);}}print(a.len,a,data);
+}}
+fn main(){{run([6;16]);}}"""
+                    row = self.verify(src,"bounded-append",True)
+                    self.assertEqual(row["fix"]["newText"],"a.append(data);")
+                    self.assertEqual(row["evidence"]["ownership"],
+                                     "fixed value parameter and fresh local destination")
+        for ty, arg in [("const u16[:]", "s[..]"), ("const u16[16]&", "s")]:
+            with self.subTest(ty=ty):
+                src = f"""fn run(data:{ty}){{
+    var a:u16[..16]=[];for x in data{{a.push(x);}}print(a,data);
+}}
+fn main(){{var s:u16[16]=[6;16];run({arg});}}"""
+                self.assertEqual(self.run_lint(src,0),[])
+        # A destination parameter needs the normal call-site proof.
+        src = """fn run(data:u16[16],a:u16[..64]&){
+    a.clear();for x in data{a.push(x);}print(a,data);
+}
+fn main(){var a:u16[..64]=[];run([6;16],a);}"""
+        self.verify(src,"bounded-append",False,"possible-overlap")
+
     def test_history_barriers(self):
         for body in [
             "a.push(bump(a));a.push(1);", "a.push(1);a.push(bump(a));",

@@ -46,7 +46,16 @@ fn build(input: u8[16], target: u8[>..]&) {
     print(e);
 }
 
+fn words(input: u16[16]) {
+    var a: u16[..18] = [];
+    a.push(65535);
+    a.push(0);
+    for x in input { a.push(x); }
+    print(a, input);
+}
+
 fn main() {
+    words([64123; 16]);
     var b: u8[>..] = [];
     var input: u8[16] = [251; 16];
     for i in 16 {

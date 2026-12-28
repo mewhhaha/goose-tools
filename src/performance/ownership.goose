@@ -384,11 +384,74 @@ fn perf_unloaned(
     return false;
 }
 
+// A borrow can expose the contents of a fixed array without changing
+// its storage. In particular, rendering an integer array can introduce
+// an implicit address-of in the checked tree. The incoming plain value
+// cannot point into an empty buffer declared in this invocation. This
+// is a storage proof for append, never permission to reuse prior bytes.
+fn perf_local_pair(p: const Program&, input: i64, target: i64) -> bool {
+    if input < 0 || target < 0 { return false; }
+    let a = p.nodes[input];
+    let b = p.nodes[target];
+    if a.kind != N_NAME ||
+        b.kind != N_NAME ||
+        a.symbol < 0 ||
+        b.symbol < 0 ||
+        a.type_id < 0 ||
+        b.type_id < 0 ||
+        ((a.flags | b.flags) & (F_DISPATCH | F_REFERENCE | F_LINEAR_MOVE |
+            F_REUSABLE | F_SYNTHETIC)) != 0 { return false; }
+    let src = p.symbols[a.symbol];
+    let dst = p.symbols[b.symbol];
+    if src.flags != S_PARAMETER ||
+        dst.flags != S_MUTABLE ||
+        src.owner < 0 ||
+        src.owner != dst.owner ||
+        src.node < 0 ||
+        dst.node < 0 ||
+        src.type_id != a.type_id ||
+        dst.type_id != b.type_id ||
+        p.nodes[src.node].kind != N_PARAM ||
+        p.nodes[src.node].symbol != a.symbol { return false; }
+    let t = p.types[a.type_id];
+    let out = p.types[b.type_id];
+    if t.kind != TY_ARRAY ||
+        t.array_kind != A_FIXED ||
+        t.element < TYPE_I8 ||
+        t.element > TYPE_U64 ||
+        t.storage != 0 ||
+        t.length_storage >= 0 ||
+        t.holds_linear ||
+        life_holds(p, a.type_id) ||
+        t.count < 1 ||
+        t.count > 2147483647 ||
+        t.size != t.count * p.types[t.element].size ||
+        out.kind != TY_ARRAY ||
+        out.element != t.element ||
+        (out.array_kind != A_LIMITED && out.array_kind != A_GROW) { return false; }
+    let d = p.nodes[dst.node];
+    if d.kind != N_VARIABLE ||
+        d.symbol != b.symbol ||
+        d.first >= 0 ||
+        d.right < 0 ||
+        (d.flags & (F_VAR | F_MULTI | F_SYNTHETIC | F_LINEAR_MOVE | F_REFERENCE | F_REUSABLE)) != F_VAR {
+        return false;
+    }
+    let init = p.nodes[d.right];
+    return init.kind == N_ARRAY &&
+        init.type_id == b.type_id &&
+        init.first < 0 &&
+        init.right < 0 &&
+        init.next < 0 &&
+        (init.flags & (F_REUSABLE | F_LINEAR_MOVE)) == 0;
+}
+
 struct PerfGrowth {
     site: i64,
     target: i64,
     source: i64,
     resize: bool,
+    local_pair: bool = false,
 }
 
 recursive fn perf_growth_paths(
@@ -422,7 +485,11 @@ recursive fn perf_growth_paths(
         return false;
     }
     let param = perf_base_parameter(p, dst);
-    var distinct = op.source < 0;
+    var distinct = op.source < 0 ||
+        op.local_pair &&
+        path.count == 0 &&
+        !param &&
+        dst.root == p.nodes[op.target].symbol;
     if !distinct {
         let src = perf_region(p, x, path, op.source, audit.fuel);
         distinct = perf_separate(p, dst, src);
@@ -477,6 +544,9 @@ fn perf_growth_safe(
             rule == "convert-push" ||
             rule == "bulk-push"
     };
+    // Resolve only the immediate pair here. Two incoming arguments
+    // can still alias and must go through the ordinary caller walk.
+    op.local_pair = rule == "bounded-append" && perf_local_pair(p, op.source, op.target);
     var pair = -1;
     var other_input = -1;
     if rule == "append-concat" && op.site >= 0 {
@@ -521,6 +591,9 @@ fn perf_growth_safe(
         }
         else if other_input >= 0 {
             "both inputs separate from destination"
+        }
+        else if op.local_pair {
+            "fixed value parameter and fresh local destination"
         }
         else if audit.separate_bindings {
             "checked mutable slice bindings separate from destination"

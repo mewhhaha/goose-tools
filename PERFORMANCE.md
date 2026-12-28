@@ -450,6 +450,12 @@ Neither operation may discard calls, casts, reference bindings, effects or early
 Line breaks stay inside the replacement so later `src_line()` observations agree.
 Comments or line breaks inside a discarded header or method call prevent a fix.
 
+A fixed integer parameter passed by value cannot point into a fresh local buffer
+initialized empty in the callee. This still holds if printing the input introduces a
+borrow in the checked tree. This proves separate storage only. It says nothing about
+the stability of the input bytes. Two arguments still require caller analysis, and a
+reference or slice cannot use this proof.
+
 These are alternative proofs of room before the loop. Each one retains the operation that
 established the bound, including any trap.
 
