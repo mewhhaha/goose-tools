@@ -1014,7 +1014,16 @@ fn perf_screen(
                     // Record that fact even if its own edit is vetoed.
                     if candidate.site >= 0 &&
                         (candidate.rule == "bounded-fill" || candidate.rule == "bounded-append") {
-                        x.links[candidate.site].bounded_growth = true;
+                        // A borrowed descriptor can have an exposed
+                        // binding. Its initializer alone would not
+                        // prove the extent at the loop.
+                        let source = if e.input >= 0 { p.nodes[e.input].symbol } else { -1 };
+                        if source < 0 ||
+                            !x.changed[source] ||
+                            p.nodes[e.input].type_id >= 0 &&
+                            p.types[p.nodes[e.input].type_id].kind != TY_SLICE {
+                            x.links[candidate.site].bounded_growth = e.iterations as! i32;
+                        }
                     }
                     if e.also >= 0 { x.links[e.also].query = true; }
                 }

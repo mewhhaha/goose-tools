@@ -708,6 +708,32 @@ fn main(){
     "bounded-append/asserted": checked_space(True),
     "bounded-fill/guarded": checked_space(False, guarded=True),
     "bounded-append/guarded": checked_space(True, guarded=True),
+    "bounded-append/saved-slice": ("""
+fn consume(s:const u8[:])->i64{
+    let view:const u8[:]=s[3..19];
+    var out:u8[..20]=[];out.clear();
+    for i in view.len{out.push(view[i]);}
+    return out.len+out[0]+out[out.len-1];
+}
+fn outer(s:const u8[:])->i64{return consume(s);}
+fn main(){
+    var s:u8[>..]=[];s.resize(25,2);
+    var total=3;
+    for it in 131072{s[18]=(it%83) as! u8;total+=outer(s);}
+    print(total);
+}""", "for i in view.len{out.push(view[i]);}", "out.append(view);"),
+    "bounded-append/reclaim-slice": ("""
+fn main(){
+    var s:i64[>..]=[];s.resize(17,2);var out:i64[>..]=[];
+    var total=3;
+    for it in 131072{
+        s[7]=it%83;let view:const i64[:]=s[0..8];
+        out.resize(10,3);out.pop_n(8);
+        for i in view.len{out.push(view[i]);}
+        total+=out.len+out[0]+out[out.len-1];
+    }
+    print(total);
+}""", "for i in view.len{out.push(view[i]);}", "out.append(view);"),
     # A bulk copy of seven words here has been slower on Linux Wasm.
     "bounded-append/short-words": ("""
 fn update(out:i64[..11]&,data:i64[7]){

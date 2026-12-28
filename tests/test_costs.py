@@ -1383,6 +1383,130 @@ fn via(x:u16[16],dst:u16[..64]&){{run(dst,x);}}
 fn main(){{var a:u16[..64]=[];var s:u16[16]=[4;16];let b=Box{{[8;16]}};{calls}}}"""
                 self.verify(src,"bounded-append",False,why)
 
+    def test_exact_slice_append(self):
+        for ty in ("u8","i8","u16","i16","u32","i32","u64","i64"):
+            for header,read in (
+                ("v in view","v"),
+                ("i in 8","view[i]"),
+                ("i in view.len","view[i]"),
+                ("i in 0..8","view[i]"),
+                ("i in 0..view.len","view[i]"),
+            ):
+                for cut in ("[..8]","[3..11]"):
+                    with self.subTest(ty=ty,header=header,cut=cut):
+                        src=f"""fn visit(s:const {ty}[:]){{
+    var out:{ty}[..9]=[];out.push(5);
+    let view:const {ty}[:]=s{cut};
+    for {header}{{out.push({read});}}
+    print(out,out.cap,view[1]);
+}}
+fn main(){{var a:{ty}[12]=[4;12];visit(a);}}"""
+                        row=self.verify(src,"bounded-append",True)
+                        e=row["evidence"]
+                        self.assertEqual((e["input"],e["iterations"],e["spaceFor"]),("view",8,8))
+                        self.assertIn("separate storage",e["ownership"])
+                        self.assertEqual(row["fix"]["newText"],"out.append(view);")
+                        if header=="v in view" and cut=="[..8]":
+                            exposed=src.replace("print(out,out.cap,view[1]);","let r=&view;print(out,r[1]);")
+                            self.verify(exposed,"bounded-append",False,"possible-overlap")
+                            if ty=="i64":
+                                # The generated whole-slice printer uses unsafe reference casts.
+                                self.assertEqual(self.run_lint(src.replace("out.cap,view[1]","out.cap,view"),0),[])
+        src="""fn main(){
+    var a:u8[12]=[0;12];
+    let view:const u8[:]=a[3..11]; // retain the check
+    a[5]=77;
+    var out:u8[>..]=[..8];
+    for i in view.len {
+        out.push(view[i]);
+    }
+    print(out,view,src_line());
+}""".replace("\n","\r\n")
+        row=self.verify(src,"bounded-append",True)
+        self.assertEqual(row["fix"]["newText"],"out.append(\r\n        view\r\n    );")
+
+    def test_slice_reservation_without_other_candidates(self):
+        for kind in (">..", ".."):
+            for first in (True,False):
+                with self.subTest(kind=kind,first=first):
+                    reserve=f"var out:u8[{kind}]=[..8];"
+                    view="let v:const u8[:]=s[2..10];"
+                    src=("fn main(){var s:u8[11]=[3;11];"
+                         +(reserve+view if first else view+reserve)
+                         +"for x in v{out.push(x);}print(out);}")
+                    row=self.verify(src,"bounded-append",True)
+                    self.assertEqual(self.run_lint(src,1,"--advice"),[row])
+
+    def test_exact_slice_bounds_and_syntax(self):
+        for decl,cut,loop,capacity in (
+            ("let","[..7]","for v in view{out.push(v);}",10),
+            ("let","[1..9]","for v in view{out.push(v);}",7),
+            ("var","[1..9]","for v in view{out.push(v);}",10),
+            ("let","[1..]","for v in view{out.push(v);}",24),
+            ("let","[^8..]","for v in view{out.push(v);}",24),
+            ("let","[1..n]","for v in view{out.push(v);}",24),
+            ("let","[1..stop()]","for v in view{out.push(v);}",24),
+            ("let","[1..9]","for i in 7{out.push(view[i]);}",10),
+            ("let","[1..9]","for i in 9{out.push(view[i]);}",10),
+            ("let","[1..9]","for i in n{out.push(view[i]);}",10),
+            ("let","[1..9]","for i in 1..view.len{out.push(view[i]);}",10),
+            ("let","[1..9]","for i in peer.len{out.push(view[i]);}",10),
+            ("let","[1..9]","for i in view.len{out.push(view[i+1]);}",10),
+            ("let","[1..9]","for i in view.len{out.push(view[0]);}",10),
+            ("let","[1..9]","for v in view{out.push(v+1);}",10),
+            ("let","[1..9]","for v in view{out.push(v);print(v);}",10),
+            ("let","[1..9]","for v in view{out.push(/*keep*/v);}",10),
+            ("let","[1..9]","for i in view.len{out.push(view[/*keep*/i]);}",10),
+        ):
+            with self.subTest(decl=decl,cut=cut,loop=loop,capacity=capacity):
+                src=f"""fn stop()->i64{{print(1);return 9;}}
+fn run(data:const u8[:],n:i64){{
+    let peer:const u8[:]=data[2..10];
+    {decl} view:const u8[:]=data{cut};
+    var out:u8[..{capacity}]=[];
+    {loop}print(out);
+}}
+fn main(){{var data:u8[12]=[1;12];run(data,8);}}"""
+                self.assertEqual(self.run_lint(src,0),[])
+
+    def test_exact_slice_ownership(self):
+        for header,read in [("i in view.len","view[i]"),("v in view","v")]:
+            for test,source in (
+                ("self","out[1..9]"),
+                ("alias","alias[1..9]"),
+                ("same-field","box.out[1..9]"),
+                ("other-field","box.inp[1..9]"),
+                ("other","peer[1..9]"),
+            ):
+                with self.subTest(header=header,test=test):
+                    field="field" in test
+                    dst="box.out" if field else "out"
+                    alias="let alias:const u8[:]=out[..];" if test=="alias" else ""
+                    src=f"""struct Box{{out:u8[..20],inp:u8[12]}}
+fn main(){{
+    var box=Box{{[],[5;12]}};var out:u8[..20]=[];var peer:u8[12]=[8;12];
+    {dst}.resize(10,4);
+    {alias}let view:const u8[:]={source};
+    assert({dst}.cap-{dst}.len>=8);
+    for {header}{{{dst}.push({read});}}
+    print({dst},view);
+}}"""
+                    self.verify(src,"bounded-append",test in ("other","other-field"),"possible-overlap")
+            # Apparent disjointness of two formal parameters, even
+            # with only disjoint callers, cannot certify a borrow.
+            src=f"""fn add(output:u8[..24]&,source:const u8[:]){{
+    let view:const u8[:]=source[1..9];
+    assert(output.cap-output.len>=8);
+    for {header}{{output.push({read});}}print(output);
+}}
+fn main(){{
+    var a:u8[..24]=[];var b:u8[16]=[0;16];
+    add(a,b);
+}}"""
+            self.verify(src,"bounded-append",False,"possible-overlap")
+            self.verify(src.replace("add(a,b);","a.resize(11,7);add(a,a[..]);"),
+                        "bounded-append",False,"possible-overlap")
+
     def test_whole_indexed_copy(self):
         for ty in ("u8", "i16", "u32", "i64"):
             for count in (8, 17):
@@ -1629,6 +1753,9 @@ fn main(){
         for tag, action, bulk, amount in [
             ("fill", fill, "bounded-fill", 16),
             ("copy", copy, "bounded-append", 19),
+            ("indexed", "for i in 0..values.len{a.push(values[i]);}", "bounded-append", 19),
+            ("slice", "let v:const u8[:]=values[4..14];for c in v{a.push(c);}", "bounded-append", 10),
+            ("exposed", "let v:const u8[:]=values[4..14];let r=&v;for c in v{a.push(c);}print(r[0]);", None, 0),
             ("small-fill", "for i in 8{a.push(7);}", None, 8),
             ("surplus", fill+"a.push(22);", "bounded-fill", 17),
             ("observe", copy+"print(a[1]);", "bounded-append", 19),

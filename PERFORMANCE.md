@@ -161,7 +161,7 @@ to each read. A sibling with the same field name cannot supply the bytes.
 | `shift-left` | A forward loop copies at least 64 integer elements to lower indices in the same storage. | Make one guarded, overlap-safe `move_from`. |
 | `shift-right` | A descending unit-step loop shifts at least 32 elements of up to 16 bytes each. | Keep the first checked assignment and combine the remaining valid shifts with one overlapping move. |
 | `bounded-fill` | At least 16 pushes of one integer literal or saved value fit in unloaned storage. | Use one `resize` with that fill. |
-| `bounded-append` | A separate fixed integer input of at least eight elements fits in the destination. | Append the entire input once. |
+| `bounded-append` | A separate fixed array or saved fixed-length slice of at least eight integers fits in the destination. | Append the entire input once. |
 | `invariant-guard` | A read-only byte predicate guards the only scalar update in a fixed nonempty loop. | Test once, then run all updates on the true path. |
 | `invariant-value` | The same query on immutable bytes feeds a fresh scalar in every iteration. | Cache its value in a local block and retain the original arithmetic. |
 
@@ -596,7 +596,7 @@ publishes length once. It may still use a loop to store individual elements.
 Try `python3 -B tests/performance/measure.py bounded-fill/saved`.
 
 The indexed spelling also qualifies for `bounded-append` when every iteration copies
-exactly one element, in order, from the same complete fixed array. Accept `for i in
+exactly one element, in order, from the same complete input. Accept `for i in
 data.len`, a literal equal to the exact count, or the corresponding half-open range
 starting at literal zero. Require a direct read `data[i]` with the very same binding,
 no arithmetic, conversions, extra arguments or effects. The fixed count proves
@@ -604,6 +604,18 @@ every dropped bounds check succeeds. A length read on a different array, even
 one of identical size, does not qualify. The pinned `cg_bulk_loop` lowering
 recognizes indexed assignments, and leaves calls to `push` in this loop.
 See [the indexed examples](tests/performance/indexed_copy.goose).
+
+A previously checked, fixed-length view also qualifies. For example, after
+`let view: const u8[:] = packet[3..19];`, the loop
+`for i in view.len { out.push(view[i]); }` can become `out.append(view);`
+when the destination has room for 16 more bytes. The view declaration stays
+in place. A short packet still traps at that declaration and any intervening
+element updates remain visible through the same view. The tool requires
+a plain immutable binding, literal endpoints (an omitted start is zero)
+and separate storage in the current function. It never uses a list of
+disjoint calls to prove that two borrowed parameters cannot overlap.
+An open end, exposed descriptor, unknown owner, short input or insufficient
+space prevents the edit. See [slice_append.goose](tests/performance/slice_append.goose).
 
 A fixed integer parameter passed by value cannot point into a fresh local buffer
 initialized empty in the callee. This still holds if printing the input introduces a

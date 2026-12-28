@@ -352,9 +352,9 @@ recursive fn perf_prior_width(
                 // On fallthrough the original loop and any checked
                 // bulk replacement add exactly the same count. Use the
                 // receiver's binding and field chain, never its spelling.
-                if prev.kind == N_FOR && x.links[at].bounded_growth {
+                if prev.kind == N_FOR && x.links[at].bounded_growth > 0 {
                     let push = p.nodes[prev.right].first;
-                    let count = perf_iterations(p, prev.left);
+                    let count = x.links[at].bounded_growth as i64;
                     if count > 0 &&
                         count <= PERF_MAX - added &&
                         perf_same_place(p, id, p.nodes[push].first) {

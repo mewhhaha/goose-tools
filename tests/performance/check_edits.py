@@ -198,6 +198,16 @@ def check_runtime_controls(path):
     short = forwarding.replace(b"data[3..]", b"data[3..15]")
     assert short != forwarding
     check(path, "forwarded-bounds", short, 3, b"index")
+    # Reaching a bound view establishes its extent. A shorter second
+    # input must fail at the very same declaration, after printing.
+    check(path, "slice-append-bounds", b"""fn add(data:const u8[:]){
+    print(data.len);var out:u8[..8]=[];
+    let view:const u8[:]=data[2..10];
+    for i in view.len{out.push(view[i]);}
+    print(out);
+}
+fn main(){add("abcdefghijkl");add("abcdefghi");}
+""", 1, b"slice")
     # Keep evaluation of a saved operand at its declaration. Once
     # successful, then trapping, with visible output before the trap.
     check(path, "saved-fill-operand", b"""fn paint(n:i64) {

@@ -23,7 +23,7 @@ RULES = (["duplicate-scan"] * 3 +
 EDITS = {
     "aliases": 4, "bounded": 5, "buffers": 1, "builders": 1, "costs": 4, "counted": 3,
     "disjoint": 4, "fields": 9, "intervals": 3, "owners": 6, "packed_fields": 3, "reserved": 8, "resets": 2,
-    "cursor": 1, "headroom": 7, "heads": 7, "indexed_copy": 4, "hoist": 8, "probes": 1, "queries": 8, "relations": 4,
+    "cursor": 1, "headroom": 7, "heads": 7, "indexed_copy": 4, "slice_append": 3, "hoist": 8, "probes": 1, "queries": 8, "relations": 4,
     "right": 4, "searches": 12, "shifts": 7, "shrink": 5, "storage": 1, "store_calls": 3, "tails": 1,
     "branch_space": 4, "hash_window": 2, "masked_store": 3, "asserted": 4, "value_paths": 2,
     "saved_fill": 3, "forward_store": 3, "sparse_store": 3, "strided_store": 3, "window_bounds": 2, "words": 6,
@@ -112,7 +112,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 161))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, 164))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]

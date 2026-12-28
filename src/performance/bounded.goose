@@ -68,7 +68,7 @@ fn perf_reserved(p: const Program&, decl: i64, target: i64) -> i64 {
 }
 
 // The cheap candidate scan must include literal reservations even
-// when a few statements consume part of the capacity before the loop.
+// when plain updates or the source slice declaration precede the loop.
 fn perf_reserved_loop(p: const Program&, d: Node) -> bool {
     if d.right < 0 || p.nodes[d.right].kind != N_ARRAY || p.nodes[d.right].third < 0 {
         return false;
@@ -77,7 +77,8 @@ fn perf_reserved_loop(p: const Program&, d: Node) -> bool {
     for _i in 16 {
         if at < 0 { return false; }
         let n = p.nodes[at];
-        if n.kind != N_CALL {
+        let view = n.kind == N_VARIABLE && n.right >= 0 && p.nodes[n.right].kind == N_SLICE;
+        if n.kind != N_CALL && !view {
             return p.nodes[perf_statement(p, at)].kind == N_FOR;
         }
         at = n.next;
@@ -215,7 +216,8 @@ fn perf_room(
     step: PerfStep,
     history: const PerfStep[:],
     target: i64,
-    count: i64
+    count: i64,
+    view: i64
 ) -> PerfEvidence {
     let prev = step.previous;
     let dst = p.nodes[target];
@@ -285,6 +287,10 @@ fn perf_room(
             if prior.id != next || prior.parent != step.parent { return none; }
             next = prior.previous;
         }
+        // A checked view of a simple place with literal endpoints
+        // does not change the receiver. Its check remains before the
+        // operation. Skip only this precise declaration.
+        if at == view { continue; }
         let before = p.nodes[at];
         e.token = before.token;
         if declared == at {
@@ -517,9 +523,61 @@ fn perf_fixed_source(p: const Program&, seq: Node, elem: i64) -> bool {
     return init.kind == N_ARRAY || init.kind == N_FILL;
 }
 
+// A named const slice with both endpoints fixed by its initializer
+// already paid for its bounds check. Do not construct or reevaluate a
+// slice in the edit. The descriptor must be unchanged and the two
+// storage regions independent, checked separately by perf_growth_paths.
+fn perf_copy_extent(p: const Program&, seq: Node, elem: i64) -> i64 {
+    if perf_fixed_source(p, seq, elem) {
+        return p.types[seq.type_id].count;
+    }
+    if seq.kind != N_NAME || seq.symbol < 0 || seq.type_id < 0 { return -1; }
+    let s = p.symbols[seq.symbol];
+    let ty = p.types[seq.type_id];
+    if s.flags != 0 ||
+        s.node < 0 ||
+        s.type_id != seq.type_id ||
+        ty.kind != TY_SLICE ||
+        ty.flags != TF_CONST ||
+        ty.element != elem ||
+        ty.storage != 0 ||
+        ty.length_storage >= 0 ||
+        ty.holds_linear { return -1; }
+    let d = p.nodes[s.node];
+    if d.kind != N_VARIABLE ||
+        d.symbol != seq.symbol ||
+        d.first >= 0 ||
+        d.right < 0 ||
+        (d.flags & (F_VAR | F_CONST | F_MULTI | F_SYNTHETIC | F_REFERENCE |
+            F_REUSABLE | F_LINEAR_MOVE | F_DISPATCH)) != 0 { return -1; }
+    let cut = p.nodes[d.right];
+    if cut.kind != N_SLICE ||
+        cut.next >= 0 ||
+        cut.left < 0 ||
+        cut.third < 0 ||
+        cut.type_id < 0 ||
+        (cut.flags & (F_CHECKED | F_REACHABLE | F_FROM_END | F_TO_END | F_INCLUSIVE |
+            F_REFERENCE | F_LINEAR_MOVE | F_DISPATCH | F_SYNTHETIC | F_REUSABLE)) !=
+        (F_CHECKED | F_REACHABLE) ||
+        !perf_place(p, cut.left) { return -1; }
+    let base = perf_receiver(p, cut.left);
+    if base < 0 { return -1; }
+    let t = p.types[base];
+    if t.kind != TY_ARRAY &&
+        t.kind != TY_SLICE ||
+        t.element != elem ||
+        t.storage != 0 ||
+        t.holds_linear ||
+        (t.flags & ~TF_CONST) != 0 { return -1; }
+    let lo = if cut.right < 0 { 0 } else { perf_small_count(p, cut.right) };
+    let hi = perf_small_count(p, cut.third);
+    if lo < 0 || hi < lo { return -1; }
+    return hi - lo;
+}
+
 // Match exactly the counted form of an element loop. The direct
 // backend's cg_bulk_loop handles assignments, not a call to push.
-// Restrict the replacement to a complete, stable fixed-array input.
+// Restrict the replacement to a complete, fixed-length input.
 // The bound is either its literal count or that same binding's length.
 // No evaluation, check, conversion, or effect may be dropped.
 fn perf_indexed_source(
@@ -528,7 +586,8 @@ fn perf_indexed_source(
     read: Node,
     open: i64,
     push: i64,
-    elem: i64
+    elem: i64,
+    width: i64&
 ) -> i64 {
     if n.token < 0 ||
         open >= p.tokens.len ||
@@ -542,7 +601,8 @@ fn perf_indexed_source(
             F_LINEAR_MOVE | F_SYNTHETIC)) != 0 { return -1; }
     let input = p.nodes[read.left];
     let index = p.nodes[read.right];
-    if !perf_fixed_source(p, input, elem) ||
+    width = perf_copy_extent(p, input, elem);
+    if width < 0 ||
         input.token != push + 2 ||
         !perf_binding(p, read.right, p.nodes[n.first].symbol) ||
         index.type_id != TYPE_I64 ||
@@ -579,7 +639,7 @@ fn perf_indexed_source(
     } else if start + 1 != open ||
         bound.token != start ||
         p.tokens[start].kind != T_INTLIT ||
-        perf_small_count(p, limit) != p.types[input.type_id].count { return -1; }
+        perf_small_count(p, limit) != width { return -1; }
     return read.left;
 }
 
@@ -634,24 +694,24 @@ fn perf_bounded(
     let indexed = value.kind == N_INDEX;
     let range = !indexed && perf_fill_range(p, n, body.token);
     var source: i64 = n.left;
-    var count = perf_iterations(p, source);
+    var count = if seq.kind == N_NAME {
+        perf_copy_extent(p, seq, elem)
+    } else { perf_iterations(p, source) };
     if indexed {
-        source = perf_indexed_source(p, n, value, body.token, op.token, elem);
+        source = perf_indexed_source(p, n, value, body.token, op.token, elem, count);
         if source < 0 { return false; }
-        count = p.types[p.nodes[source].type_id].count;
     } else if value.token != op.token + 2 ||
         !range &&
         (seq.token != n.token + 3 || body.token != n.token + 4) { return false; }
     let end = op.token + (if indexed { 8 } else { 5 });
     if count < 8 || count > 2147483647 ||
         !perf_simple_push(p, n, body.token, op, end) { return false; }
-    var e = perf_room(
-        p,
-        step,
-        history,
-        op.first,
-        count
-    );
+    let input = p.nodes[source];
+    let window = input.kind == N_NAME &&
+        input.type_id >= 0 &&
+        p.types[input.type_id].kind == TY_SLICE;
+    let view = if window { p.symbols[input.symbol].node } else { -1 };
+    var e = perf_room(p, step, history, op.first, count, view);
     if e.token < 0 { return false; }
     let named = perf_saved_fill(p, arg);
     if (range ||
@@ -676,7 +736,7 @@ fn perf_bounded(
             step.id
         );
     } else if indexed ||
-        (perf_fixed_source(p, seq, elem) &&
+        (seq.kind == N_NAME &&
             perf_binding(p, arg, p.nodes[n.first].symbol) &&
             p.tokens[value.token].kind == T_IDENT &&
             p.tokens[seq.token].kind == T_IDENT) {
@@ -686,7 +746,11 @@ fn perf_bounded(
             rows,
             n.token,
             "bounded-append",
-            "The entire fixed integer input fits in the separate destination buffer. One append uses a bulk copy and one length update instead of one push per element.",
+            if window {
+                "This saved slice has a fixed length and fits in separate storage. Append it once to copy the same elements with one length update. The original slice bounds check stays in place."
+            } else {
+                "The entire fixed integer input fits in the separate destination buffer. One append uses a bulk copy and one length update instead of one push per element."
+            },
             false,
             body.token,
             end,

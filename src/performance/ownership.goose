@@ -535,6 +535,7 @@ struct PerfGrowth {
     resize: bool,
     local_pair: bool = false,
     value_input: bool = false,
+    saved_slice: bool = false,
 }
 
 recursive fn perf_growth_paths(
@@ -581,7 +582,11 @@ recursive fn perf_growth_paths(
             if fresh || src.root >= 0 { audit.value_input = true; }
         }
         distinct = fresh || perf_separate(p, dst, src);
-        if !distinct && (!param || dst.root == src.root || !perf_base_parameter(p, src)) {
+        // The saved slice is a borrow. A separate local owner or
+        // disjoint fields suffice. Never use a collection of current
+        // calls as proof that two borrowed parameters cannot overlap.
+        if !distinct &&
+            (op.saved_slice || !param || dst.root == src.root || !perf_base_parameter(p, src)) {
             audit.reason = "possible-overlap";
             audit.blocker = if path.count == 0 { p.nodes[op.source].token } else {
                 p.nodes[site].token
@@ -636,6 +641,10 @@ fn perf_growth_safe(
     // can still alias and must go through the ordinary caller walk.
     op.value_input = rule == "bounded-append" && perf_value_parameter(p, op.source);
     op.local_pair = op.value_input && perf_local_pair(p, op.source, op.target);
+    op.saved_slice = rule == "bounded-append" &&
+        op.source >= 0 &&
+        p.nodes[op.source].type_id >= 0 &&
+        p.types[p.nodes[op.source].type_id].kind == TY_SLICE;
     var pair = -1;
     var other_input = -1;
     if rule == "append-concat" && op.site >= 0 {
@@ -682,6 +691,9 @@ fn perf_growth_safe(
         }
         else if other_input >= 0 {
             "both inputs separate from destination"
+        }
+        else if op.saved_slice {
+            "fixed-length slice and destination in separate storage"
         }
         else if op.local_pair {
             "fixed value parameter and fresh local destination"
