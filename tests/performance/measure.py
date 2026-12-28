@@ -1736,6 +1736,38 @@ fn main() {
     print(total);
 }
 """, "let b = position(x,q);", "let b = a;"),
+    "duplicate-scan/two-targets": ("""import std;
+fn run(s:const u8[:],q:u8)->i64{let a=position(s,q);let b=position(s,q);return a+b*3;}
+fn main(){
+    var s:u8[>..]=[];s.resize(127,0);
+    var total=3;
+    for it in 115591{total+=run(s,1);total+=run(s,0);}
+    print(total);
+}""", "let b=position(s,q);", "let b=a;"),
+    "duplicate-scan/changing-key": ("""import std;
+fn run(s:const u8[:],q:u8)->i64{
+    let a=position(s,q);let b=position(s,q);
+    return a+b*3;
+}
+fn main(){
+    var s:u8[>..]=[];s.resize(16,0);
+    var t:u8[>..]=[];t.resize(16,0);
+    var total=3;
+    for it in 917504{s[15]=(it%2) as! u8;total+=run(s,((it+1)%2) as! u8);}
+    print(total);
+}""", "let b=position(s,q);", "let b=a;"),
+    "duplicate-scan/fixed-key": ("""import std;
+fn run(s:const u8[:],t:const u8[:],q:u8)->i64{
+    let a=position(s,q);let b=position(s,q);
+    return a+b*3;
+}
+fn main(){
+    var s:u8[>..]=[];s.resize(17,0);
+    var t:u8[>..]=[];t.resize(17,0);
+    var total=3;
+    for it in 917504{s[16]=(it%2) as! u8;total+=run(s[..16],t,1);}
+    print(total);
+}""", "let b=position(s,q);", "let b=a;"),
     "duplicate-scan/branch-mask": ("""
 import std;
 fn read(x: const u8[:], q: u8, s: i64) -> i64 {
@@ -1841,6 +1873,7 @@ fn main() {
 # Keep measured counterexamples in the same runner. These alternatives
 # are supplied by the test only. The CLI must withhold every one.
 CONTROLS = {
+    "duplicate-scan/branch-mask", "duplicate-scan/changing-key", "duplicate-scan/two-targets",
     "duplicate-boundary/literals", "duplicate-boundary/too-long",
     "repeat-trim/whitespace", "reuse-suffix/literal", "reuse-suffix/overlap", "reuse-prefix/distant", "reuse-search-hit/long",
     "resize-zero/fresh", "resize-zero/refill", "resize-zero/one-byte", "resize-zero/peer",

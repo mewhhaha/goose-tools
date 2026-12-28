@@ -55,7 +55,7 @@ recursive fn perf_outside_loops(
     while edge >= 0 && audit.fuel > 0 {
         audit.fuel--;
         let call = x.callers[edge].id;
-        if !perf_dead_arm(p, x, call) {
+        if !perf_dead_caller(p, x, call, depth, audit.fuel) {
             if !perf_outside_loops(p, x, PerfPath {}, call, depth - 1, audit) { return false; }
             followed = true;
         }

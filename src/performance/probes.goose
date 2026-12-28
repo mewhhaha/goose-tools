@@ -37,28 +37,45 @@ fn perf_bulk_seed_size(
     return extent.low >= minimum && extent.high >= extent.low;
 }
 
-fn perf_byte_value(
+// A known target can end the search early. An unresolved formal can
+// still be resolved against the same caller that supplies the slice.
+struct PerfByteSource {
+    value: i64 = -1,
+    owner: i64 = -1,
+    token: i64 = -1,
+}
+
+fn perf_byte_source(
     p: const Program&,
     x: const PerfContext&,
     path: PerfPath,
     id: i64,
     fuel: i64&
-) -> i64 {
+) -> PerfByteSource {
+    var from = PerfByteSource {};
     var at = id;
     var level = path.count;
     while at >= 0 && fuel > 0 {
         fuel--;
         let v = p.nodes[at];
-        if (v.flags & (F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE | F_REFERENCE)) != 0 { return -1; }
+        from.token = v.token;
+        if (v.flags & (F_DISPATCH | F_SYNTHETIC | F_LINEAR_MOVE | F_REFERENCE)) != 0 { return from; }
         if v.kind == N_INTEGER &&
             v.integer >= 0 &&
             v.integer <= 255 &&
-            (v.type_id == TYPE_I64 || v.type_id == TYPE_U8) { return v.integer; }
+            (v.type_id == TYPE_I64 || v.type_id == TYPE_U8) {
+            from.value = v.integer;
+            return from;
+        }
         if v.kind != N_NAME || v.symbol < 0 || v.type_id != TYPE_U8 ||
-            x.changed[v.symbol] { return -1; }
+            x.changed[v.symbol] { return from; }
         let s = p.symbols[v.symbol];
-        if s.node < 0 || s.type_id != v.type_id { return -1; }
-        if s.flags == S_PARAMETER && level > 0 {
+        if s.node < 0 || s.type_id != v.type_id { return from; }
+        if s.flags == S_PARAMETER {
+            if level == 0 {
+                from.owner = s.owner;
+                return from;
+            }
             level--;
             at = perf_actual(p, path.calls[level], v.symbol);
             continue;
@@ -68,10 +85,10 @@ fn perf_byte_value(
             d.kind != N_VARIABLE ||
             d.symbol != v.symbol ||
             d.first >= 0 ||
-            (d.flags & (F_VAR | F_MULTI | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE)) != 0 { return -1; }
+            (d.flags & (F_VAR | F_MULTI | F_REFERENCE | F_LINEAR_MOVE | F_REUSABLE)) != 0 { return from; }
         at = d.right;
     }
-    return -1;
+    return from;
 }
 
 // Resolve initializers by bound field identity, never source order.
@@ -220,7 +237,7 @@ fn perf_seed(
         !perf_bulk_seed_size(p, x, at, r.offset + width, fuel) { return false; }
     let size = perf_second(p, at);
     if size < 0 || p.nodes[size].next < 0 { return false; }
-    let value = perf_byte_value(p, x, PerfPath {}, p.nodes[size].next, fuel);
+    let value = perf_byte_source(p, x, PerfPath {}, p.nodes[size].next, fuel).value;
     if value < 0 { return false; }
     for i in width { seed.bytes[i] = value as! u8; }
     seed.init = at;
@@ -234,16 +251,13 @@ fn perf_seed(
 fn perf_probe_width(
     p: const Program&,
     x: const PerfContext&,
-    path: PerfPath,
     r: PerfRegion,
-    input: i64,
+    q: i64,
     prefix: i64,
     span: i64,
     fuel: i64&,
     init: i64&
 ) -> i64 {
-    if input < 0 { return -1; }
-    let q = perf_byte_value(p, x, path, p.nodes[input].next, fuel);
     var seed = PerfSeed {};
     let count = if span < 0 { prefix } else { min(span, seed.bytes.len) };
     if count < prefix || q < 0 || !perf_seed(p, x, r, count, seed, fuel) { return -1; }

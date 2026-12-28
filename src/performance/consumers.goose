@@ -225,7 +225,7 @@ fn perf_consumer_cost(
             while edge >= 0 && fuel > 0 {
                 fuel--;
                 let call = x.callers[edge].id;
-                if !perf_dead_arm(p, x, call) {
+                if !perf_dead_caller(p, x, call, v.path.calls.len, fuel) {
                     pending.push(perf_use(v, call, x.links[call].live));
                 }
                 edge = x.callers[edge].next;

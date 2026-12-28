@@ -245,6 +245,7 @@ struct PerfSearch {
     limiting_call: i64 = -1,
     boundary: bool = false,
     duplicate: bool = false,
+    position: bool = false,
     repeated: bool = false,
     repeated_at: i64 = -1,
     minimum: i64 = 9223372036854775807,
@@ -277,6 +278,41 @@ fn perf_repeated_pair(
     return repeated;
 }
 
+// The index can alternate between an immediate hit and a full miss.
+// Even two adjacent calls have lost time after reuse. Protect every
+// byte that can affect this search, not just a nonmatching prefix.
+fn perf_stable_position(
+    p: const Program&,
+    x: const PerfContext&,
+    path: PerfPath,
+    site: i64,
+    source: PerfRegion,
+    size: PerfBounds,
+    target: PerfByteSource,
+    audit: PerfAudit&
+) -> bool {
+    audit.reason = "variable-scan";
+    if target.value < 0 {
+        if target.token >= 0 { audit.blocker = target.token; }
+        return false;
+    }
+    if size.low < 1 || size.low != size.high || size.low > 2147483647 { return false; }
+    var seed = -1;
+    // Even *fixed* targets can alternate between an immediate hit
+    // and a long miss at different sites in the same hot loop.
+    let width = perf_probe_width(p, x, source, target.value, 4, size.low, audit.fuel, seed);
+    if width < 4 {
+        audit.reason = "early-hit";
+        return false;
+    }
+    let read = PerfRead { region: source, width: width, seed: seed };
+    if !perf_read_unchanged(p, x, path, read, site, audit) {
+        audit.reason = "variable-scan";
+        return false;
+    }
+    return true;
+}
+
 recursive fn perf_fits_on(
     p: const Program&,
     x: const PerfContext&,
@@ -289,13 +325,24 @@ recursive fn perf_fits_on(
     let input = p.nodes[site].first;
     if input < 0 { return false; }
     let s = perf_size_on(p, x, path, input, site, result.audit.fuel);
-    let t = perf_size_on(p, x, path, p.nodes[input].next, site, result.audit.fuel);
+    let next = p.nodes[input].next;
+    if next < 0 { return false; }
     var left = PerfRegion {};
     var right = PerfRegion {};
-    let bytes = prefix || result.boundary;
+    var t = PerfSize {};
+    var target = PerfByteSource {};
+    let bytes = prefix || result.boundary || result.position;
     let a = perf_search_owner(p, x, path, input, bytes, left, s, result.audit.fuel);
-    let b = perf_search_owner(p, x, path, p.nodes[input].next, bytes, right, t, result.audit.fuel);
-    result.audit.reason = "needle-size";
+    var b = -1;
+    if result.position {
+        target = perf_byte_source(p, x, path, next, result.audit.fuel);
+        b = target.owner;
+        result.audit.reason = "variable-scan";
+    } else {
+        t = perf_size_on(p, x, path, next, site, result.audit.fuel);
+        b = perf_search_owner(p, x, path, next, bytes, right, t, result.audit.fuel);
+        result.audit.reason = "needle-size";
+    }
     if a >= 0 || b >= 0 {
         if path.count >= path.calls.len || a >= 0 && b >= 0 && a != b { return false; }
         var edge = perf_incoming(p, x, max(a, b));
@@ -303,7 +350,7 @@ recursive fn perf_fits_on(
         while edge >= 0 && result.audit.fuel > 0 {
             result.audit.fuel--;
             let call = x.callers[edge].id;
-            if !perf_dead_arm(p, x, call) {
+            if !perf_dead_caller(p, x, call, path.calls.len - path.count, result.audit.fuel) {
                 // A sibling argument may empty either buffer before its
                 // slice is taken, even when both actuals look like names.
                 if !perf_stable_arguments(p, x, call, result.audit.fuel) ||
@@ -318,6 +365,17 @@ recursive fn perf_fits_on(
     }
     if path.count > 0 {
         result.audit.blocker = p.nodes[path.calls[0]].token;
+    }
+    if result.position {
+        if perf_repeated_pair(p, x, path, site, result) {
+            result.repeated = true;
+            if !perf_stable_position(p, x, path, site, left, s.span, target, result.audit) {
+                return false;
+            }
+        }
+        result.audit.blocker = -1;
+        result.paths++;
+        return result.audit.fuel > 0;
     }
     // Identical starts_with or ends_with calls can still cost more
     // after reuse on a repeated pair of literals, even when the Wasm
@@ -427,23 +485,38 @@ fn perf_byte_cost(
     return false;
 }
 
-fn perf_boundary_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
+fn perf_repeated_query_cost(p: const Program&, x: const PerfContext&, row: LintRow&) -> bool {
     let site = row.evidence.query;
     var check = PerfAudit {};
     if perf_outside_loops(p, x, PerfPath {}, site, 12, check) { return true; }
-    var result = PerfSearch { boundary: true, duplicate: true };
+    let position = row.rule == "duplicate-scan";
+    if position {
+        row.evidence.threshold = 4;
+        row.evidence.metric = "initial nonmatching bytes on repeated paths";
+    }
+    var result = PerfSearch { boundary: !position, duplicate: true, position: position };
     if check.fuel > 0 &&
         perf_fits_on(p, x, PerfPath {}, site, false, result) &&
         result.paths > 0 {
         row.evidence.paths = result.paths;
+        if position && result.repeated {
+            row.evidence.minimum = 4;
+            row.evidence.ownership = "fixed target and stable bytes through the hit or end on each repeated path";
+        }
         return true;
     }
     let reason = if check.fuel <= 0 || result.audit.fuel <= 0 { "analysis-limit" } else {
         result.audit.reason
     };
     row.evidence.skipped = reason;
-    row.evidence.blocker = result.audit.blocker;
-    row.detail = if reason == "repeated-input" {
+    perf_store_evidence(result.audit, row.evidence);
+    row.detail = if reason == "analysis-limit" {
+        "No edit. The analysis reached its limit before checking every caller path."
+    } else if reason == "early-hit" {
+        "No edit. Sharing an index can cost more when one caller exits early. Four initial nonmatching bytes were not established on every repeated path."
+    } else if position {
+        "No edit. Sharing an index can cost more on mixed hits and misses in a loop. A fixed target and stable bytes through the first hit or end were not established on every repeated path."
+    } else if reason == "repeated-input" {
         "No edit. Reusing the first boundary test has cost time inside loops on two literals. The analysis could not exclude that case on every path."
     } else {
         "No edit. A repeated boundary test can exit without comparing any bytes. A nonempty fit was not established on every repeated path."

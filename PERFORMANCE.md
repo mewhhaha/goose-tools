@@ -367,6 +367,19 @@ The **cost checks** for these proofs are separate.
   risk. It is separate from the check for a stale result between the queries.
   Compare `duplicate-scan/late-store` and `duplicate-scan/stable-store` with
   `measure.py`. The latter keeps the same varying write at byte 68.
+- Apply the same stability test to two **adjacent** `position` calls when
+  a loop can repeat them. Even with fewer Wasm loads and branches, sharing
+  an index can cost more on alternating hits and misses. Match each target
+  byte with its own slice and follow immutable aliases and forwarded
+  arguments. Require a fixed target, a known length and four initial
+  misses per repeated path. Even two calls with different fixed targets
+  can alternate a long miss with an immediate hit, as in
+  `duplicate-scan/two-targets`. A known hit at byte 4 protects bytes 0
+  through 4, so a write at byte 5 need not interfere. An unknown target,
+  an overlapping back-edge
+  store or an unproved extent withholds the edit. Straight-line uses on
+  other arguments need no such stability claim. See `duplicate-scan/changing-key`
+  and `duplicate-scan/fixed-key` in the timing runner.
 - Other queries need more work to justify reuse across stores. The hash must take
   its longer `hash_lanes` path, above 24 bytes. The four-byte limit still
   applies to `sum`. Other pairs across stores get no replacement.

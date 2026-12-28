@@ -3449,6 +3449,120 @@ fn pass(x:i64)->i64{return x;}
                         where = row["evidence"]["blocker"]["range"]
                         self.assertIn(src[slice(*span(src.encode(),where))],("%","%="))
 
+    def test_adjacent_position_in_loops(self):
+        for before,key,after,ok,interval in (
+            ("","1","",True,None),
+            ("","2","",True,None),
+            ("x[1]=0;","1","",True,None),
+            ("x[2]=0;","1","",False,(2,7)),
+            ("x[6]=0;","1","",False,(2,7)),
+            ("x[7]=0;","1","",True,None),
+            ("x[9]=0;","2","",False,(2,10)),
+            ("x[10]=0;","2","",True,None),
+            ("","1","x[6]=0;",False,(2,7)),
+            ("","1","x[7]=0;",True,None),
+            ("","2","x[9]=0;",False,(2,10)),
+            ("","2","x[10]=0;",True,None),
+            ("","1","put(x[1..]);",False,(2,7)),
+            ("","1","put(x[2..]);",True,None),
+            ("","1","put(z[1..]);",True,None),
+            ("","1","if false{put(x[1..]);}",True,None),
+            ("let c:u8=1;","c","",True,None),
+            ("var c:u8=1;","c","",False,None),
+            ("","(i%2) as! u8","",False,None),
+            ("","x[11]","",False,None),
+            ("x[9]=(i%2) as! u8;","((i+1)%2) as! u8","",False,None),
+        ):
+            with self.subTest(before=before,key=key,after=after):
+                src=f"""import std;
+fn put(x:u8[:]){{x[5]=0;}}
+fn run(s:const u8[:],q:u8)->i64{{
+    let a=position(s,q);let b=position(s,q);
+    return a+b*3;
+}}
+fn via(q:u8,s:const u8[:])->i64{{return run(s,q);}}
+fn main(){{
+    var x:u8[12]=[9,0,0,0,0,0,1,0,0,0,0,0];var z:u8[12]=[0;12];
+    var total=3;
+    for i in 32{{{before}total+=via({key},x[2..10]);{after}}}
+    print(total);
+}}"""
+                row=self.verify(src,"duplicate-scan",ok,"variable-scan")
+                e=row["evidence"]
+                if ok:
+                    self.assertIn("fixed target",e["ownership"])
+                    self.assertEqual((e["minimum"],e["threshold"]),(4,4))
+                    self.assertEqual(e["checkedPaths"],1)
+                    self.assertEqual(row["fix"]["newText"],"a")
+                elif interval:
+                    self.assertEqual(e["readBytes"],dict(start=interval[0],end=interval[1]))
+                    if after:
+                        self.assertTrue(e["backEdge"])
+
+    def test_position_pairs_are_per_call(self):
+        for calls,ok in (
+            ("total+=via(x,k);",True),
+            ("for i in 8{total+=via(x,k);}",False),
+            ("total+=via(x,k);for i in 8{total+=via(x,2);}",True),
+            ("for i in 8{total+=via(x,1);total+=via(z,2);}",True),
+            ("for i in 8{total+=via(x,1);total+=via(z,k);}",False),
+            ("for i in 8{total+=via(x,1);if false{total+=via(z,k);}}",True),
+            ("for i in 8{total+=via(x,1);total+=via(z,2);z[4]=0;}",False),
+            ("for i in 8{total+=via(x,1);total+=via(z,2);z[5]=0;}",True),
+            ("for i in 8{total+=via(x[..0],1);}",False),
+            ("for i in 8{total+=via(x,1);}if false{total+=unused(k);}",True),
+            ("for i in 8{total+=via(x,1);}total+=unused(k);",False),
+        ):
+            with self.subTest(calls=calls):
+                dead=('fn unused(k:u8)->i64{var n=0;for i in 8{n+=via("xyz",k);}return n;}'
+                      if "unused" in calls else "")
+                src=f"""import std;
+{dead}
+fn read(q:u8,s:const u8[:])->i64{{
+    let a=position(s,q);let b=position(s,q);
+    return a+b*3;
+}}
+fn via(s:const u8[:],q:u8)->i64{{let saved=q;return read(saved,s);}}
+fn main(){{
+    var x:u8[6]=[0;6];var z:u8[8]=[0,0,0,0,2,0,0,0];
+    var k:u8=1;var total=3;{calls}print(total);
+}}"""
+                row=self.verify(src,"duplicate-scan",ok,"variable-scan")
+                if not ok:
+                    continue
+                if "for" in calls:
+                    self.assertEqual(row["evidence"]["checkedPaths"],calls.count("total+=")-int("false" in calls))
+                else:
+                    self.assertNotIn("checkedPaths",row["evidence"])
+
+    def test_adjacent_position_early_and_mixed(self):
+        for size in (1,3,4,5,16,127,128,255):
+            for hit in (-1,0,1,3,4,8):
+                if hit>=size:
+                    continue
+                values=["0"]*size
+                if hit>=0:
+                    values[hit]="2"
+                for dual in (False,True):
+                    with self.subTest(size=size,hit=hit,dual=dual):
+                        extra="total+=read(x,1);" if dual else ""
+                        src=f"""import std;
+fn read(s:const u8[:],q:u8)->i64{{
+    let a=position(s,q);let b=position(s,q);
+    return a+b*3;
+}}
+fn main(){{
+    var x:u8[{size}]=[{",".join(values)}];
+    var total=3;
+    for it in 32{{{extra}total+=read(x,2);}}
+    print(total);
+}}"""
+                        ok=size>=4 and (hit<0 or hit>=4)
+                        row=self.verify(src,"duplicate-scan",ok,"early-hit")
+                        self.assertEqual(row["evidence"]["threshold"],4)
+                        if ok:
+                            self.assertEqual(row["evidence"]["checkedPaths"],1+int(dual))
+
     def test_duplicate_boundary_caller_pairs(self):
         for op in ("starts_with","ends_with"):
             for calls,reason in (

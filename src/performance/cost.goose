@@ -314,7 +314,7 @@ recursive fn perf_observed(
                 fuel--;
                 let site = x.callers[caller].id;
                 caller = x.callers[caller].next;
-                if perf_dead_arm(p, x, site) { continue; }
+                if perf_dead_caller(p, x, site, depth, fuel) { continue; }
                 var reason = -1;
                 if !x.links[site].live ||
                     !perf_observed(
@@ -927,8 +927,11 @@ fn perf_cost(
     if (e.disjoint > 0 || e.extremum) && !perf_pair_width(p, x, row) { return false; }
     if e.also >= 0 && !perf_pair_cost(p, scopes, x, row) { return false; }
     if e.disjoint > 0 { return true; }
-    if rule == "duplicate-boundary" {
-        return perf_boundary_cost(p, x, row);
+    if rule == "duplicate-boundary" || rule == "duplicate-scan" {
+        let next = if e.input >= 0 { p.nodes[e.input].next } else { -1 };
+        if rule == "duplicate-boundary" || next >= 0 && p.nodes[next].type_id == TYPE_U8 {
+            return perf_repeated_query_cost(p, x, row);
+        }
     }
     if rule == "repeat-trim" {
         return perf_trim_cost(p, x, row);

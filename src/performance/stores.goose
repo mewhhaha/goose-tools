@@ -536,12 +536,14 @@ recursive fn perf_read_paths(
     let probe = row.evidence.query >= 0;
     var seed = -1;
     let width = if probe {
+        let input = row.evidence.input;
+        if input < 0 { return false; }
+        let target = perf_byte_source(p, x, path, p.nodes[input].next, audit.fuel);
         perf_probe_width(
             p,
             x,
-            path,
             region,
-            row.evidence.input,
+            target.value,
             row.evidence.threshold,
             span,
             audit.fuel,
