@@ -1398,6 +1398,16 @@ at least 75% of pairs to improve by at least 2%, at least 2% less total time
 and no increase in the 90th percentile. Sort each side independently and use the
 nearest rank within that group. For example, with 16 samples per order the
 15th fastest edited time must be no greater than the 15th fastest baseline.
+
+Split each order's pairs chronologically. Each half must also save at
+least 2% in total and at least half its pairs must gain 2% or more. If
+the number of pairs within one order is odd, the second half includes
+the extra pair. This catches a burst of slower runs hidden by a large
+gain earlier or later. A single interruption can also withhold a patch.
+The harness checks the SHA-256 of both the Wasm module and the x86-64 ELF.
+If either stage produces identical bytes, timing noise cannot qualify
+the edit. Different bytes alone provide no evidence of a speedup.
+
 A single failure withholds the entire patch. The thresholds are a conservative
 decision rule for these data. They cannot establish a universal speedup or predict
 a different mix of inputs. All executions of a given case must exit successfully
@@ -1406,7 +1416,9 @@ prove equivalence on untested inputs.
 
 Use `--json` instead of `--diff` to see individual samples, totals, `p90_ms`, edit indexes
 and input indexes (zero based), source and input hashes and a digest of each output.
-The report records `contexts` as `all` or `alone-and-last`.
+The report records `contexts` as `all` or `alone-and-last`. Each group's
+`halves` show both time windows. `before_wasm`, `after_wasm`, `before_elf`
+and `after_elf` identify the builds. `identical` lists any matching stages.
 Each check records both sides as `baseline_edits` / `before` and `edits` / `after`
 (indexes and SHA-256). The order label `original-first` refers to that comparison’s
 baseline, which may already contain the other edits. The harness never applies edits to

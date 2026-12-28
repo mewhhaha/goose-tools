@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 if __package__:
     from . import samples as measure
@@ -28,8 +29,16 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def gain_summary(pairs, *, whole):
+    wins = sum(100 * b <= 98 * a for a, b in pairs)
+    before, after = map(math.fsum, zip(*pairs))
+    enough = 4 * wins >= 3 * len(pairs) if whole else 2 * wins >= len(pairs)
+    return dict(wins=wins, pairs=len(pairs), total_percent=round(100 * (after / before - 1), 3),
+                passed=enough and 100 * after <= 98 * before)
+
+
 def consistent_gain(stats):
-    """Require consistent wins, a net saving and no p90 loss in either order."""
+    """Check both orders and metrics for a sustained gain without a p90 loss."""
     groups = []
     n = stats["rounds"]
     if n < 32 or n % 2:
@@ -41,18 +50,21 @@ def consistent_gain(stats):
             raise ValueError("incomplete or unresolved timing sample")
         for offset, order in enumerate(("original-first", "edited-first")):
             pairs = rows[offset::2]
-            wins = sum(100 * b <= 98 * a for a, b in pairs)
-            before, after = map(math.fsum, zip(*pairs))
+            group = gain_summary(pairs, whole=True)
+            # A large early gain can hide a later slowdown. Split *within*
+            # each order, preserving time order and every sample. When
+            # odd, the later half gets the extra pair.
+            mid = len(pairs) // 2
+            halves = [gain_summary(batch, whole=False)
+                      for batch in (pairs[:mid], pairs[mid:])]
             # Losing pairs must not consume the saving or make the slow
             # end of either distribution worse. Nearest-rank p90 on each
             # side, computed from the same raw samples we publish.
             rank = (9 * len(pairs) - 1) // 10
             tail = [sorted(times)[rank] for times in zip(*pairs)]
-            passed = (4 * wins >= 3 * len(pairs) and
-                      100 * after <= 98 * before and tail[1] <= tail[0])
-            groups.append(dict(metric=metric, order=order, wins=wins, pairs=len(pairs),
-                               total_percent=round(100 * (after / before - 1), 3),
-                               p90_ms=tail, passed=passed))
+            group["passed"] = (group["passed"] and tail[1] <= tail[0] and
+                               all(half["passed"] for half in halves))
+            groups.append(dict(metric=metric, order=order, p90_ms=tail, halves=halves, **group))
     return groups
 
 
@@ -138,6 +150,18 @@ def executable(src, data, profile, name, reference=None):
     return elf
 
 
+class Build(NamedTuple):
+    path: Path
+    wasm: str
+    elf: str
+
+
+def prepare(src, data, profile, name, reference=None):
+    """Fingerprint each output before the next build can reuse a scratch path."""
+    path = executable(src, data, profile, name, reference)
+    return Build(path, digest(path.with_suffix(".wasm").read_bytes()), digest(path.read_bytes()))
+
+
 def checked_patch(src, original, changed):
     """Only apply to scratch. Require the exact bytes that passed the gate."""
     src.write_bytes(original)
@@ -170,7 +194,7 @@ def check(path, rounds, diff, inputs=()):
         if read_edits(src) != [dict(row, path=str(src)) for row in rows]:
             raise ValueError("lint results differ in scratch. Use a standalone benchmark.")
         for profile in ("-O0", "-O2"):
-            compiled = {(): executable(src, original, profile, "original", reference=path)}
+            compiled = {(): prepare(src, original, profile, "original", reference=path)}
 
             def variant(indexes, data, side):
                 key = tuple(indexes)
@@ -178,23 +202,30 @@ def check(path, rounds, diff, inputs=()):
                     return compiled[key]
                 if exhaustive or len(indexes) == len(rows):
                     name = f"variant-{len(compiled):02d}"
-                    compiled[key] = executable(src, data, profile, name)
+                    compiled[key] = prepare(src, data, profile, name)
                     return compiled[key]
-                return executable(src, data, profile, side)
+                return prepare(src, data, profile, side)
 
             for base, left, indexes, changed in comparisons(original, rows):
                 before = variant(base, left, "before")
                 after = variant(indexes, changed, "after")
+                # A source change can disappear during lowering or AOT.
+                # Timing noise cannot turn the same program into a gain.
+                identical = [kind for kind in ("wasm", "elf")
+                             if getattr(before, kind) == getattr(after, kind)]
                 for i, payload in enumerate(cases):
                     def run(cmd, data=payload):
                         return command(cmd, src.parent, data=data)
 
                     stats, outputs[i] = measure.collect(
-                        [before, after], rounds, wanted=outputs[i], program=run)
+                        [before.path, after.path], rounds, wanted=outputs[i], program=run)
                     groups = consistent_gain(stats)
                     result = dict(baseline_edits=base, before=digest(left), profile=profile,
                                   edits=indexes, after=digest(changed),
-                                  groups=groups, passed=all(g["passed"] for g in groups), **stats)
+                                  before_wasm=before.wasm, after_wasm=after.wasm,
+                                  before_elf=before.elf, after_elf=after.elf, identical=identical,
+                                  groups=groups, passed=not identical and all(g["passed"] for g in groups),
+                                  **stats)
                     if inputs:
                         result["input"] = i
                     checks.append(result)
@@ -258,11 +289,17 @@ def main():
             print(result["profile"], names, "elapsed %", result["paired_percent"][1],
                   "CPU %", result["cpu"]["paired_percent"][1],
                   "passed" if result["passed"] else "gain unconfirmed", file=stream)
+            if result["identical"]:
+                print("  identical compiled output", ", ".join(result["identical"]), file=stream)
             for g in result["groups"]:
                 if not g["passed"]:
                     print(" ", g["metric"], g["order"], g["wins"], "of", g["pairs"],
                           "pairs gained at least 2%, total %", g["total_percent"],
                           "p90 ms", *g["p90_ms"], file=stream)
+                    for phase, part in zip(("first", "second"), g["halves"]):
+                        if not part["passed"]:
+                            print("   ", phase, "half", part["wins"], "of", part["pairs"],
+                                  "pairs gained at least 2%, total %", part["total_percent"], file=stream)
     if not report["passed"]:
         return 1
     if args.diff:

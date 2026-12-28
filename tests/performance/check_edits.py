@@ -308,8 +308,15 @@ def check_gain_inputs(path):
     assert report["contexts"] == "all" and len(report["checks"]) == 20
     for row in report["checks"]:
         assert len(row["groups"]) == 4
+        assert row["identical"] == []
+        for kind in ("wasm", "elf"):
+            a, b = row["before_"+kind], row["after_"+kind]
+            assert len(a) == len(b) == 64 and a != b
         for group in row["groups"]:
+            assert len(group["halves"]) == 2
+            assert sum(h["pairs"] for h in group["halves"]) == group["pairs"]
             if group["passed"]:
+                assert all(h["passed"] for h in group["halves"])
                 a, b = group["p90_ms"]
                 assert 0 < b <= a
     assert len({i["stdout_sha256"] for i in report["inputs"]}) == 2

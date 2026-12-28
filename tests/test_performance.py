@@ -48,6 +48,12 @@ def edit(source, fixes):
     return source
 
 
+def simulated_build(value, data):
+    from bench.verify_gain import Build, digest
+
+    return Build(value, digest(b"wasm" + data), digest(b"elf" + data))
+
+
 class Performance(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -272,6 +278,69 @@ class Performance(unittest.TestCase):
                     self.assertLess(bad["total_percent"], -2)
                     self.assertGreaterEqual(4*bad["wins"], 3*bad["pairs"])
 
+    def test_gate_rejects_a_gain_concentrated_in_one_half(self):
+        from bench.verify_gain import consistent_gain
+
+        for n in (32, 34, 38, 42):
+            for metric in ("elapsed", "cpu"):
+                for offset in (0, 1):
+                    for later in (False, True):
+                        cpu, wall = [(100, 60)]*n, [(100, 60)]*n
+                        series = cpu if metric == "cpu" else wall
+                        stats = dict(rounds=n, samples_ms=wall, cpu=dict(samples_ms=cpu))
+                        sizes = (n//4, n//2-n//4)
+                        pos = offset + 2*(sizes[0] if later else 0)
+                        # Even a 2% saving on the weaker half is enough.
+                        series[pos] = (100, 38*sizes[later]+60)
+                        self.assertTrue(all(g["passed"] for g in consistent_gain(stats)))
+                        # The overall rate, mean and p90 still pass. One
+                        # half no longer meets the saving threshold.
+                        series[pos] = (100, 40*sizes[later]+90)
+                        g, = [q for q in consistent_gain(stats) if not q["passed"]]
+                        self.assertEqual((g["metric"], g["order"]),
+                                         (metric, ("original-first", "edited-first")[offset]))
+                        self.assertLess(g["total_percent"], -2)
+                        self.assertGreaterEqual(4*g["wins"], 3*g["pairs"])
+                        self.assertLessEqual(g["p90_ms"][1], g["p90_ms"][0])
+                        self.assertEqual(tuple(h["pairs"] for h in g["halves"]), sizes)
+                        self.assertEqual([h["passed"] for h in g["halves"]], [later, not later])
+                        self.assertGreater(g["halves"][later]["total_percent"], 0)
+
+    def test_gate_rejects_identical_compiled_code_despite_fast_samples(self):
+        from unittest.mock import patch
+        from bench import verify_gain as gate
+
+        original = COSTS.with_name("resets.goose").read_bytes()
+        self.entry.write_bytes(original)
+
+        def lower(src, data, opt, name, reference):
+            path = src.with_name(name + ".elf")
+            for kind in ("elf", "wasm"):
+                # Only one artifact in one profile collapses. Compile
+                # every other variant to distinguishable test bytes.
+                payload = b"same" if opt == "-O2" and kind == stage else data
+                path.with_suffix("." + kind).write_bytes(payload)
+            return path
+
+        def sample(pair, rounds, *, program, wanted):
+            rows = [(100,50)] * rounds
+            return dict(rounds=rounds, samples_ms=rows, cpu=dict(samples_ms=rows)), (b"ok",b"")
+
+        for stage in ("elf", "wasm"):
+            with patch.object(gate, "executable", side_effect=lower), \
+                    patch.object(gate.measure, "collect", side_effect=sample), \
+                    patch.object(gate, "checked_patch") as patcher:
+                report, diff = gate.check(self.entry,32,True)
+            patcher.assert_not_called()
+            self.assertEqual((report["passed"], diff), (False, b""))
+            for check in report["checks"]:
+                same = check["profile"] == "-O2"
+                self.assertEqual(check["identical"], [stage] if same else [])
+                self.assertEqual(check["passed"], not same)
+                self.assertTrue(all(g["passed"] for g in check["groups"]))
+                self.assertEqual(check["before_"+stage] == check["after_"+stage], same)
+        self.assertEqual(self.entry.read_bytes(), original)
+
     def test_gate_requires_real_file_and_matching_compilation(self):
         from unittest.mock import patch
         from bench import verify_gain as gate
@@ -352,7 +421,7 @@ class Performance(unittest.TestCase):
                 path.write_bytes(data)
             seen.clear()
             with patch.object(gate, "command", side_effect=command), \
-                    patch.object(gate, "executable", side_effect=lambda src, data, opt, name, **kw: (opt, name)), \
+                    patch.object(gate, "prepare", side_effect=lambda src, data, opt, name, **kw: simulated_build((opt, name), data)), \
                     patch.object(gate.measure, "collect", side_effect=sample):
                 if mutate:
                     with self.assertRaisesRegex(ValueError, "input changed"):
@@ -388,7 +457,7 @@ class Performance(unittest.TestCase):
 
         for failing in (0, 1, 2, 3, 4, 5, 6, 8, 10):
             calls.clear()
-            with patch.object(gate, "executable", side_effect=lambda src, data, opt, name, **kw: (opt, data)), \
+            with patch.object(gate, "prepare", side_effect=lambda src, data, opt, name, **kw: simulated_build((opt, data), data)), \
                     patch.object(gate.measure, "collect", side_effect=sample):
                 report, diff = gate.check(self.entry, 32, True)
             expected = [([], [0]), ([], [1]), ([], [0,1]), ([1], [0,1]), ([0], [0,1])]
@@ -430,7 +499,7 @@ class Performance(unittest.TestCase):
             timed = [(a,b)]*rounds
             return dict(rounds=rounds,samples_ms=timed,cpu=dict(samples_ms=timed)), (b"ok",b"")
 
-        with patch.object(gate, "executable", side_effect=lambda src,data,opt,name,**kw:data), \
+        with patch.object(gate, "prepare", side_effect=lambda src,data,opt,name,**kw:simulated_build(data,data)), \
                 patch.object(gate.measure, "collect", side_effect=sample):
             report, diff = gate.check(self.entry,32,True)
         self.assertFalse(report["passed"])
@@ -457,7 +526,7 @@ class Performance(unittest.TestCase):
             timed = [tuple(times[v] for v in pair)]*rounds
             return dict(rounds=rounds,samples_ms=timed,cpu=dict(samples_ms=timed)), (b"ok",b"")
 
-        with patch.object(gate, "executable", side_effect=lambda src,data,opt,name,**kw:data) as build, \
+        with patch.object(gate, "prepare", side_effect=lambda src,data,opt,name,**kw:simulated_build(data,data)) as build, \
                 patch.object(gate.measure, "collect", side_effect=sample):
             report, diff = gate.check(self.entry,32,True)
         self.assertEqual((report["contexts"], report["passed"], diff), ("all",False,b""))
