@@ -579,7 +579,7 @@ fn main() {
     for i in 16 { a.push(0); }
     print(a);
 }
-""", 1, b"pop count out of bounds")
+""", 1, b"pop from an empty array")
         # Collisions, hits, misses and re-insertion. Observe every slot,
         # not just the count, to detect changes in backward-shift deletion.
         check(path, "remove-collisions", b"""
@@ -661,7 +661,7 @@ fn main(){
     var a:u8[>..]=[];a.resize(14,9);
     print("before");append(a);
 }
-""", 1, b"pop count out of bounds")
+""", 1, b"pop from an empty array")
         check(path, "trapping-view-chain", b"""
 fn cut(s:const u8[:])->const u8[:]{return s[2..];}
 fn at(s:const u8[:])->const u8[:]{let x=cut(s);return cut(x);}
