@@ -2,8 +2,8 @@
 # Called by ./build.sh --debug with its private stage and verified bootstrap.
 set -euo pipefail
 stage=$1
-compiler=d58e4fb4d6b9e19b5b6e51b755850b0f9c2bd2e4
-runtime=1b8ec286c2f3dde52de5f1695e09805a59910c2b
+compiler=0cd71aee8025237138e2d7040246c621988a4bd5
+runtime=571fafc56d1f989544cdb5d97ee055a5479cf814
 
 checkout() {
     local repo=$1 commit=$2
