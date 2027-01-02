@@ -354,12 +354,15 @@ def _render_single_text(
 
 
 def _diff_source_key(rec: az.FunctionRecord, entry_norm: str) -> str:
-    """Stable source identity across two files (entry files match each other regardless of path)."""
-    if rec.source and rec.source != "prelude":
+    """Stable source identity across two checkouts (user imports normalized relative to entry dir)."""
+    if rec.file_category == "user" and rec.source and rec.source != "prelude":
         try:
-            if str(Path(rec.source).resolve()) == entry_norm:
+            rec_norm = str(Path(rec.source).resolve())
+            if rec_norm == entry_norm:
                 return "<entry>"
-        except OSError:
+            rel = os.path.relpath(rec_norm, str(Path(entry_norm).parent))
+            return Path(rel).as_posix()
+        except (OSError, ValueError):
             pass
     return rec.display_source
 
@@ -410,7 +413,9 @@ def _pair_functions(
             seen_groups.add(gk)
             group_order.append(gk)
 
-    pairs: List[Tuple[str, Optional[az.FunctionRecord], Optional[az.FunctionRecord]]] = []
+    raw_pairs: List[
+        Tuple[Tuple[str, str, str], bool, Optional[az.FunctionRecord], Optional[az.FunctionRecord]]
+    ] = []
     for gk in group_order:
         bl = list(b_groups.get(gk, []))
         al = list(a_groups.get(gk, []))
@@ -448,21 +453,40 @@ def _pair_functions(
             ar = rem_a[i] if i < len(rem_a) else None
             matched_pairs.append((br, ar))
 
-        # Assign readable labels; disambiguate overloads with their concrete signature.
-        need_disambig = len(matched_pairs) > 1
-        label_counts: Dict[str, int] = {}
+        in_group_multi = len(matched_pairs) > 1
         for br, ar in matched_pairs:
-            rep = ar or br
-            assert rep is not None
-            base_lbl = rep.display_name
-            if need_disambig:
-                sig = _diff_sig_key(rep)
-                if sig:
-                    base_lbl = f"{base_lbl}{sig}"
-            occ = label_counts.get(base_lbl, 0)
-            label_counts[base_lbl] = occ + 1
-            lbl = f"{base_lbl} #{occ + 1}" if occ > 0 else base_lbl
-            pairs.append((lbl, br, ar))
+            raw_pairs.append((gk, in_group_multi, br, ar))
+
+    # Disambiguate labels across the ENTIRE result list (both same-group overloads and cross-source duplicates).
+    name_sources: Dict[str, set] = {}
+    name_total: Dict[str, int] = {}
+    for gk, _multi, br, ar in raw_pairs:
+        rep = ar or br
+        assert rep is not None
+        name_sources.setdefault(rep.display_name, set()).add(gk[2])
+        name_total[rep.display_name] = name_total.get(rep.display_name, 0) + 1
+
+    global_label_counts: Dict[str, int] = {}
+    pairs: List[Tuple[str, Optional[az.FunctionRecord], Optional[az.FunctionRecord]]] = []
+    for gk, in_group_multi, br, ar in raw_pairs:
+        rep = ar or br
+        assert rep is not None
+        lbl = rep.display_name
+        if in_group_multi:
+            sig = _diff_sig_key(rep)
+            if sig:
+                lbl = f"{lbl}{sig}"
+        if len(name_sources.get(rep.display_name, set())) > 1:
+            lbl = f"{lbl} [{gk[2]}]"
+        elif name_total.get(rep.display_name, 0) > 1 and not in_group_multi:
+            sig = _diff_sig_key(rep)
+            if sig:
+                lbl = f"{lbl}{sig}"
+        occ = global_label_counts.get(lbl, 0)
+        global_label_counts[lbl] = occ + 1
+        if occ > 0:
+            lbl = f"{lbl} #{occ + 1}"
+        pairs.append((lbl, br, ar))
     return pairs
 
 

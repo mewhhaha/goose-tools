@@ -718,8 +718,20 @@ class InspectAndBloatCLITest(unittest.TestCase):
         self.assertEqual(total_attributed, data["summary"]["wasm_data_bytes"])
 
     def test_wasm_only_without_cached_wtime_and_bare_path_overrides(self):
-        # 1. Mirror tool layout with real copies of launcher/tools and ONLY the cached goosew archive
-        #    (no wtime-aot archive and an empty HOME so $HOME/.local/opt/wtime-* is absent).
+        # Resolve available compilers without requiring build/*.tar.gz to exist.
+        goosew_archive = ROOT / "build/a403f6e2a02e4fdeb5cc3b96187b6ff8bf26b0457ecd24e3dfb529a75a01b5d0.tar.gz"
+        wtime_archive = ROOT / "build/f6e4558d54bc3c5685dcefefd57b246b3f464a2d158b866e3129b80c4e23aa08.tar.gz"
+
+        def find_existing_binary(env_var: str, home_rel: str) -> str:
+            if os.environ.get(env_var):
+                found = shutil.which(os.environ[env_var])
+                if found:
+                    return str(Path(found).resolve())
+            cand = Path.home() / home_rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand.resolve())
+            return ""
+
         with tempfile.TemporaryDirectory(prefix="goose-nowtime-") as mtmp:
             mirror = Path(mtmp)
             (mirror / "bin").mkdir()
@@ -727,20 +739,41 @@ class InspectAndBloatCLITest(unittest.TestCase):
             shutil.copy2(ROOT / "bin/goose-tools", mirror / "bin/goose-tools")
             shutil.copytree(ROOT / "tools", mirror / "tools")
             shutil.copy2(ROOT / "toolchain.sh", mirror / "toolchain.sh")
-            goosew_archive = ROOT / "build/a403f6e2a02e4fdeb5cc3b96187b6ff8bf26b0457ecd24e3dfb529a75a01b5d0.tar.gz"
-            wtime_archive = ROOT / "build/f6e4558d54bc3c5685dcefefd57b246b3f464a2d158b866e3129b80c4e23aa08.tar.gz"
-            if goosew_archive.is_file():
-                os.symlink(goosew_archive, mirror / "build" / goosew_archive.name)
+
             fake_home = mirror / "empty_home"
             fake_home.mkdir()
-            env = {k: v for k, v in os.environ.items() if k not in ("GOOSEW", "WTIME_AOT")}
-            env["HOME"] = str(fake_home)
+            base_env = {k: v for k, v in os.environ.items() if k not in ("GOOSEW", "WTIME_AOT")}
+            base_env["HOME"] = str(fake_home)
 
-            # Without --wasm-only, missing wtime-aot must fail cleanly (exit 2).
+            env_no_wtime = dict(base_env)
+            real_goosew = find_existing_binary(
+                "GOOSEW", ".local/opt/goose-to-wasm-v2026.6-40-linux-x64/bin/goosew"
+            )
+            real_wtime = find_existing_binary(
+                "WTIME_AOT", ".local/opt/wtime-v0.18.64/wtime-aot"
+            )
+
+            unpack_dir = mirror / "unpacked"
+            unpack_dir.mkdir()
+            if goosew_archive.is_file():
+                os.symlink(goosew_archive, mirror / "build" / goosew_archive.name)
+                if not real_goosew:
+                    subprocess.run(["tar", "-xzf", str(goosew_archive), "-C", str(unpack_dir)], check=True)
+                    real_goosew = str(unpack_dir / "goose-to-wasm-v2026.6-40-linux-x64/bin/goosew")
+            elif real_goosew:
+                env_no_wtime["GOOSEW"] = real_goosew
+            else:
+                self.skipTest("no cached goosew archive or installed goosew binary available")
+
+            if not real_wtime and wtime_archive.is_file():
+                subprocess.run(["tar", "-xzf", str(wtime_archive), "-C", str(unpack_dir)], check=True)
+                real_wtime = str(unpack_dir / "wtime-aot")
+
+            # 1. Without --wasm-only, missing wtime-aot must fail cleanly (exit 2).
             p_fail = subprocess.run(
                 [str(mirror / "bin/goose-tools"), "bloat", str(self.demo)],
                 cwd=str(self.dir),
-                env=env,
+                env=env_no_wtime,
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -752,7 +785,7 @@ class InspectAndBloatCLITest(unittest.TestCase):
             p_ok = subprocess.run(
                 [str(mirror / "bin/goose-tools"), "bloat", "--wasm-only", "--json", "demo.goose"],
                 cwd=str(self.dir),
-                env=env,
+                env=env_no_wtime,
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -761,18 +794,13 @@ class InspectAndBloatCLITest(unittest.TestCase):
             self.assertTrue(json.loads(p_ok.stdout)["wasm_only"])
 
             # 2. Bare command names in GOOSEW and WTIME_AOT resolved via PATH (not relative to repo root).
+            if not (real_goosew and real_wtime):
+                self.skipTest("both goosew and wtime-aot binaries are required for bare PATH override test")
             bin_dir = mirror / "path_bin"
             bin_dir.mkdir()
-            unpack_dir = mirror / "unpacked"
-            unpack_dir.mkdir()
-            subprocess.run(["tar", "-xzf", str(goosew_archive), "-C", str(unpack_dir)], check=True)
-            subprocess.run(["tar", "-xzf", str(wtime_archive), "-C", str(unpack_dir)], check=True)
-            os.symlink(
-                unpack_dir / "goose-to-wasm-v2026.6-40-linux-x64/bin/goosew",
-                bin_dir / "custom_goosew_cmd",
-            )
-            os.symlink(unpack_dir / "wtime-aot", bin_dir / "custom_wtime_cmd")
-            env_path = dict(env)
+            os.symlink(real_goosew, bin_dir / "custom_goosew_cmd")
+            os.symlink(real_wtime, bin_dir / "custom_wtime_cmd")
+            env_path = dict(base_env)
             env_path["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
             env_path["GOOSEW"] = "custom_goosew_cmd"
             env_path["WTIME_AOT"] = "custom_wtime_cmd"
@@ -816,6 +844,203 @@ class InspectAndBloatCLITest(unittest.TestCase):
             for pid in pids:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    def test_overload_lowered_arity_and_consumed_stats_tracking(self):
+        # 1. Scalar i64 (1 Wasm param) vs slice const i64[:] (2 Wasm params) must match their own IR/stats lines.
+        # 2. inline fn mix(i32) declared before non-inlined fn mix(i64) must leave mix(i32) as the inlined record.
+        prog = self.dir / "overloads_arity.goose"
+        prog.write_text(
+            "import os;\n"
+            "fn two(x: i64) -> i64 {\n"
+            "    var s = x;\n"
+            "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"a\"); } }\n"
+            "    return s;\n"
+            "}\n"
+            "fn two(xs: const i64[:]) -> i64 {\n"
+            "    var s: i64 = 0;\n"
+            "    for x in xs { s += x ^ (s >> 1); if s == 9999 { write_stdout(\"b\"); } }\n"
+            "    return s;\n"
+            "}\n"
+            "inline fn mix(x: i32) -> i32 { return x + 1; }\n"
+            "fn mix(x: i64) -> i64 {\n"
+            "    var s = x;\n"
+            "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"c\"); } }\n"
+            "    return s;\n"
+            "}\n"
+            "fn main() {\n"
+            "    let v: i64 = arg_count() + 5;\n"
+            "    let arr: i64[3] = [1, 2, v];\n"
+            "    let r = two(arr[..]) + two(v) + (mix(v as i32) as i64) + mix(v);\n"
+            "    if r == 0 { write_stdout(\"z\"); }\n"
+            "    flush_stdout();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        code, jout, err = run_tool("inspect", "--ir", "--fn", "two", "--fn", "mix", "--json", str(prog))
+        self.assertEqual((code, err), (0, ""), jout)
+        data = json.loads(jout)
+        twos = [f for f in data["functions"] if f["name"] == "two"]
+        self.assertEqual(len(twos), 2)
+        by_arity = {len(f["wasm_params"]): f for f in twos}
+        self.assertEqual(set(by_arity.keys()), {1, 2})
+        # 1-param Wasm `two` -> line 2 `fn two(x: i64) -> i64`
+        self.assertEqual(by_arity[1]["line"], 2)
+        self.assertIn("fn two(x: i64) -> i64", by_arity[1]["ir"])
+        # 2-param Wasm `two` -> line 7 `fn two(xs: const i64[:]) -> i64`
+        self.assertEqual(by_arity[2]["line"], 7)
+        self.assertIn("fn two(xs: const i64[:]) -> i64", by_arity[2]["ir"])
+
+        mixes = [f for f in data["functions"] if f["name"] == "mix"]
+        self.assertEqual(len(mixes), 2)
+        emitted_mix = next(f for f in mixes if not f["is_inlined_away"])
+        inlined_mix = next(f for f in mixes if f["is_inlined_away"])
+        # Emitted `mix` must be line 13 `fn mix(x: i64)`, and inlined `mix` must be line 12 `inline fn mix(x: i32)`!
+        self.assertEqual(emitted_mix["line"], 13)
+        self.assertIn("fn mix(x: i64) -> i64", emitted_mix["ir"])
+        self.assertEqual(inlined_mix["line"], 12)
+        self.assertIn("inline fn mix(x: i32) -> i32", inlined_mix["ir"])
+
+    def test_diff_imported_modules_across_dirs_and_cross_source_labels(self):
+        # Two identical project checkouts in different directories with two imported modules both defining `help`.
+        with tempfile.TemporaryDirectory(prefix="goose-diff-dirs-") as dtmp:
+            base = Path(dtmp)
+            for proj_name in ("proj_a", "proj_b"):
+                pdir = base / proj_name
+                pdir.mkdir()
+                (pdir / "mod_a.goose").write_text(
+                    "import os;\n"
+                    "fn help(x: i32) -> i32 {\n"
+                    "    var s = x;\n"
+                    "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"a\"); } }\n"
+                    "    return s;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                (pdir / "mod_b.goose").write_text(
+                    "import os;\n"
+                    "fn help(x: i64) -> i64 {\n"
+                    "    var s = x;\n"
+                    "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"b\"); } }\n"
+                    "    return s;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                (pdir / "main.goose").write_text(
+                    "import os;\n"
+                    "import mod_a;\n"
+                    "import mod_b;\n"
+                    "fn main() {\n"
+                    "    let v: i64 = arg_count() + 4;\n"
+                    "    let r = (help(v as i32) as i64) + help(v);\n"
+                    "    if r == 0 { write_stdout(\"z\"); }\n"
+                    "    flush_stdout();\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+            code, jout, err = run_tool(
+                "inspect",
+                "--diff",
+                str(base / "proj_b/main.goose"),
+                "--ir",
+                "--wasm",
+                "--asm",
+                "--json",
+                str(base / "proj_a/main.goose"),
+            )
+            self.assertEqual((code, err), (0, ""), jout)
+            data = json.loads(jout)
+            changed = [f for f in data["functions"] if f["status"] != "unchanged"]
+            self.assertEqual(changed, [], f"imported modules failed to pair across dirs: {changed}")
+            # Verify cross-source duplicate names (`help` in mod_a.goose & mod_b.goose) get unique labels.
+            helps = [f["name"] for f in data["functions"] if f["name"].startswith("help")]
+            self.assertEqual(len(helps), 2)
+            self.assertEqual(len(set(helps)), 2, f"duplicate diff labels across sources: {helps}")
+            self.assertTrue(any("mod_a.goose" in h for h in helps))
+            self.assertTrue(any("mod_b.goose" in h for h in helps))
+
+    def test_embed_shader_const_multiline_utf8_hex_and_symlink_stage(self):
+        # Covers: #4 const arg resolution + partial rejection, #5 unindented multiline raw string,
+        # #6 multi-byte UTF-8 before embed on same line, #10 raw \xHH byte escapes, #11 declared symlink extension.
+        raw_target = self.dir / "shader_body.glsl"
+        raw_bytes = b"#version 300 es\nvoid main() { gl_Position = vec4(1.0); }\n"
+        raw_target.write_bytes(raw_bytes)
+        sym_vert = self.dir / "linked.vert"
+        if sym_vert.exists() or sym_vert.is_symlink():
+            sym_vert.unlink()
+        os.symlink(raw_target, sym_vert)
+
+        # Unindented multiline shader (closing """ at column 1), const string part,
+        # UTF-8 multi-byte comment before embed_shader on same line, raw \x80\xff escape, symlink .vert -> .glsl.
+        src = (
+            'import os;\n'
+            'const FRAG_BODY: const u8[:] = "void main() { /* const */ }";\n'
+            'const S_CONST: const u8[:] = embed_shader("frag", "#version 300 es", FRAG_BODY);\n'
+            'const S_RAW: const u8[:] = embed_shader("frag", """\n'
+            '#version 300 es\n'
+            'void main() { /* raw */ }\n'
+            '""");\n'
+            '/* éèéèéè */ const S_UTF8: const u8[:] = embed_shader("comp", "// utf8-col-ok");\n'
+            'const S_HEX: const u8[:] = embed_shader("comp", "// \\x80\\xff");\n'
+            'const S_LINK: const u8[:] = embed_shader("linked.vert");\n'
+            'fn main() {\n'
+            '    write_stdout(S_CONST);\n'
+            '    write_stdout(S_RAW);\n'
+            '    write_stdout(S_UTF8);\n'
+            '    write_stdout(S_HEX);\n'
+            '    write_stdout(S_LINK);\n'
+            '    flush_stdout();\n'
+            '}\n'
+        )
+        prog = self.dir / "shader_edges.goose"
+        prog.write_text(src, encoding="utf-8")
+
+        code, jout, err = run_tool("bloat", "--group-by", "section", "--wasm-only", "--json", str(prog))
+        self.assertEqual((code, err), (0, ""), jout)
+        data = json.loads(jout)
+        shaders = {d["binding"]: d for d in data["sections"]["data_segments"] if d["kind"] == "embed_shader"}
+        self.assertEqual(set(shaders.keys()), {"S_CONST", "S_RAW", "S_UTF8", "S_HEX", "S_LINK"})
+        self.assertEqual(shaders["S_CONST"]["bytes"], 10 + len(b"#version 300 es\nvoid main() { /* const */ }"))
+        self.assertEqual(shaders["S_RAW"]["bytes"], 10 + len(b"#version 300 es\nvoid main() { /* raw */ }"))
+        self.assertEqual(shaders["S_UTF8"]["bytes"], 10 + len(b"// utf8-col-ok"))
+        self.assertEqual(shaders["S_HEX"]["bytes"], 10 + len(b"// \x80\xff"))
+        self.assertEqual(shaders["S_LINK"]["bytes"], 10 + len(raw_bytes))
+
+        # Direct unit check: unresolvable argument must return None (never a truncated partial list).
+        self.assertIsNone(
+            az._parse_embed_call_args_bytes(
+                b'const X = embed_shader("frag", "#version 300 es", UNKNOWN_IDENT);\n',
+                1,
+                11,
+                "embed_shader",
+                const_resolver=lambda _name: None,
+            )
+        )
+
+    def test_normalize_ir_for_diff_preserves_const_for_nodes(self):
+        ir_a = (
+            "; fn unrolled() -> i64  [path_a/demo.goose:18, const_for=1 (4 iters, 22 nodes), inline_calls=4]\n"
+            "L18     BLOCK#1 '{'\n"
+        )
+        ir_b = (
+            "; fn unrolled() -> i64  [path_b/other.goose:18, const_for=1 (4 iters, 25 nodes), inline_calls=4]\n"
+            "L18     BLOCK#1 '{'\n"
+        )
+        norm_a = az.normalize_ir_for_diff(ir_a)
+        norm_b = az.normalize_ir_for_diff(ir_b)
+        self.assertEqual(
+            norm_a[0],
+            "; fn unrolled() -> i64  [const_for=1 (4 iters, 22 nodes), inline_calls=4]",
+        )
+        self.assertEqual(
+            norm_b[0],
+            "; fn unrolled() -> i64  [const_for=1 (4 iters, 25 nodes), inline_calls=4]",
+        )
+        self.assertNotEqual(norm_a, norm_b)
+        # Source-only header strips bracketed section cleanly.
+        self.assertEqual(
+            az.normalize_ir_for_diff("; fn f() -> void  [a/b.goose:5]\n")[0],
+            "; fn f() -> void",
+        )
 
 
 if __name__ == "__main__":
