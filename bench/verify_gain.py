@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import statistics
@@ -80,18 +81,23 @@ def digest(data):
 
 
 def tree_digest(root):
-    """Canonical SHA-256 over all regular files in a staged source tree."""
+    """Canonical SHA-256 over all regular files and symlinks in a staged source tree."""
     h = hashlib.sha256()
     root = Path(root).resolve()
-    files = sorted(
+    entries = sorted(
         (p.relative_to(root).as_posix(), p)
         for p in root.rglob("*")
-        if p.is_file() and not p.is_symlink()
+        if p.is_symlink() or p.is_file()
     )
-    for rel, path in files:
+    for rel, path in entries:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
-        h.update(digest(path.read_bytes()).encode("ascii"))
+        if path.is_symlink():
+            h.update(b"symlink:")
+            h.update(os.readlink(path).encode("utf-8", errors="surrogateescape"))
+        else:
+            h.update(b"file:")
+            h.update(digest(path.read_bytes()).encode("ascii"))
         h.update(b"\n")
     return h.hexdigest()
 
@@ -427,6 +433,49 @@ def _is_within(child, parent):
         return False
 
 
+def _is_within_lexical(path, parent):
+    try:
+        Path(os.path.normpath(str(path))).relative_to(Path(os.path.normpath(str(parent))))
+        return True
+    except ValueError:
+        return False
+
+
+def _has_symlink_ancestor(root, target):
+    cur = target.parent
+    root_norm = Path(os.path.normpath(str(root)))
+    while True:
+        cur_norm = Path(os.path.normpath(str(cur)))
+        if cur_norm == root_norm:
+            return False
+        if cur.is_symlink():
+            return True
+        if cur.parent == cur:
+            return True
+        cur = cur.parent
+
+
+def _verify_tree_symlinks(root):
+    """Ensure every symlink in root is relative and resolves strictly inside root."""
+    root_resolved = Path(root).resolve()
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        base = Path(dirpath)
+        for name in list(dirnames) + list(filenames):
+            p = base / name
+            if not p.is_symlink():
+                continue
+            link_target = os.readlink(p)
+            rel = p.relative_to(root_resolved).as_posix()
+            if os.path.isabs(link_target):
+                raise ValueError(f"unsafe absolute symlink {rel!r} -> {link_target!r}")
+            lex_target = Path(os.path.normpath(str(p.parent / link_target)))
+            if not _is_within_lexical(lex_target, root_resolved):
+                raise ValueError(f"unsafe symlink escapes root: {rel!r} -> {link_target!r}")
+            resolved_target = p.resolve(strict=False)
+            if not _is_within_lexical(resolved_target, root_resolved):
+                raise ValueError(f"unsafe symlink escapes root: {rel!r} -> {link_target!r}")
+
+
 def _is_compiler_stdlib(path, stdlib_dirs):
     resolved = path.resolve()
     if any(d.is_dir() and _is_within(resolved, d) for d in stdlib_dirs):
@@ -485,6 +534,7 @@ def _probe_wasm_deps(entry, profile, flags, goosew, tmp_dir):
         p = Path(raw_path)
         if not p.is_absolute():
             p = entry.parent / p
+        p_norm = Path(os.path.normpath(str(p)))
         try:
             resolved = p.resolve(strict=True)
         except OSError:
@@ -492,18 +542,47 @@ def _probe_wasm_deps(entry, profile, flags, goosew, tmp_dir):
         if _is_compiler_stdlib(resolved, stdlib_dirs):
             continue
         if resolved.is_file():
+            if p_norm.is_symlink():
+                paths.append(p_norm)
             paths.append(resolved)
-    return paths, stdlib_dir
+    return list(dict.fromkeys(paths)), stdlib_dir
 
 
-def _copy_relative_file(src_root, rel_path, dest_root):
+def _copy_relative_entry(src_root, rel_path, dest_root, *, follow_into_root=True):
     if rel_path.is_absolute() or ".." in rel_path.parts:
         raise ValueError(f"unsafe relative path: {rel_path}")
-    src = src_root / rel_path
-    if not src.is_file() or src.is_symlink():
+    src_root_resolved = Path(src_root).resolve()
+    dest_resolved = Path(dest_root).resolve()
+    src = src_root_resolved / rel_path
+    dst = dest_resolved / rel_path
+    if src.is_symlink():
+        link_target = os.readlink(src)
+        rel_str = rel_path.as_posix()
+        if os.path.isabs(link_target):
+            raise ValueError(f"unsafe absolute symlink {rel_str!r} -> {link_target!r}")
+        lex_target = Path(os.path.normpath(str(src.parent / link_target)))
+        if not _is_within_lexical(lex_target, src_root_resolved):
+            raise ValueError(f"unsafe symlink escapes root: {rel_str!r} -> {link_target!r}")
+        resolved_target = src.resolve(strict=False)
+        if not _is_within_lexical(resolved_target, src_root_resolved):
+            raise ValueError(f"unsafe symlink escapes root: {rel_str!r} -> {link_target!r}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if _has_symlink_ancestor(dest_resolved, dst):
+            raise ValueError(f"unsafe symlink ancestor for {rel_str!r}")
+        if dst.is_symlink() or dst.exists():
+            dst.unlink()
+        os.symlink(link_target, dst)
+        if follow_into_root and resolved_target.is_file():
+            target_rel = resolved_target.relative_to(src_root_resolved)
+            target_dst = dest_resolved / target_rel
+            if not target_dst.exists() and not target_dst.is_symlink():
+                _copy_relative_entry(src_root_resolved, target_rel, dest_resolved, follow_into_root=False)
+        return True
+    if not src.is_file():
         return False
-    dst = dest_root / rel_path
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if _has_symlink_ancestor(dest_resolved, dst):
+        raise ValueError(f"unsafe symlink ancestor for {rel_path.as_posix()!r}")
     dst.write_bytes(src.read_bytes())
     return True
 
@@ -519,14 +598,16 @@ def _stage_project_files(project_root, dest_root, *, entry, deps=(), extra_relpa
         key = rel.as_posix()
         if key in copied:
             return
-        if _copy_relative_file(project_root, rel, dest_root):
+        if _copy_relative_entry(project_root, rel, dest_root):
             copied.add(key)
 
     if entry is not None and _is_within(entry, project_root):
         copy_rel(entry.resolve().relative_to(project_root))
 
     for dep in deps:
-        if _is_within(dep, project_root):
+        if dep.is_symlink() and _is_within_lexical(dep, project_root):
+            copy_rel(Path(os.path.normpath(str(dep))).relative_to(project_root))
+        elif _is_within(dep, project_root):
             copy_rel(dep.resolve().relative_to(project_root))
         elif require_deps_inside:
             raise ValueError(
@@ -537,6 +618,7 @@ def _stage_project_files(project_root, dest_root, *, entry, deps=(), extra_relpa
         copy_rel(rel)
 
     if not scan_local:
+        _verify_tree_symlinks(dest_root)
         return
 
     git_root = _git_root(project_root)
@@ -552,11 +634,14 @@ def _stage_project_files(project_root, dest_root, *, entry, deps=(), extra_relpa
                 rel = Path(raw.decode("utf-8", errors="surrogateescape"))
                 if rel.suffix in (".goose", ".build"):
                     copy_rel(rel)
+            _verify_tree_symlinks(dest_root)
             return
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as err:
+            if "unsafe" in str(err):
+                raise
 
     if _is_shared_temp_dir(project_root):
+        _verify_tree_symlinks(dest_root)
         return
 
     for dirpath, dirnames, filenames in os.walk(project_root, followlinks=False):
@@ -569,9 +654,8 @@ def _stage_project_files(project_root, dest_root, *, entry, deps=(), extra_relpa
             if not (fname.endswith(".goose") or fname.endswith(".build")):
                 continue
             full = Path(dirpath) / fname
-            if full.is_symlink():
-                continue
             copy_rel(full.relative_to(project_root))
+    _verify_tree_symlinks(dest_root)
 
 
 def _resolve_project_root(entry, project_dir, deps, *, explicit_root=None):
@@ -599,87 +683,242 @@ def _resolve_project_root(entry, project_dir, deps, *, explicit_root=None):
     return root
 
 
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+_GOOSE_TOKEN = re.compile(
+    r'"""(?:\\.|[^\\])*?"""'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+    r"|//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|[A-Za-z_][A-Za-z0-9_]*"
+    r"|[()=:,;]"
+)
+
+
+def _unquote_goose_string(lit):
+    if lit.startswith('"""') and lit.endswith('"""'):
+        return lit[3:-3]
+    inner = lit[1:-1]
+    out = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            escapes = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t", "/": "/"}
+            out.append(escapes.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _scan_embedded_assets(tree_root):
+    """Find embed_file/embed_shader string paths in staged .goose files."""
+    root = Path(tree_root).resolve()
+    const_strings = {}
+    calls = []
+    goose_files = sorted(
+        p for p in root.rglob("*.goose")
+        if p.is_file()
+    )
+    for path in goose_files:
+        rel = path.relative_to(root)
+        try:
+            text = path.read_text("utf-8", errors="replace")
+        except OSError:
+            continue
+        tokens = []
+        for m in _GOOSE_TOKEN.finditer(text):
+            tok = m.group(0)
+            if tok.startswith(("//", "/*")):
+                continue
+            tokens.append(tok)
+        local_consts = {}
+        i = 0
+        n = len(tokens)
+        while i < n:
+            tok = tokens[i]
+            if tok == "const" and i + 2 < n and re.match(r"^[A-Za-z_]", tokens[i + 1]):
+                name = tokens[i + 1]
+                j = i + 2
+                while j < n and tokens[j] not in ("=", ";"):
+                    j += 1
+                if j + 1 < n and tokens[j] == "=" and tokens[j + 1].startswith('"'):
+                    val = _unquote_goose_string(tokens[j + 1])
+                    local_consts[name] = val
+                    const_strings.setdefault(name, val)
+            elif tok in ("embed_file", "embed_shader") and i + 3 < n and tokens[i + 1] == "(":
+                arg = tokens[i + 2]
+                if tokens[i + 3] == ")":
+                    if arg.startswith('"'):
+                        calls.append((rel, _unquote_goose_string(arg), None))
+                    elif re.match(r"^[A-Za-z_]", arg):
+                        calls.append((rel, local_consts.get(arg), arg))
+            i += 1
+    results = []
+    for rel, literal, ident in calls:
+        resolved_lit = literal if literal is not None else const_strings.get(ident)
+        if resolved_lit:
+            results.append((rel, resolved_lit))
+    return results
+
+
+def _stage_referenced_assets(project_root, tree_root, *, allow_source=True):
+    """Stage existing project assets referenced by embed_file/embed_shader in tree_root."""
+    proj_resolved = Path(project_root).resolve()
+    tree_resolved = Path(tree_root).resolve()
+    staged_sources = {}
+    for goose_rel, raw_literal in _scan_embedded_assets(tree_resolved):
+        if os.path.isabs(raw_literal):
+            raise ValueError(f"embedded asset path escapes project root: {raw_literal!r}")
+        lex_path = Path(os.path.normpath(str(proj_resolved / goose_rel.parent / raw_literal)))
+        if not _is_within_lexical(lex_path, proj_resolved):
+            raise ValueError(
+                f"embedded asset {raw_literal!r} referenced by {goose_rel.as_posix()} "
+                f"escapes project root {proj_resolved}"
+            )
+        rel_asset = lex_path.relative_to(proj_resolved)
+        if not allow_source and rel_asset.suffix in (".goose", ".build"):
+            continue
+        dst = tree_resolved / rel_asset
+        if dst.exists() or dst.is_symlink():
+            continue
+        src = proj_resolved / rel_asset
+        if src.exists() or src.is_symlink():
+            if _copy_relative_entry(proj_resolved, rel_asset, tree_resolved):
+                if src.is_file() and not src.is_symlink():
+                    staged_sources[src] = src.read_bytes()
+    _verify_tree_symlinks(tree_resolved)
+    return staged_sources
+
+
+def _unquote_patch_header_path(raw):
+    raw = raw.split("\t", 1)[0].strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        return _unquote_goose_string(raw)
+    return raw
+
+
+def _classify_patch_pair(old_path, new_path):
+    """Return strip level (1 for a/b prefixed, 0 for unprefixed) for one file header pair."""
+    if old_path == "/dev/null":
+        return 1 if new_path.startswith("b/") else 0
+    if new_path == "/dev/null":
+        return 1 if old_path.startswith("a/") else 0
+    if old_path.startswith("a/") and new_path.startswith("b/"):
+        return 1
+    return 0
+
+
 def _parse_patch_paths(patch_bytes):
-    """Extract target file paths from a unified diff and reject unsafe paths."""
+    """Parse unified diff headers outside hunks, detect exact strip level (0 or 1), and reject unsafe paths."""
     text = patch_bytes.decode("utf-8", errors="replace")
-    p1_paths = []
-    p0_paths = []
-    has_p1_prefix = False
+    pairs = []
+    pending_old = None
+    pending_git = None
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+
     for line in text.splitlines():
-        raw_path = None
-        prefix_kind = None
+        if in_hunk:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-"):
+                old_rem -= 1
+            elif line.startswith("+"):
+                new_rem -= 1
+            else:
+                old_rem -= 1
+                new_rem -= 1
+            if old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            continue
+
+        m = _HUNK_HEADER.match(line)
+        if m:
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+            in_hunk = old_rem > 0 or new_rem > 0
+            continue
+
         if line.startswith("diff --git "):
+            if pending_git is not None:
+                pairs.append(pending_git)
+            pending_old = None
             try:
                 parts = shlex.split(line)
             except ValueError:
                 parts = line.split()
-            if len(parts) >= 4:
-                for token in (parts[2], parts[3]):
-                    if token.startswith(("a/", "b/")):
-                        has_p1_prefix = True
-                        p1_paths.append(token[2:])
+            pending_git = (parts[2], parts[3]) if len(parts) >= 4 else None
             continue
+
         if line.startswith("--- "):
-            raw_path = line[4:].split("\t", 1)[0].strip()
-            prefix_kind = "a/"
-        elif line.startswith("+++ "):
-            raw_path = line[4:].split("\t", 1)[0].strip()
-            prefix_kind = "b/"
-        else:
+            pending_old = _unquote_patch_header_path(line[4:])
             continue
-        if not raw_path or raw_path == "/dev/null":
+
+        if line.startswith("+++ ") and pending_old is not None:
+            new_path = _unquote_patch_header_path(line[4:])
+            pairs.append((pending_old, new_path))
+            pending_old = None
+            pending_git = None
             continue
-        if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
-            raw_path = raw_path[1:-1]
-        if raw_path.startswith(prefix_kind):
-            has_p1_prefix = True
-            p1_paths.append(raw_path[2:])
-        else:
-            p0_paths.append(raw_path)
-    all_raw = p1_paths + p0_paths
-    if not all_raw:
+
+    if pending_git is not None:
+        pairs.append(pending_git)
+
+    if not pairs:
         raise ValueError("patch contains no file headers")
-    for item in all_raw:
-        rel = Path(item)
-        if rel.is_absolute() or ".." in rel.parts:
-            raise ValueError(f"unsafe path in patch: {item!r}")
-    return (
-        list(dict.fromkeys(Path(p) for p in p1_paths)),
-        list(dict.fromkeys(Path(p) for p in p0_paths)),
-        has_p1_prefix,
-    )
+
+    strips = {_classify_patch_pair(old_p, new_p) for old_p, new_p in pairs}
+    if len(strips) != 1:
+        raise ValueError("patch mixes a/b-prefixed and unprefixed paths")
+    strip_level = next(iter(strips))
+
+    target_paths = []
+    for old_p, new_p in pairs:
+        for raw_p in (old_p, new_p):
+            if not raw_p or raw_p == "/dev/null":
+                continue
+            stripped = raw_p[2:] if strip_level == 1 else raw_p
+            if not stripped:
+                raise ValueError(f"unsafe path in patch: {raw_p!r}")
+            rel = Path(stripped)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"unsafe path in patch: {raw_p!r}")
+            target_paths.append(rel)
+
+    if not target_paths:
+        raise ValueError("patch contains no target paths")
+    return list(dict.fromkeys(target_paths)), strip_level
 
 
-def _apply_patch_to_tree(tree_dir, patch_bytes, has_p1_prefix):
+def _apply_patch_to_tree(tree_dir, patch_bytes, strip_level):
     env = dict(measure.ENV, GIT_CEILING_DIRECTORIES=str(tree_dir.parent))
-    p1_err = None
+    strip_arg = f"-p{strip_level}"
     try:
-        _run_cmd(["git", "apply", "--no-index", "--check", "--whitespace=nowarn", "-"],
+        _run_cmd(["git", "apply", "--no-index", "--check", "--whitespace=nowarn", strip_arg, "-"],
                  tree_dir, data=patch_bytes, env=env)
-        _run_cmd(["git", "apply", "--no-index", "--whitespace=nowarn", "-"],
+        _run_cmd(["git", "apply", "--no-index", "--whitespace=nowarn", strip_arg, "-"],
                  tree_dir, data=patch_bytes, env=env)
-        return
     except ValueError as err:
-        p1_err = err
-    if not has_p1_prefix:
-        try:
-            _run_cmd(["git", "apply", "--no-index", "--check", "--whitespace=nowarn", "-p0", "-"],
-                     tree_dir, data=patch_bytes, env=env)
-            _run_cmd(["git", "apply", "--no-index", "--whitespace=nowarn", "-p0", "-"],
-                     tree_dir, data=patch_bytes, env=env)
-            return
-        except ValueError:
-            pass
-    raise ValueError(f"patch failed to apply: {p1_err}")
+        raise ValueError(f"patch failed to apply: {err}") from err
+    _verify_tree_symlinks(tree_dir)
 
 
 def _diff_tree_files(tree_a, tree_b):
     def snapshot(root):
-        return {
-            p.relative_to(root).as_posix(): p.read_bytes()
-            for p in root.rglob("*")
-            if p.is_file() and not p.is_symlink()
-        }
+        out = {}
+        for p in root.rglob("*"):
+            rel = p.relative_to(root).as_posix()
+            if p.is_symlink():
+                out[rel] = ("symlink", os.readlink(p))
+            elif p.is_file():
+                out[rel] = ("file", p.read_bytes())
+        return out
     snap_a = snapshot(tree_a)
     snap_b = snapshot(tree_b)
     return sorted(k for k in (set(snap_a) | set(snap_b)) if snap_a.get(k) != snap_b.get(k))
@@ -695,6 +934,50 @@ def _validate_git_ref(git_root, ref, label):
     return commit
 
 
+def _resolve_git_entry_path(entry, project_dir):
+    """Resolve (git_root, rel_entry) without requiring entry to exist in the current checkout."""
+    if entry.suffix != ".goose":
+        raise ValueError(f"expected a trusted .goose benchmark path: {entry}")
+    if project_dir is not None:
+        proj = project_dir.resolve(strict=True)
+        if not proj.is_dir():
+            raise ValueError(f"--project-dir is not a directory: {project_dir}")
+        git_root = _git_root(proj)
+        if git_root is None:
+            raise ValueError(f"not inside a git repository: {proj}")
+        if entry.is_absolute():
+            candidate = Path(os.path.normpath(str(entry)))
+        else:
+            cwd_candidate = Path(os.path.normpath(str(Path.cwd().resolve() / entry)))
+            if _is_within_lexical(cwd_candidate, git_root):
+                candidate = cwd_candidate
+            else:
+                candidate = Path(os.path.normpath(str(proj / entry)))
+        if not _is_within_lexical(candidate, git_root):
+            raise ValueError(f"benchmark {entry} is outside git repository {git_root}")
+        return git_root, candidate.relative_to(git_root)
+
+    raw_abs = entry if entry.is_absolute() else (Path.cwd().resolve() / entry)
+    norm_abs = Path(os.path.normpath(str(raw_abs)))
+    # Walk upward until we reach an existing directory so symlinked parents resolve identically to git.
+    existing = norm_abs
+    tail_parts = []
+    while not existing.exists():
+        if existing.parent == existing:
+            break
+        tail_parts.append(existing.name)
+        existing = existing.parent
+    search_dir = existing if existing.is_dir() else existing.parent
+    git_root = _git_root(search_dir)
+    if git_root is None:
+        raise ValueError(f"not inside a git repository: {search_dir}")
+    resolved_base = existing.resolve()
+    full_candidate = Path(os.path.normpath(str(resolved_base.joinpath(*reversed(tail_parts)))))
+    if not _is_within_lexical(full_candidate, git_root):
+        raise ValueError(f"benchmark {entry} is outside git repository {git_root}")
+    return git_root, full_candidate.relative_to(git_root)
+
+
 def _extract_git_archive(git_root, commit, dest_dir):
     dest_dir.mkdir(parents=True, exist_ok=True)
     raw, _ = _run_cmd(["git", "archive", "--format=tar", commit], git_root)
@@ -706,9 +989,9 @@ def _extract_git_archive(git_root, commit, dest_dir):
             rel = Path(member.name)
             if rel.is_absolute() or ".." in rel.parts:
                 raise ValueError(f"unsafe path in git archive: {member.name!r}")
-            target = (dest_resolved / rel).resolve()
-            if not _is_within(target, dest_resolved):
-                raise ValueError(f"git archive member escapes scratch: {member.name!r}")
+            target = dest_resolved / rel
+            if _has_symlink_ancestor(dest_resolved, target):
+                raise ValueError(f"unsafe symlink ancestor in git archive: {member.name!r}")
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
@@ -716,6 +999,24 @@ def _extract_git_archive(git_root, commit, dest_dir):
                 extracted = tf.extractfile(member)
                 if extracted is not None:
                     target.write_bytes(extracted.read())
+            elif member.issym():
+                link_target = member.linkname
+                if os.path.isabs(link_target):
+                    raise ValueError(
+                        f"unsafe absolute symlink in git archive: {rel.as_posix()!r} -> {link_target!r}"
+                    )
+                lex_target = Path(os.path.normpath(str(target.parent / link_target)))
+                if not _is_within_lexical(lex_target, dest_resolved):
+                    raise ValueError(
+                        f"unsafe symlink in git archive escapes root: {rel.as_posix()!r} -> {link_target!r}"
+                    )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                os.symlink(link_target, target)
+            else:
+                raise ValueError(f"unsupported tar entry in git archive: {member.name!r}")
+    _verify_tree_symlinks(dest_resolved)
 
 
 def _stage_git_working_tree(git_root, dest_dir):
@@ -725,16 +1026,8 @@ def _stage_git_working_tree(git_root, dest_dir):
         if not raw:
             continue
         rel = Path(raw.decode("utf-8", errors="surrogateescape"))
-        _copy_relative_file(git_root, rel, dest_dir)
-
-
-def _is_git_ignored(git_root, rel_path):
-    proc = subprocess.run(
-        ["git", "check-ignore", "-q", "--", rel_path.as_posix()],
-        cwd=git_root, env=dict(measure.ENV, PWD=str(git_root)),
-        capture_output=True, timeout=30,
-    )
-    return proc.returncode == 0
+        _copy_relative_entry(git_root, rel, dest_dir, follow_into_root=False)
+    _verify_tree_symlinks(dest_dir)
 
 
 def _measure_ab(
@@ -755,11 +1048,13 @@ def _measure_ab(
     run_args,
     before_digest,
     after_digest,
+    rel_entry_b=None,
     flags_a=(),
     flags_b=(),
     goosew_a=None,
     goosew_b=None,
     reference_a=None,
+    reference_b=None,
     extra_report=None,
     extra_check=None,
 ):
@@ -767,6 +1062,7 @@ def _measure_ab(
     run_dir.mkdir(parents=True, exist_ok=True)
     builds_a = {}
     builds_b = {}
+    entry_b = rel_entry if rel_entry_b is None else rel_entry_b
 
     # Compile both variants from the exact same work_root path so neither
     # side can experience a path-length or path-embedding bias.
@@ -787,8 +1083,8 @@ def _measure_ab(
         for profile in profiles:
             tag = profile.lstrip("-")
             builds_b[profile] = build_entry(
-                work_root, rel_entry, profile, out_dir, f"side-b-{tag}",
-                flags=flags_b, goosew=goosew_b,
+                work_root, entry_b, profile, out_dir, f"side-b-{tag}",
+                flags=flags_b, goosew=goosew_b, reference=reference_b,
             )
     finally:
         if work_root.exists() and not tree_b.exists():
@@ -889,9 +1185,7 @@ def check(path, rounds, diff, inputs=(), *, profiles=DEFAULT_PROFILES, run_args=
                              if getattr(before, kind) == getattr(after, kind)]
                 for i, payload in enumerate(cases):
                     def run(cmd, data=payload):
-                        if run_args:
-                            return command([cmd[0], "--", *run_args], src.parent, data=data)
-                        return command(cmd, src.parent, data=data)
+                        return run_benchmark(cmd[0], src.parent, data=data, run_args=run_args)
 
                     stats, outputs[i] = measure.collect(
                         [before.path, after.path], rounds, wanted=outputs[i], program=run)
@@ -940,36 +1234,61 @@ def check_compare_file(before_path, after_path, rounds, inputs=(), *,
         out_dir = tmp_path / "out"
         run_dir = tmp_path / "run"
 
+        deps_a, _ = _probe_wasm_deps(before_resolved, profiles[0], goosew_flags, None, tmp_path)
+        deps_b, _ = _probe_wasm_deps(after_resolved, profiles[0], goosew_flags, None, tmp_path)
+        watched_deps = {
+            p: p.read_bytes()
+            for p in (*deps_a, *deps_b)
+            if p.is_file() and not p.is_symlink()
+        }
+
         if project_dir is not None:
             proj = project_dir.resolve(strict=True)
             if not proj.is_dir():
                 raise ValueError(f"--project-dir is not a directory: {project_dir}")
-            rel_entry = (before_resolved.relative_to(proj)
-                         if _is_within(before_resolved, proj) else Path(before_resolved.name))
-            deps_a, _ = _probe_wasm_deps(before_resolved, profiles[0], goosew_flags, None, tmp_path)
-            _stage_project_files(proj, tree_a, entry=None, deps=deps_a, scan_local=True)
-            shutil.copytree(tree_a, tree_b)
-            (tree_a / rel_entry).parent.mkdir(parents=True, exist_ok=True)
-            (tree_a / rel_entry).write_bytes(before_bytes)
-            (tree_b / rel_entry).parent.mkdir(parents=True, exist_ok=True)
-            (tree_b / rel_entry).write_bytes(after_bytes)
-            reference_a = (proj, rel_entry) if _is_within(before_resolved, proj) else None
+            before_in_proj = _is_within(before_resolved, proj)
+            after_in_proj = _is_within(after_resolved, proj)
+            rel_entry_a = before_resolved.relative_to(proj) if before_in_proj else Path(before_resolved.name)
+            rel_entry_b = (
+                after_resolved.relative_to(proj)
+                if after_in_proj
+                else (Path(before_resolved.name) if not before_in_proj else Path(after_resolved.name))
+            )
+            _stage_project_files(
+                proj, tree_a, entry=before_resolved if before_in_proj else None,
+                deps=deps_a, scan_local=True, require_deps_inside=before_in_proj,
+            )
+            _stage_project_files(
+                proj, tree_b, entry=after_resolved if after_in_proj else None,
+                deps=deps_b, scan_local=True, require_deps_inside=after_in_proj,
+            )
+            if not before_in_proj:
+                (tree_a / rel_entry_a).parent.mkdir(parents=True, exist_ok=True)
+                (tree_a / rel_entry_a).write_bytes(before_bytes)
+            if not after_in_proj:
+                (tree_b / rel_entry_b).parent.mkdir(parents=True, exist_ok=True)
+                (tree_b / rel_entry_b).write_bytes(after_bytes)
+            reference_a = (proj, rel_entry_a) if before_in_proj else None
+            reference_b = (proj, rel_entry_b) if after_in_proj else None
         else:
-            rel_entry = Path(before_resolved.name)
-            deps_a, _ = _probe_wasm_deps(before_resolved, profiles[0], goosew_flags, None, tmp_path)
-            deps_b, _ = _probe_wasm_deps(after_resolved, profiles[0], goosew_flags, None, tmp_path)
-            _stage_project_files(before_resolved.parent, tree_a, entry=before_resolved,
-                                 deps=deps_a, scan_local=bool(len(deps_a) > 1),
-                                 require_deps_inside=True)
-            _stage_project_files(after_resolved.parent, tree_b, entry=None,
-                                 deps=[d for d in deps_b if d != after_resolved],
-                                 scan_local=bool(len(deps_b) > 1),
-                                 require_deps_inside=True)
-            (tree_a / rel_entry).parent.mkdir(parents=True, exist_ok=True)
-            (tree_a / rel_entry).write_bytes(before_bytes)
-            (tree_b / rel_entry).parent.mkdir(parents=True, exist_ok=True)
-            (tree_b / rel_entry).write_bytes(after_bytes)
-            reference_a = (before_resolved.parent, rel_entry)
+            rel_entry_a = Path(before_resolved.name)
+            rel_entry_b = Path(after_resolved.name)
+            _stage_project_files(
+                before_resolved.parent, tree_a, entry=before_resolved,
+                deps=deps_a, scan_local=bool(len(deps_a) > 1),
+                require_deps_inside=True,
+            )
+            _stage_project_files(
+                after_resolved.parent, tree_b, entry=after_resolved,
+                deps=deps_b, scan_local=bool(len(deps_b) > 1),
+                require_deps_inside=True,
+            )
+            (tree_a / rel_entry_a).parent.mkdir(parents=True, exist_ok=True)
+            (tree_a / rel_entry_a).write_bytes(before_bytes)
+            (tree_b / rel_entry_b).parent.mkdir(parents=True, exist_ok=True)
+            (tree_b / rel_entry_b).write_bytes(after_bytes)
+            reference_a = (before_resolved.parent, rel_entry_a)
+            reference_b = (after_resolved.parent, rel_entry_b)
 
         report = _measure_ab(
             mode="compare-file",
@@ -978,7 +1297,8 @@ def check_compare_file(before_path, after_path, rounds, inputs=(), *,
             work_root=work_root,
             out_dir=out_dir,
             run_dir=run_dir,
-            rel_entry=rel_entry,
+            rel_entry=rel_entry_a,
+            rel_entry_b=rel_entry_b,
             tree_a=tree_a,
             tree_b=tree_b,
             profiles=profiles,
@@ -991,6 +1311,7 @@ def check_compare_file(before_path, after_path, rounds, inputs=(), *,
             flags_a=goosew_flags,
             flags_b=goosew_flags,
             reference_a=reference_a,
+            reference_b=reference_b,
             extra_report=dict(
                 before_file=str(before_resolved),
                 after_file=str(after_resolved),
@@ -1002,6 +1323,8 @@ def check_compare_file(before_path, after_path, rounds, inputs=(), *,
         )
         if before_resolved.read_bytes() != before_bytes or after_resolved.read_bytes() != after_bytes:
             raise ValueError("benchmark changed during measurement")
+        if any(not p.is_file() or p.read_bytes() != data for p, data in watched_deps.items()):
+            raise ValueError("benchmark dependency changed during measurement")
         _verify_inputs_unchanged(inputs, cases)
         return report
 
@@ -1017,8 +1340,7 @@ def check_patch(entry, patch_path, rounds, inputs=(), *,
         raise ValueError("patch file is empty")
     entry_bytes = entry_resolved.read_bytes()
     cases = _freeze_inputs(inputs)
-    p1_paths, p0_paths, has_p1_prefix = _parse_patch_paths(patch_bytes)
-    patch_relpaths = p1_paths if has_p1_prefix else (p0_paths + p1_paths)
+    patch_relpaths, strip_level = _parse_patch_paths(patch_bytes)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp).resolve()
@@ -1054,13 +1376,15 @@ def check_patch(entry, patch_path, rounds, inputs=(), *,
             project_root, tree_a, entry=entry_resolved, deps=deps,
             extra_relpaths=patch_relpaths, scan_local=True, require_deps_inside=True,
         )
-        shutil.copytree(tree_a, tree_b)
-        _apply_patch_to_tree(tree_b, patch_bytes, has_p1_prefix)
+        shutil.copytree(tree_a, tree_b, symlinks=True)
+        _apply_patch_to_tree(tree_b, patch_bytes, strip_level)
         patched_files = _diff_tree_files(tree_a, tree_b)
         if not patched_files:
             raise ValueError("patch made no changes")
         if not (tree_b / rel_entry).is_file():
             raise ValueError(f"patch removed entry file {rel_entry}")
+        # Stage any existing project assets newly referenced by patched code (e.g. embed_file).
+        staged_assets = _stage_referenced_assets(project_root, tree_b, allow_source=True)
 
         report = _measure_ab(
             mode="patch",
@@ -1092,6 +1416,8 @@ def check_patch(entry, patch_path, rounds, inputs=(), *,
         )
         if entry_resolved.read_bytes() != entry_bytes or patch_resolved.read_bytes() != patch_bytes:
             raise ValueError("benchmark or patch changed during measurement")
+        if any(not p.is_file() or p.read_bytes() != data for p, data in staged_assets.items()):
+            raise ValueError("benchmark asset changed during measurement")
         _verify_inputs_unchanged(inputs, cases)
         return report
 
@@ -1102,20 +1428,26 @@ def check_compare_git(entry, base_ref, rounds, inputs=(), *, head_ref=None,
         raise ValueError(f"invalid git ref for --compare-git: {base_ref!r}")
     if head_ref is not None and (not head_ref.strip() or head_ref.startswith("-")):
         raise ValueError(f"invalid git ref for --head-ref: {head_ref!r}")
-    entry_resolved = _require_goose_file(entry)
     cases = _freeze_inputs(inputs)
-    search_dir = project_dir.resolve(strict=True) if project_dir is not None else entry_resolved.parent
-    if not search_dir.is_dir():
-        raise ValueError(f"--project-dir is not a directory: {project_dir}")
-    git_root = _git_root(search_dir)
-    if git_root is None:
-        raise ValueError(f"not inside a git repository: {search_dir}")
-    if not _is_within(entry_resolved, git_root):
-        raise ValueError(f"benchmark {entry_resolved} is outside git repository {git_root}")
-    rel_entry = entry_resolved.relative_to(git_root)
+    if head_ref is not None:
+        git_root, rel_entry = _resolve_git_entry_path(entry, project_dir)
+        entry_resolved = None
+        entry_bytes = None
+    else:
+        entry_resolved = _require_goose_file(entry)
+        search_dir = project_dir.resolve(strict=True) if project_dir is not None else entry_resolved.parent
+        if not search_dir.is_dir():
+            raise ValueError(f"--project-dir is not a directory: {project_dir}")
+        git_root = _git_root(search_dir)
+        if git_root is None:
+            raise ValueError(f"not inside a git repository: {search_dir}")
+        if not _is_within(entry_resolved, git_root):
+            raise ValueError(f"benchmark {entry_resolved} is outside git repository {git_root}")
+        rel_entry = entry_resolved.relative_to(git_root)
+        entry_bytes = entry_resolved.read_bytes()
+
     base_commit = _validate_git_ref(git_root, base_ref, "--compare-git")
     head_commit = _validate_git_ref(git_root, head_ref, "--head-ref") if head_ref is not None else None
-    entry_bytes = entry_resolved.read_bytes() if head_ref is None else None
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp).resolve()
@@ -1125,6 +1457,7 @@ def check_compare_git(entry, base_ref, rounds, inputs=(), *, head_ref=None,
         out_dir = tmp_path / "out"
         run_dir = tmp_path / "run"
 
+        # Archived Git revisions stay strictly independent of working-tree ignored files.
         _extract_git_archive(git_root, base_commit, tree_a)
         if not (tree_a / rel_entry).is_file():
             raise ValueError(f"{rel_entry.as_posix()} not found in {base_ref}")
@@ -1136,22 +1469,11 @@ def check_compare_git(entry, base_ref, rounds, inputs=(), *, head_ref=None,
             head_label = head_ref
         else:
             _stage_git_working_tree(git_root, tree_b)
-            if not (tree_b / rel_entry).is_file():
-                _copy_relative_file(git_root, rel_entry, tree_b)
+            if not (tree_b / rel_entry).exists() and not (tree_b / rel_entry).is_symlink():
+                _copy_relative_entry(git_root, rel_entry, tree_b)
+            # Allow non-source embedded assets referenced by the working tree, never .goose/.build sources.
+            _stage_referenced_assets(git_root, tree_b, allow_source=False)
             head_label = "working-tree"
-
-        # Copy any git-ignored local embed_file dependencies (such as generated
-        # build assets) if the entry needs them and the archive omitted them.
-        deps, _ = _probe_wasm_deps(entry_resolved, profiles[0], goosew_flags, None, tmp_path)
-        for dep in deps:
-            if not _is_within(dep, git_root):
-                continue
-            rel_dep = dep.relative_to(git_root)
-            if _is_git_ignored(git_root, rel_dep):
-                if not (tree_a / rel_dep).exists():
-                    _copy_relative_file(git_root, rel_dep, tree_a)
-                if not (tree_b / rel_dep).exists():
-                    _copy_relative_file(git_root, rel_dep, tree_b)
 
         report = _measure_ab(
             mode="compare-git",
@@ -1547,6 +1869,9 @@ def main(argv=None):
     if args.compare_file is not None:
         if args.benchmark is not None:
             parser.error("do not pass a positional benchmark with --compare-file")
+    elif args.compare_git is not None and args.head_ref is not None:
+        if args.benchmark is None or args.benchmark.suffix != ".goose":
+            parser.error("expected a trusted .goose benchmark path")
     else:
         if args.benchmark is None or args.benchmark.suffix != ".goose" or not args.benchmark.is_file():
             parser.error("expected a trusted .goose benchmark file")

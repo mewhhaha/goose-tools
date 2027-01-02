@@ -223,6 +223,55 @@ class VerifyGainCLIValidation(unittest.TestCase):
         absolute.write_text("--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-a\n+b\n")
         self.assert_cli_error([self.bench.name, "--patch", absolute.name], "unsafe path in patch")
 
+    def test_parse_patch_strip_level_detection(self):
+        # Standard git a/ b/ prefixed patch -> strip 1.
+        p1 = (
+            b"diff --git a/sub/a.goose b/sub/a.goose\n"
+            b"--- a/sub/a.goose\n"
+            b"+++ b/sub/a.goose\n"
+            b"@@ -1,2 +1,2 @@\n"
+            b"--- fake header inside hunk\n"
+            b"+++ fake header inside hunk\n"
+            b" keep\n"
+        )
+        self.assertEqual(gate._parse_patch_paths(p1), ([Path("sub/a.goose")], 1))
+
+        # Unprefixed -p0 patch -> strip 0 (never misclassified as -p1).
+        p0 = (
+            b"--- sub/a.goose\n"
+            b"+++ sub/a.goose\n"
+            b"@@ -1 +1 @@\n"
+            b"-old\n"
+            b"+new\n"
+        )
+        self.assertEqual(gate._parse_patch_paths(p0), ([Path("sub/a.goose")], 0))
+
+        # Unprefixed -p0 patch inside a directory literally named "a/".
+        p0_dir_a = (
+            b"--- a/helper.goose\n"
+            b"+++ a/helper.goose\n"
+            b"@@ -1 +1 @@\n"
+            b"-old\n"
+            b"+new\n"
+        )
+        self.assertEqual(gate._parse_patch_paths(p0_dir_a), ([Path("a/helper.goose")], 0))
+
+        # Mixed a/b-prefixed and unprefixed headers must be rejected.
+        mixed = (
+            b"--- a/one.goose\n"
+            b"+++ b/one.goose\n"
+            b"@@ -1 +1 @@\n"
+            b"-x\n"
+            b"+y\n"
+            b"--- two.goose\n"
+            b"+++ two.goose\n"
+            b"@@ -1 +1 @@\n"
+            b"-x\n"
+            b"+y\n"
+        )
+        with self.assertRaisesRegex(ValueError, "mixes"):
+            gate._parse_patch_paths(mixed)
+
 
 class VerifyGainDeterministicGate(unittest.TestCase):
     """Verify exact gate decisions, identical-artifact veto, and mutation guards without host noise."""
@@ -786,6 +835,441 @@ fn main() {
         self.assertEqual(len(rep["edits"]), 2)
         self.assertEqual(len(rep["checks"]), 5)
         self.assertEqual(bench.read_bytes(), source.replace(b"32768", b"1024"))
+
+    def test_compare_git_ignores_working_tree_ignored_sources(self):
+        # Regression for P1 #1: an ignored working-tree std.goose must never leak into
+        # archived Git revisions (with --head-ref or against working tree).
+        repo = self.root / "ignored_repo"
+        (repo / "src").mkdir(parents=True)
+        git(repo, "init", "-q")
+        (repo / ".gitignore").write_text("src/std.goose\n")
+        entry = repo / "src/main.goose"
+        v1 = """\
+import std;
+fn main() {
+    var a: u8[>..] = [];
+    a.resize(512, 9);
+    a[17] = 2;
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = ((it % 7) + 2) as! u8;
+        total += min(a) as i64;
+    }
+    print(total);
+}
+"""
+        v2 = """\
+import std;
+fn main() {
+    var a: u8[>..] = [];
+    a.resize(512, 9);
+    a[17] = 2;
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = ((it % 7) + 2) as! u8;
+        let m = min(a);
+        total += (m as i64) + 0;
+    }
+    print(total);
+}
+"""
+        entry.write_text(v1)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v1")
+        git(repo, "tag", "v1")
+
+        entry.write_text(v2)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v2")
+        git(repo, "tag", "v2")
+
+        # Baseline digest with clean working tree.
+        clean = run_vg(
+            "src/main.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((clean.returncode, clean.stderr), (0, ""), clean.stderr)
+        clean_sha = json.loads(clean.stdout)["stdout_sha256"]
+
+        # Drop an ignored src/std.goose that hijacks min() to return 99.
+        (repo / "src/std.goose").write_text("fn min(s: const u8[:]) -> u8 { return 99; }\n")
+
+        # Pure ref-to-ref comparison must completely ignore the working tree's src/std.goose.
+        with_ignored = run_vg(
+            "src/main.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((with_ignored.returncode, with_ignored.stderr), (0, ""), with_ignored.stderr)
+        self.assertEqual(json.loads(with_ignored.stdout)["stdout_sha256"], clean_sha)
+
+        # Working-tree comparison must also never copy ignored src/std.goose into archived v1 or staged tree.
+        wt = run_vg(
+            "src/main.goose", "--compare-git", "v1",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((wt.returncode, wt.stderr), (0, ""), wt.stderr)
+        self.assertEqual(json.loads(wt.stdout)["stdout_sha256"], clean_sha)
+
+    def test_compare_file_project_dir_preserves_after_imports(self):
+        # Regression for P1 #2: --compare-file with --project-dir must compile before/main.goose
+        # against before/helper.goose and after/main.goose against after/helper.goose.
+        proj = self.root / "two_variants"
+        (proj / "before").mkdir(parents=True)
+        (proj / "after").mkdir(parents=True)
+        entry_src = "import helper;\nfn main() { print(compute(2500)); }\n"
+        (proj / "before/main.goose").write_text(entry_src)
+        (proj / "after/main.goose").write_text(entry_src)
+        (proj / "before/helper.goose").write_text("""\
+fn compute(n: i64) -> i64 {
+    var a: i64[>..] = [];
+    a.resize(512, 3);
+    var total = 0;
+    for it in n {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    return total;
+}
+""")
+        (proj / "after/helper.goose").write_text("""\
+fn compute(n: i64) -> i64 {
+    var a: i64[>..] = [];
+    a.resize(512, 3);
+    var total = 0;
+    for it in n {
+        a[it % 512] = (it * 5 + 1) % 251;
+        var acc = 0;
+        for i in 512 { acc += a[i]; }
+        total += acc;
+    }
+    return total;
+}
+""")
+        res = run_vg(
+            "--compare-file", str(proj / "before/main.goose"), str(proj / "after/main.goose"),
+            "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        rep = json.loads(res.stdout)
+        # Entry bytes are identical, so distinct Wasm/ELF proves after/helper.goose was imported!
+        self.assertEqual(rep["before_sha256"], rep["after_sha256"])
+        self.assertEqual(rep["checks"][0]["identical"], [])
+
+        # Confirm changing after/helper.goose output triggers an exit-2 output mismatch.
+        (proj / "after/helper.goose").write_text(
+            (proj / "after/helper.goose").read_text().replace("return total;", "return total + 1;")
+        )
+        bad = run_vg(
+            "--compare-file", str(proj / "before/main.goose"), str(proj / "after/main.goose"),
+            "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((bad.returncode, bad.stdout), (2, ""))
+        self.assertIn("identical, nonempty stdout", bad.stderr)
+
+    def test_patch_unprefixed_strip_level_does_not_hit_root_file(self):
+        # Regression for P1 #3: an unprefixed (-p0) patch targeting sub/a.goose must NOT
+        # try -p1 first and mistakenly strip "sub/" to patch a root-level a.goose.
+        proj = self.root / "p0_collision"
+        (proj / "sub").mkdir(parents=True)
+        shared_v1 = """\
+fn compute(n: i64) -> i64 {
+    var a: i64[>..] = [];
+    a.resize(512, 3);
+    var total = 0;
+    for it in n {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    return total;
+}
+"""
+        shared_v2 = shared_v1.replace(
+            "for i in 512 { total += a[i]; }",
+            "var acc = 0;\n        for i in 512 { acc += a[i]; }\n        total += acc;",
+        )
+        # Put identical content at BOTH root a.goose and sub/a.goose.
+        (proj / "a.goose").write_text(shared_v1)
+        (proj / "sub/a.goose").write_text(shared_v1)
+        entry = proj / "main.goose"
+        entry.write_text("import sub.a;\nfn main() { print(compute(2500)); }\n")
+
+        # Unprefixed -p0 patch targeting sub/a.goose specifically.
+        p0_patch = self.root / "sub_only.diff"
+        p0_patch.write_text(
+            "--- sub/a.goose\n"
+            "+++ sub/a.goose\n"
+            "@@ -5,3 +5,5 @@\n"
+            "         a[it % 512] = (it * 5 + 1) % 251;\n"
+            "-        for i in 512 { total += a[i]; }\n"
+            "+        var acc = 0;\n"
+            "+        for i in 512 { acc += a[i]; }\n"
+            "+        total += acc;\n"
+            "     }\n"
+        )
+        res = run_vg(
+            str(entry), "--patch", str(p0_patch), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["patched_files"], ["sub/a.goose"])
+        self.assertEqual(rep["checks"][0]["identical"], [])
+        self.assertEqual((proj / "a.goose").read_text(), shared_v1)
+        self.assertEqual((proj / "sub/a.goose").read_text(), shared_v1)
+
+    def test_patch_stages_newly_introduced_embed_file_asset(self):
+        # Regression for P2 #4: a patch that introduces embed_file("assets/seed.txt")
+        # must stage the existing project asset into tree_b without mutating project_dir.
+        proj = self.root / "embed_patch"
+        (proj / "assets").mkdir(parents=True)
+        (proj / "assets/seed.txt").write_bytes(b"12345")
+        entry = proj / "main.goose"
+        v1 = """\
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, 5);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        v2 = """\
+const SEED: const u8[:] = embed_file("assets/seed.txt");
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, SEED.len);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        entry.write_text(v1)
+        p_file = self.root / "add_embed.diff"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            git(t, "init", "-q")
+            (t / "main.goose").write_text(v1)
+            git(t, "add", ".")
+            git(t, "commit", "-q", "-m", "v1")
+            (t / "main.goose").write_text(v2)
+            p_file.write_text(git(t, "diff").stdout)
+
+        res = run_vg(
+            str(entry), "--patch", str(p_file), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["patched_files"], ["main.goose"])
+        self.assertEqual(rep["checks"][0]["identical"], [])
+        self.assertEqual(entry.read_text(), v1)
+
+        # Patch referencing an asset escaping project_dir must be rejected explicitly.
+        outside = self.root / "secret.txt"
+        outside.write_bytes(b"12345")
+        v_bad = v2.replace("assets/seed.txt", "../secret.txt")
+        bad_patch = self.root / "escape_embed.diff"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            git(t, "init", "-q")
+            (t / "main.goose").write_text(v1)
+            git(t, "add", ".")
+            git(t, "commit", "-q", "-m", "v1")
+            (t / "main.goose").write_text(v_bad)
+            bad_patch.write_text(git(t, "diff").stdout)
+
+        bad_res = run_vg(
+            str(entry), "--patch", str(bad_patch), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((bad_res.returncode, bad_res.stdout), (2, ""))
+        self.assertIn("escapes project root", bad_res.stderr)
+
+    def test_compare_git_preserves_safe_symlinks_and_rejects_escaping_symlinks(self):
+        # Regression for P2 #5: safe in-tree relative symlinks are preserved in archives
+        # and working trees, while escaping symlinks fail explicitly instead of being skipped.
+        repo = self.root / "sym_repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "vendor").mkdir(parents=True)
+        git(repo, "init", "-q")
+
+        vendor_helper = repo / "vendor/helper.goose"
+        h_v1 = """\
+fn compute(n: i64) -> i64 {
+    var a: i64[>..] = [];
+    a.resize(512, 3);
+    var total = 0;
+    for it in n {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    return total;
+}
+"""
+        h_v2 = h_v1.replace(
+            "for i in 512 { total += a[i]; }",
+            "var acc = 0;\n        for i in 512 { acc += a[i]; }\n        total += acc;",
+        )
+        vendor_helper.write_text(h_v1)
+        os.symlink("../vendor/helper.goose", repo / "src/helper.goose")
+        (repo / "src/main.goose").write_text("import helper;\nfn main() { print(compute(2500)); }\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v1")
+        git(repo, "tag", "v1")
+
+        vendor_helper.write_text(h_v2)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v2")
+        git(repo, "tag", "v2")
+
+        # Both ref-to-ref and working-tree comparisons preserve the safe in-tree symlink.
+        res_ref = run_vg(
+            "src/main.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((res_ref.returncode, res_ref.stderr), (0, ""), res_ref.stderr)
+        self.assertEqual(json.loads(res_ref.stdout)["checks"][0]["identical"], [])
+
+        res_wt = run_vg(
+            "src/main.goose", "--compare-git", "v1",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((res_wt.returncode, res_wt.stderr), (0, ""), res_wt.stderr)
+        self.assertEqual(json.loads(res_wt.stdout)["checks"][0]["identical"], [])
+
+        # An escaping symlink tracked in Git (or working tree) must fail explicitly with exit 2.
+        outside = self.root / "outside_std.goose"
+        outside.write_text("fn compute(n: i64) -> i64 { return 0; }\n")
+        (repo / "src/helper.goose").unlink()
+        os.symlink("../../outside_std.goose", repo / "src/helper.goose")
+
+        bad_wt = run_vg(
+            "src/main.goose", "--compare-git", "v1",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((bad_wt.returncode, bad_wt.stdout), (2, ""))
+        self.assertIn("unsafe symlink", bad_wt.stderr)
+
+        git(repo, "add", "src/helper.goose")
+        git(repo, "commit", "-q", "-m", "escaping")
+        git(repo, "tag", "bad")
+        bad_ref = run_vg(
+            "src/main.goose", "--compare-git", "v1", "--head-ref", "bad",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((bad_ref.returncode, bad_ref.stdout), (2, ""))
+        self.assertIn("unsafe symlink", bad_ref.stderr)
+
+    def test_compare_git_head_ref_without_checked_out_entry(self):
+        # Regression for P2 #6: --compare-git BASE --head-ref HEAD must work even when
+        # the entry file (and its directory) no longer exist in the current checkout.
+        repo = self.root / "removed_entry_repo"
+        (repo / "legacy").mkdir(parents=True)
+        git(repo, "init", "-q")
+        target = repo / "legacy/bench.goose"
+        target.write_text(BENCH_A)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v1")
+        git(repo, "tag", "v1")
+
+        target.write_text(BENCH_B)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v2")
+        git(repo, "tag", "v2")
+
+        git(repo, "rm", "-rq", "legacy")
+        git(repo, "commit", "-q", "-m", "remove legacy")
+        self.assertFalse(target.exists())
+        self.assertFalse((repo / "legacy").exists())
+
+        # From inside the repo, without legacy/bench.goose checked out.
+        res = run_vg(
+            "legacy/bench.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["file"], "legacy/bench.goose")
+        self.assertEqual(rep["checks"][0]["identical"], [])
+
+        # Also from outside the repo using --project-dir.
+        res_ext = run_vg(
+            "legacy/bench.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--project-dir", str(repo),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res_ext.returncode, res_ext.stderr), (0, ""), res_ext.stderr)
+        self.assertEqual(json.loads(res_ext.stdout)["stdout_sha256"], rep["stdout_sha256"])
+
+    def test_lint_mode_uses_constant_argv0(self):
+        # Regression for P2 #7: default lint mode must pass the same constant argv[0]
+        # to original.elf and variant-*.elf (both with and without --args).
+        bench = self.root / "lint_argv0.goose"
+        bench.write_text("""\
+import os;
+
+fn copy_once(data: u8[256], k: i64) -> i64 {
+    var a: u8[..256] = [];
+    for i in data.len {
+        a.push(data[i]);
+    }
+    return (a[k % 256] as i64) + a.len;
+}
+
+fn main() {
+    let argv = args();
+    var data: u8[256] = [42; 256];
+    var total = 0;
+    for it in 2048 {
+        data[it % 256] = (it % 251) as! u8;
+        total += copy_once(data, it);
+    }
+    print(argv[0], argv.len, total);
+}
+""")
+        # Without --args: previously original.elf vs variant-01.elf printed different argv[0]
+        # and failed with exit 2 output mismatch.
+        res_plain = run_vg(
+            bench.name, "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res_plain.returncode, res_plain.stderr), (0, ""), res_plain.stderr)
+        rep_plain = json.loads(res_plain.stdout)
+        self.assertEqual(rep_plain["mode"], "lint")
+        self.assertEqual(len(rep_plain["edits"]), 1)
+
+        # With --args: argv[0] stays identical and guest args are forwarded after --.
+        res_args = run_vg(
+            bench.name, "--args", "--tag hello", "--profiles", "-O2",
+            "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res_args.returncode, res_args.stderr), (0, ""), res_args.stderr)
+        rep_args = json.loads(res_args.stdout)
+        self.assertEqual(rep_args["args"], ["--tag", "hello"])
+        self.assertNotEqual(rep_args["stdout_sha256"], rep_plain["stdout_sha256"])
 
 
 if __name__ == "__main__":
