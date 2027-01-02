@@ -10,6 +10,7 @@ bin/goose-tools fmt src             # rewrite files in the project layout
 bin/goose-tools fmt --check src     # list files that need formatting
 bin/goose-tools fmt --diff src      # preview the formatting patch
 bin/goose-tools lint src/main.goose # check a program and its imports
+bin/goose-tools regions app.goose   # profile & tune Wasm data regions (executes app.goose)
 bin/goose-tools lsp                 # for an editor to start
 ```
 
@@ -175,6 +176,35 @@ pre-sizing a conversion loop can add an initialization pass even on large inputs
 carries edits or affects the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from
 the compiler diagnostics. Editor formatting, including on save, uses the [same layout](STYLE.md) as `fmt`.
+
+## Region profiler & tuner
+
+For a trusted Goose program, profile and tune Wasm data regions and sparse stacks with:
+
+```sh
+bin/goose-tools regions [--input FILE]... [--args "..."] [--opt -O0|-O2] [--headroom PCT] \
+    [--compare-modes] [--write-profile FILE] [--json] TRUSTED.goose
+```
+
+This separate command compiles and **executes** the trusted program using the cached `goosew` and
+`wtime-aot` toolchain (never downloading during execution). Ordinary `lint` never executes code.
+
+- **Static region map:** Reads `goose.region_table` / `goose.region_meta` and `--dump-ir` to list
+  every persistent global region and scoped stack-region slot with its Goose symbol, type and
+  source location.
+- **Dynamic high-water measurement:** Runs the workload (aggregating the per-region maximum across
+  repeated `--input FILE` cases and `--args "..."`), captures exact peak bytes vs reserved capacity,
+  and flags unused, underutilized/oversized, near-exhaustion and overflowed regions.
+- **Profile & reserve recommendations:** Computes tuned `--wasm-region-profile` weights (and
+  `--wasm-max-pages` when default 16 MiB is insufficient) plus `--wasm-stack-reserve` for sparse
+  stacks with configurable `--headroom PCT` (default 25%), writes the profile via
+  `--write-profile FILE`, and validates that both tuned builds compile and produce identical output.
+- **Mode comparison (`--compare-modes`):** Compares Wasm size, ELF size, memory bank count, peak
+  RSS and wall/CPU time across `--wasm-fixed-regions`, tuned
+  `--wasm-fixed-regions --wasm-region-profile ...`, `--wasm-sparse-stacks` and
+  `--wasm-multi-memory`, checking identical program output across modes.
+- **Structured output (`--json`):** Emits the full static map, high-water measurements,
+  recommendations and mode comparison as JSON.
 
 ## Language server
 
@@ -431,6 +461,7 @@ python3 tests/test_lsp.py
 python3 tests/test_lint.py
 python3 tests/test_performance.py
 python3 tests/test_costs.py
+python3 tests/test_regions.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.
