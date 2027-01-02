@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import statistics
 import struct
@@ -22,6 +21,7 @@ import tempfile
 import time
 
 SCHEMA_VERSION = "goose-compile-profile/v1"
+STRUCTURAL_VERSION = 2
 DEFAULT_EXPANSION_LIMIT = 100_000
 MASK64 = 0xFFFFFFFFFFFFFFFF
 
@@ -46,6 +46,22 @@ N_DEFER = 59
 N_CONST_IF = 60
 N_CONST_ASSERT = 61
 N_YIELD = 62
+
+# Node flags (additional syntactic/semantic flags for structural body digests)
+F_VAR = 1
+F_CONST = 2
+F_UNSIGNED = 512
+F_INCLUSIVE = 1024
+F_REUSABLE = 131072
+F_REUSABLE_SLICES = 262144
+F_FROM_END = 536870912
+F_TO_END = 1073741824
+
+# Node kinds (additional)
+N_TYPE_ARRAY = 39
+N_TYPE_FN = 41
+N_TYPE_PARAM = 42
+N_RANGE = 46
 
 # Node flags from src/frontend/model.goose
 F_EXPORT = 4
@@ -598,8 +614,19 @@ def _skip_limits(buf, pos):
     return pos
 
 
+_WASM_VALTYPES = {
+    0x7F: "i32",
+    0x7E: "i64",
+    0x7D: "f32",
+    0x7C: "f64",
+    0x7B: "v128",
+    0x70: "funcref",
+    0x6F: "externref",
+}
+
+
 def parse_wasm_function_sizes(wasm_path):
-    """Decode code section body sizes and custom name section function names."""
+    """Decode Wasm type/function/code sections and custom name section function names."""
     try:
         data = Path(wasm_path).read_bytes()
     except OSError:
@@ -608,6 +635,8 @@ def parse_wasm_function_sizes(wasm_path):
         return None
     pos = 8
     imported_funcs = 0
+    wasm_types = []
+    func_type_indices = []
     code_sizes = []
     func_names = {}
     section_bytes = {}
@@ -620,7 +649,22 @@ def parse_wasm_function_sizes(wasm_path):
             if end > len(data):
                 break
             section_bytes[sec_id] = section_bytes.get(sec_id, 0) + sec_len
-            if sec_id == 2:  # Import section
+            if sec_id == 1:  # Type section
+                cnt, p = _read_uleb(data, pos)
+                for _ in range(cnt):
+                    form = data[p]
+                    p += 1
+                    if form != 0x60:
+                        wasm_types.append(None)
+                        break
+                    pc, p = _read_uleb(data, p)
+                    params = tuple(_WASM_VALTYPES.get(data[p + i], f"0x{data[p + i]:02x}") for i in range(pc))
+                    p += pc
+                    rc, p = _read_uleb(data, p)
+                    results = tuple(_WASM_VALTYPES.get(data[p + i], f"0x{data[p + i]:02x}") for i in range(rc))
+                    p += rc
+                    wasm_types.append((params, results))
+            elif sec_id == 2:  # Import section
                 cnt, p = _read_uleb(data, pos)
                 for _ in range(cnt):
                     mlen, p = _read_uleb(data, p)
@@ -644,6 +688,11 @@ def parse_wasm_function_sizes(wasm_path):
                         _, p = _read_uleb(data, p)
                     else:
                         break
+            elif sec_id == 3:  # Function section (type index per defined function)
+                cnt, p = _read_uleb(data, pos)
+                for _ in range(cnt):
+                    tidx, p = _read_uleb(data, p)
+                    func_type_indices.append(tidx)
             elif sec_id == 10:  # Code section
                 cnt, p = _read_uleb(data, pos)
                 for _ in range(cnt):
@@ -674,12 +723,20 @@ def parse_wasm_function_sizes(wasm_path):
 
     functions = []
     by_name = {}
+    by_name_entries = {}
     for i, sz in enumerate(code_sizes):
         fidx = imported_funcs + i
         name = func_names.get(fidx, "")
-        functions.append({"wasm_index": fidx, "name": name, "wasm_bytes": sz})
+        wsig = None
+        if i < len(func_type_indices):
+            ti = func_type_indices[i]
+            if 0 <= ti < len(wasm_types):
+                wsig = wasm_types[ti]
+        rec = {"wasm_index": fidx, "name": name, "wasm_bytes": sz, "wasm_sig": wsig}
+        functions.append(rec)
         if name:
             by_name.setdefault(name, []).append(sz)
+            by_name_entries.setdefault(name, []).append(rec)
 
     return {
         "module_bytes": len(data),
@@ -689,6 +746,7 @@ def parse_wasm_function_sizes(wasm_path):
         "named_defined_functions": sum(1 for f in functions if f["name"]),
         "functions": functions,
         "by_name": by_name,
+        "by_name_entries": by_name_entries,
     }
 
 
@@ -1145,6 +1203,75 @@ def _tarjan_sccs(adj):
     return sccs
 
 
+def _clone_subtree_size(nodes, root_id):
+    """Iteratively count exact AST nodes visited by checker.goose's check_clone(root_id)."""
+    nlen = len(nodes)
+    if root_id < 0 or root_id >= nlen:
+        return 0
+    seen = set()
+    stack = [(root_id, False)]
+    while stack:
+        nid, follow_next = stack.pop()
+        if nid < 0 or nid >= nlen or nid in seen:
+            continue
+        seen.add(nid)
+        n = nodes[nid]
+        kind = n["kind"]
+        if follow_next and n["next"] >= 0:
+            stack.append((n["next"], True))
+        if n["first"] >= 0:
+            stack.append((n["first"], True))
+        if n["left"] >= 0:
+            stack.append((n["left"], kind in (N_FUNCTION, N_FUNCTION_VALUE, N_TYPE_FN, N_CONST_FOR)))
+        if n["right"] >= 0:
+            stack.append((n["right"], False))
+        if n["third"] >= 0:
+            stack.append((n["third"], kind in (N_FUNCTION, N_STRUCT, N_ENUM)))
+    return len(seen)
+
+
+def _wasm_valtype_for_type(types, tid, pointer_bytes):
+    if tid < 0 or tid >= len(types):
+        return None
+    t = types[tid]
+    kind = t["kind"]
+    if kind == TY_BOOL:
+        return "i32"
+    if kind == TY_INT:
+        return "i64" if t["size"] == 8 else "i32"
+    if kind == TY_FLOAT:
+        return "f64" if t["size"] == 8 else "f32"
+    if kind == TY_REF:
+        return "i64" if pointer_bytes == 8 else "i32"
+    if kind == TY_SLICE:
+        return "i64" if pointer_bytes == 4 else None
+    return None
+
+
+def _expected_wasm_sig(types, nodes, fn_ty, pointer_bytes):
+    """Return exact Wasm (params, results) tuple when ABI lowering is unambiguous, else None."""
+    if fn_ty < 0 or fn_ty >= len(types) or types[fn_ty]["kind"] != TY_FN:
+        return None
+    ft = types[fn_ty]
+    params = []
+    at = ft["first"]
+    while 0 <= at < len(nodes):
+        vt = _wasm_valtype_for_type(types, nodes[at]["type_id"], pointer_bytes)
+        if vt is None:
+            return None
+        params.append(vt)
+        at = nodes[at]["next"]
+    ret_tid = ft["element"]
+    if ret_tid < 0 or (ret_tid < len(types) and types[ret_tid]["kind"] == TY_VOID):
+        results = ()
+    else:
+        rt = _wasm_valtype_for_type(types, ret_tid, pointer_bytes)
+        if rt is None:
+            return None
+        results = (rt,)
+    return (tuple(params), results)
+
+
 def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expansion_limit, top_n):
     """Analyze --dump-ir + --wasm-stats + parsed Wasm binary for complexity signals."""
     sources = ir_data.get("sources", [])
@@ -1152,6 +1279,7 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
     nodes = ir_data.get("nodes", [])
     types = ir_data.get("types", [])
     symbols = ir_data.get("symbols", [])
+    pointer_bytes = int(ir_data.get("pointer_bytes", 4) or 4)
 
     nlen = len(nodes)
     tlen = len(tokens)
@@ -1167,11 +1295,11 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
         if stats_data.get("implementation") == "goose":
             emitted_by_id[entry.get("id", -1)] = entry
 
-    # Prepare Wasm function size lookup by name (consuming duplicates in order)
-    wasm_name_sizes = {}
+    # Prepare Wasm function entries lookup by name (preserving signature metadata)
+    wasm_name_entries = {}
     if wasm_info:
-        for nm, sz_list in wasm_info.get("by_name", {}).items():
-            wasm_name_sizes[nm] = list(sz_list)
+        for nm, ent_list in wasm_info.get("by_name_entries", {}).items():
+            wasm_name_entries[nm] = list(ent_list)
 
     # Map source path -> canonical index
     src_is_std = [_is_stdlib_path(s, stdlib_dir) for s in sources]
@@ -1291,50 +1419,55 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
             elif nxt["kind"] == T_IDENT and nxt["text"] == "assert":
                 const_assert_sites.add(key)
 
-    # Compute expanded const_for AST node pressure matching goosew's expansion_limit budget:
-    # exclude the replacement wrapper block(s) itself (created outside c.expanding = true),
-    # including for nested const-for expansions, while traversing all generated descendants.
-    expanded_root_ids = {rid for rid, _, _ in expanded_const_for_roots}
-    expanded_visited = set()
-    traversed_roots = set()
-    const_for_expansions = []
+    # Compute expanded const_for AST node pressure matching goosew's check_clone budget
+    # (including intermediate nested const-for clones charged during outer iterations).
+    tmpl_block_by_tok = {}
+    for n in nodes:
+        if n["kind"] == N_BLOCK and (n["flags"] & F_CHECKED) == 0 and n["token"] >= 0:
+            if n["token"] not in tmpl_block_by_tok:
+                tmpl_block_by_tok[n["token"]] = n["id"]
+    tmpl_size_cache = {}
+    site_totals = {}
+    expanded_const_for_nodes = 0
     for root_id, src_idx, line in expanded_const_for_roots:
-        if root_id in traversed_roots:
+        first_child = nodes[root_id]["first"]
+        iters = 0
+        cur = first_child
+        while 0 <= cur < nlen:
+            iters += 1
+            cur = nodes[cur]["next"]
+        if iters == 0:
             continue
-        walk_seen = {root_id}
-        stack = []
-        rnode = nodes[root_id]
-        for field in ("first", "left", "right", "third"):
-            cid = rnode[field]
-            if 0 <= cid < nlen and cid not in walk_seen:
-                walk_seen.add(cid)
-                stack.append(cid)
-        while stack:
-            cid = stack.pop()
-            if cid in expanded_root_ids:
-                traversed_roots.add(cid)
-            cn = nodes[cid]
-            nxt = cn["next"]
-            if 0 <= nxt < nlen and nxt not in walk_seen:
-                walk_seen.add(nxt)
-                stack.append(nxt)
-            for field in ("first", "left", "right", "third"):
-                sub = cn[field]
-                if 0 <= sub < nlen and sub not in walk_seen:
-                    walk_seen.add(sub)
-                    stack.append(sub)
-        traversed_roots.add(root_id)
-        generated_nodes = walk_seen - expanded_root_ids
-        new_nodes = len(generated_nodes - expanded_visited)
-        expanded_visited.update(generated_nodes)
-        const_for_expansions.append({
-            "node_id": root_id,
-            "source": src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>",
-            "line": line,
-            "expanded_nodes": new_nodes,
-        })
-    const_for_expansions.sort(key=lambda x: (-x["expanded_nodes"], x["source"], x["line"]))
-    expanded_const_for_nodes = len(expanded_visited)
+        body_tok = nodes[first_child]["token"]
+        tmpl_id = tmpl_block_by_tok.get(body_tok, -1)
+        if tmpl_id >= 0:
+            if tmpl_id not in tmpl_size_cache:
+                tmpl_size_cache[tmpl_id] = _clone_subtree_size(nodes, tmpl_id)
+            charged = iters * tmpl_size_cache[tmpl_id]
+        else:
+            charged = 0
+            cur = first_child
+            while 0 <= cur < nlen:
+                charged += _clone_subtree_size(nodes, cur)
+                cur = nodes[cur]["next"]
+        expanded_const_for_nodes += charged
+        disp_src = src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>"
+        skey = (disp_src, line)
+        rec = site_totals.get(skey)
+        if rec is None:
+            rec = {
+                "node_id": root_id,
+                "source": disp_src,
+                "line": line,
+                "expanded_nodes": 0,
+                "expansions": 0,
+                "iterations": 0,
+            }
+            site_totals[skey] = rec
+        rec["expanded_nodes"] += charged
+        rec["expansions"] += 1
+        rec["iterations"] += iters
+    const_for_expansions = sorted(site_totals.values(), key=lambda x: (-x["expanded_nodes"], x["source"], x["line"]))
 
     # Precompute type lifetime properties
     ty_is_ref, ty_holds_ref, ty_has_root, ty_has_gs = _type_lifetime_properties(types, nodes)
@@ -1417,11 +1550,19 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
             if 0 <= ret_tid < len(types):
                 returns_ref = ty_is_ref[ret_tid] or ty_holds_ref[ret_tid]
 
-        # Match Wasm size if emitted
+        # Match Wasm size if emitted (when stats.json gave exact classic node IDs)
         is_emitted = nid in emitted_by_id
+        exp_wsig = _expected_wasm_sig(types, nodes, fn_ty, pointer_bytes)
         wasm_bytes = None
-        if is_emitted and name in wasm_name_sizes and wasm_name_sizes[name]:
-            wasm_bytes = wasm_name_sizes[name].pop(0)
+        if is_emitted and name in wasm_name_entries and wasm_name_entries[name]:
+            entries = wasm_name_entries[name]
+            pick_idx = 0
+            if exp_wsig is not None and len(entries) > 1:
+                for ei, went in enumerate(entries):
+                    if went.get("wasm_sig") == exp_wsig:
+                        pick_idx = ei
+                        break
+            wasm_bytes = entries.pop(pick_idx)["wasm_bytes"]
             if 0 <= src_idx < slen:
                 file_stats[src_idx]["wasm_bytes"] += wasm_bytes
 
@@ -1455,6 +1596,7 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
             "defer_count": defers,
             "call_count": len(called_syms),
             "_called_syms": called_syms,
+            "_expected_wasm_sig": exp_wsig,
         }
         fn_by_node[nid] = rec
         fn_records.append(rec)
@@ -1466,26 +1608,70 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
                 checked_checkfree_functions.append(cf_entry)
 
     # Recover Wasm function sizes & emitted counts when stats.json omits function_names
-    # (classic whole-build cache hits) or when running gosling (where IDs are not AST node IDs).
+    # (classic whole-build cache hits) or when running gosling. Disambiguate overloads
+    # strictly by unique Wasm signature; leave ambiguous same-name/same-signature overloads
+    # explicitly unattributed rather than guessing a body for the wrong overload/file.
     has_stats_fn_names = bool(stats_data.get("function_names"))
+    unattributed_wasm_functions = []
     if wasm_info and (not has_stats_fn_names or stats_data.get("implementation") != "goose"):
-        # Prefer reachable checked non-template functions first (matches emission order).
-        candidates = [
-            rec for rec in fn_records
-            if rec["is_checked"] and not rec["is_generic_template"] and rec["wasm_bytes"] is None
-        ]
-        candidates.sort(key=lambda r: (0 if r["is_reachable"] else 1, r["node_id"]))
-        for rec in candidates:
-            nm = rec["name"]
-            if nm in wasm_name_sizes and wasm_name_sizes[nm]:
-                sz = wasm_name_sizes[nm].pop(0)
-                rec["wasm_bytes"] = sz
-                rec["is_emitted"] = True
-                sidx = src_path_to_idx.get(rec["source_path"])
-                if sidx is not None:
-                    file_stats[sidx]["wasm_bytes"] += sz
-                    if not has_stats_fn_names:
-                        file_stats[sidx]["emitted_functions"] += 1
+        cand_by_name = {}
+        for rec in fn_records:
+            if rec["is_checked"] and not rec["is_generic_template"] and rec["wasm_bytes"] is None:
+                cand_by_name.setdefault(rec["name"], []).append(rec)
+        # Prefer reachable candidates when any exist for a name (unreachable fns are not emitted)
+        for nm, lst in list(cand_by_name.items()):
+            reach = [r for r in lst if r["is_reachable"]]
+            if reach:
+                cand_by_name[nm] = reach
+
+        def assign_wasm(rec, sz):
+            rec["wasm_bytes"] = sz
+            rec["is_emitted"] = True
+            sidx = src_path_to_idx.get(rec["source_path"])
+            if sidx is not None:
+                file_stats[sidx]["wasm_bytes"] += sz
+                if not has_stats_fn_names:
+                    file_stats[sidx]["emitted_functions"] += 1
+
+        for nm, w_entries in wasm_name_entries.items():
+            if not w_entries:
+                continue
+            ir_cands = cand_by_name.get(nm, [])
+            if not ir_cands:
+                continue
+            if len(ir_cands) == 1 and len(w_entries) == 1:
+                assign_wasm(ir_cands[0], w_entries[0]["wasm_bytes"])
+                continue
+            # Multiple IR candidates or multiple Wasm bodies: disambiguate strictly via Wasm signature.
+            ir_by_sig = {}
+            unknown_sig_count = 0
+            for r in ir_cands:
+                esig = r.get("_expected_wasm_sig")
+                if esig is None:
+                    unknown_sig_count += 1
+                else:
+                    ir_by_sig.setdefault(esig, []).append(r)
+            w_by_sig = {}
+            for w in w_entries:
+                w_by_sig.setdefault(w.get("wasm_sig"), []).append(w)
+            for w in w_entries:
+                wsig = w.get("wasm_sig")
+                if (
+                    wsig is not None
+                    and unknown_sig_count == 0
+                    and len(ir_by_sig.get(wsig, ())) == 1
+                    and len(w_by_sig.get(wsig, ())) == 1
+                ):
+                    assign_wasm(ir_by_sig[wsig][0], w["wasm_bytes"])
+                else:
+                    unattributed_wasm_functions.append({
+                        "wasm_index": w["wasm_index"],
+                        "name": nm,
+                        "wasm_bytes": w["wasm_bytes"],
+                        "wasm_sig": [list(wsig[0]), list(wsig[1])] if wsig is not None else None,
+                        "candidate_count": len(ir_cands),
+                        "reason": "ambiguous_overload",
+                    })
 
     # Build generic monomorphization fan-out groups (exclude non-generic lazy stdlib clones)
     for rec in fn_records:
@@ -1573,6 +1759,7 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
 
     for rec in fn_records:
         rec.pop("_called_syms", None)
+        rec.pop("_expected_wasm_sig", None)
         if not rec["is_checked"] or rec["is_generic_template"]:
             continue
         in_cycle = rec["node_id"] in cycle_nodes or rec["is_recursive"]
@@ -1632,6 +1819,7 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
         "top_files": top_files,
         "top_functions": top_functions_by_nodes,
         "top_wasm_functions": top_functions_by_wasm,
+        "unattributed_wasm_functions": unattributed_wasm_functions,
         "generics": {
             "template_count": sum(1 for r in fn_records if r["is_generic_template"]),
             "instantiated_origin_count": len(generic_fanout),
@@ -1693,8 +1881,27 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
 # ---------------------------------------------------------------------------
 
 
-# Node kinds whose `integer` field is a semantic value/operator (not a position-dependent token/node ID).
-_SEMANTIC_INT_NODE_KINDS = frozenset((12, 13, 15, 18, 19, 36, 45, 53, 60))
+# Node kinds whose `integer` field is a semantic value/operator/array-kind (not a position-dependent token/node ID).
+# Verified against parse_rebase_node in src/frontend/parser.goose.
+_SEMANTIC_INT_NODE_KINDS = frozenset((
+    N_FIELD,       # 6: bitfield/pad width
+    12,            # N_INTEGER
+    13,            # N_FLOAT
+    15,            # N_BOOL
+    18,            # N_UNARY operator
+    19,            # N_BINARY operator
+    36,            # N_ASSIGN operator
+    N_TYPE_ARRAY,  # 39: array kind (A_FIXED/A_VAR/A_LIMITED/A_GROW/A_GROWSHRINK/A_SLICE)
+    N_TYPE_PARAM,  # 42: extent vs type generic param
+    45,            # N_CAST
+    N_RANGE,       # 46: range operator
+    N_CONST_FOR,   # 53: reflection source kind
+    N_CONST_IF,    # 60: fragment context
+))
+_SEMANTIC_NODE_FLAG_MASK = (
+    F_VAR | F_CONST | F_REFERENCE | F_UNSIGNED | F_INCLUSIVE
+    | F_REUSABLE | F_REUSABLE_SLICES | F_FROM_END | F_TO_END
+)
 
 
 def _subtree_structural_digest(nodes, tokens, root_id):
@@ -1714,10 +1921,11 @@ def _subtree_structural_digest(nodes, tokens, root_id):
         kind = cn["kind"]
         ctok = cn["token"]
         ctext = tokens[ctok]["text"] if 0 <= ctok < tlen else ""
+        sflags = cn["flags"] & _SEMANTIC_NODE_FLAG_MASK
         if kind in _SEMANTIC_INT_NODE_KINDS:
-            hasher.update(f"{kind}:{ctext}:{cn['integer']};".encode("utf-8"))
+            hasher.update(f"{kind}:{ctext}:{cn['integer']}:{sflags};".encode("utf-8"))
         else:
-            hasher.update(f"{kind}:{ctext};".encode("utf-8"))
+            hasher.update(f"{kind}:{ctext}:{sflags};".encode("utf-8"))
         for field in ("third", "right", "left", "first"):
             sub = cn[field]
             if 0 <= sub < nlen and sub not in seen:
@@ -1880,6 +2088,7 @@ def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
                     checked_checkfree.append(fkey)
 
     return {
+        "structural_version": STRUCTURAL_VERSION,
         "file_token_digests": file_token_digests,
         "globals": globals_map,
         "types": types_map,
@@ -1955,12 +2164,27 @@ def diff_ir_structural_summaries(before, after):
             else:
                 unmatched_a.append((ak, af))
         unmatched_b = [item for q in by_sig_b.values() for item in q]
-        if len(unmatched_b) == 1 and len(unmatched_a) == 1:
-            sig_changed_fns.append(unmatched_a[0][0])
+        # Next match remaining overloads by their stable overload key (source::name(param_types))
+        # so editing parameter names, return types, or flags across multiple overloads reports
+        # signature changes rather than spurious removed/added functions.
+        by_key_b = {}
+        for bk, bf in unmatched_b:
+            by_key_b.setdefault(bk, []).append((bk, bf))
+        rem_a = []
+        for ak, af in unmatched_a:
+            q = by_key_b.get(ak)
+            if q:
+                q.pop(0)
+                sig_changed_fns.append(ak)
+            else:
+                rem_a.append((ak, af))
+        rem_b = [item for q in by_key_b.values() for item in q]
+        if len(rem_b) == 1 and len(rem_a) == 1:
+            sig_changed_fns.append(rem_a[0][0])
         else:
-            for bk, _ in unmatched_b:
+            for bk, _ in rem_b:
                 removed_fns.append(bk)
-            for ak, _ in unmatched_a:
+            for ak, _ in rem_a:
                 added_fns.append(ak)
 
     return {
@@ -2104,9 +2328,15 @@ def explain_cache_transition(
                     f"Global variable declaration/type change ({', '.join(ir_diff['changed_globals'][:5])}): alters lifetime island global context (ctx_hex) and invalidates cached islands."
                 )
             if ir_diff.get("changed_global_initializers"):
-                reasons.append(
-                    f"Global initializer change ({', '.join(ir_diff['changed_global_initializers'][:5])}): modifies global initialization AST (invalidates lifetime certificate l_<fp>.life without changing global type layout in ctx_hex)."
-                )
+                g_names = ", ".join(ir_diff["changed_global_initializers"][:5])
+                if life_cache_hit:
+                    reasons.append(
+                        f"Global initializer change ({g_names}): inert initializer edit; semantic lifetime certificate l_<fp>.life was still reused."
+                    )
+                else:
+                    reasons.append(
+                        f"Global initializer change ({g_names}): modifies global initialization AST (invalidated lifetime certificate l_<fp>.life without changing global type layout in ctx_hex)."
+                    )
             if ir_diff["changed_types"]:
                 reasons.append(
                     f"Type/struct/enum/alias change ({', '.join(ir_diff['changed_types'][:5])}): alters type definitions/digests, invalidating lifetime islands referencing those types."
@@ -2211,51 +2441,121 @@ def _diff_deps(before_deps, after_deps, project_root, stdlib_dir):
 # ---------------------------------------------------------------------------
 
 
-_IMPORT_RE = re.compile(r"(?m)^\s*import\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\b(?!\s+from\b)")
-_EMBED_RE = re.compile(r'\bembed_file\s*\(\s*"([^"]+)"\s*\)')
+def _discover_overlay_deps(
+    goosew_bin,
+    entry_path,
+    orig_to_edited,
+    before_deps,
+    *,
+    stdlib,
+    expansion_limit,
+    stdlib_dir,
+):
+    """Discover all real project dependencies of an edited version using a temporary symlink overlay.
 
+    Delegates import and embed_file/embed_shader resolution directly to `goosew --check --wasm-deps`
+    so relative imports (`import .a;`), multi-import lines, local packages, and constant-path
+    `embed_file(CONST)` / `embed_shader(CONST)` are resolved identically to the compiler.
+    """
+    entry_res = entry_path.resolve()
+    edits_norm = {Path(k).resolve(): Path(v).resolve() for k, v in orig_to_edited.items()}
 
-def _strip_line_comments(text):
-    return re.sub(r"//[^\n]*", "", text)
+    anchor_paths = {entry_res} | set(edits_norm.keys())
+    for d in before_deps:
+        p = d.get("path", "")
+        if p:
+            rp = Path(p).resolve()
+            if not _is_stdlib_path(str(rp), stdlib_dir) and rp.is_file():
+                anchor_paths.add(rp)
 
+    base_dir = Path(os.path.commonpath([str(p.parent) for p in anchor_paths])).resolve()
+    sys_roots = {Path("/"), Path("/tmp"), Path(tempfile.gettempdir()).resolve()}
 
-def _discover_local_refs(source_text, file_dir, entry_dir, stdlib_dir, seen=None):
-    """Transitively find local .goose, .build, and relative embed_file paths referenced by source_text."""
-    if seen is None:
-        seen = set()
-    found = set()
-    cleaned = _strip_line_comments(source_text)
-
-    # 1. Local relative embed_file("...") assets
-    for m in _EMBED_RE.finditer(cleaned):
-        raw_rel = m.group(1)
-        if not raw_rel or os.path.isabs(raw_rel):
-            continue
-        for base in (file_dir, entry_dir):
-            cand = (base / raw_rel).resolve()
-            if cand.is_file() and not _is_stdlib_path(str(cand), stdlib_dir):
-                found.add(cand)
+    expand_dirs = {base_dir}
+    for p in ({entry_res} | set(edits_norm.keys())):
+        cur = p.parent
+        while True:
+            expand_dirs.add(cur)
+            if cur == base_dir or cur == cur.parent:
                 break
+            cur = cur.parent
 
-    # 2. Local `import foo.bar;` modules (and companion .build files)
-    for m in _IMPORT_RE.finditer(cleaned):
-        mod_rel = Path(*m.group(1).split(".")).with_suffix(".goose")
-        for base in (entry_dir, file_dir):
-            cand = (base / mod_rel).resolve()
-            if cand.is_file() and not _is_stdlib_path(str(cand), stdlib_dir):
-                found.add(cand)
-                bf = cand.with_suffix(".build")
-                if bf.is_file():
-                    found.add(bf.resolve())
-                if cand not in seen:
-                    seen.add(cand)
-                    try:
-                        sub_text = cand.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        sub_text = ""
-                    found.update(_discover_local_refs(sub_text, cand.parent, entry_dir, stdlib_dir, seen))
-                break
-    return found
+    # Ancestor directories needed when base_dir is a shared system directory like /tmp
+    needed_children = {}
+    for p in anchor_paths:
+        cur = p
+        while cur != base_dir and cur != cur.parent:
+            needed_children.setdefault(cur.parent, set()).add(cur)
+            cur = cur.parent
+
+    with tempfile.TemporaryDirectory(prefix="goose-profile-overlay-") as otd:
+        overlay_tmp = Path(otd).resolve()
+        overlay_root = overlay_tmp / "proj"
+        overlay_root.mkdir()
+
+        for d in sorted(expand_dirs, key=lambda x: len(x.parts)):
+            rel_d = d.relative_to(base_dir)
+            ov_d = overlay_root / rel_d
+            ov_d.mkdir(parents=True, exist_ok=True)
+            restricted = d in sys_roots
+            allowed_here = needed_children.get(d, set())
+            if d.is_dir():
+                for child in d.iterdir():
+                    child_res = child.resolve()
+                    if child_res == overlay_tmp or child_res == overlay_root:
+                        continue
+                    if restricted and child_res not in allowed_here and child_res not in expand_dirs and child_res not in edits_norm:
+                        continue
+                    dst = ov_d / child.name
+                    if child_res in edits_norm:
+                        shutil.copy2(edits_norm[child_res], dst)
+                    elif child.is_dir() and child_res in expand_dirs:
+                        dst.mkdir(exist_ok=True)
+                    else:
+                        try:
+                            os.symlink(child, dst)
+                        except FileExistsError:
+                            pass
+            # Also materialize edited targets that do not yet exist in the real tree (e.g. new .build)
+            for orig_p, edited_p in edits_norm.items():
+                if orig_p.parent == d:
+                    dst = ov_d / orig_p.name
+                    if not dst.exists() and not dst.is_symlink():
+                        shutil.copy2(edited_p, dst)
+
+        overlay_entry = overlay_root / entry_res.relative_to(base_dir)
+        overlay_deps = run_goosew_deps(
+            goosew_bin, overlay_entry, overlay_tmp / "overlay_deps.json",
+            stdlib=stdlib, expansion_limit=expansion_limit,
+        )
+
+        discovered_real_files = set()
+        consumed_targets = set()
+        for d in overlay_deps:
+            p_str = d.get("path", "")
+            if not p_str:
+                continue
+            p_obj = Path(p_str)
+            try:
+                rel = p_obj.relative_to(overlay_root)
+                mapped_real = (base_dir / rel).resolve()
+            except ValueError:
+                mapped_real = p_obj.resolve()
+
+            if mapped_real in edits_norm:
+                consumed_targets.add(mapped_real)
+                continue
+            real_resolved = p_obj.resolve()
+            if real_resolved.is_file() and not _is_stdlib_path(str(real_resolved), stdlib_dir):
+                try:
+                    real_resolved.relative_to(overlay_root)
+                except ValueError:
+                    discovered_real_files.add(real_resolved)
+                    if real_resolved.suffix == ".goose":
+                        bf = real_resolved.with_suffix(".build")
+                        if bf.is_file():
+                            discovered_real_files.add(bf.resolve())
+        return discovered_real_files, consumed_targets
 
 
 def _stage_project_copy(entry_path, deps, extra_paths, scratch_proj, stdlib_dir, *, extra_stage_files=()):
@@ -2378,7 +2678,7 @@ def run_compare_edits(
     stdlib,
     expansion_limit,
     stdlib_dir,
-    extra_stage_files=(),
+    extra_stage_files=None,
 ):
     """Run cold -> warm -> edited incremental rebuild in a scratch copy and attribute invalidation."""
     with tempfile.TemporaryDirectory(prefix="goose-profile-edit-") as td:
@@ -2389,19 +2689,17 @@ def run_compare_edits(
         cache_dir.mkdir()
         out_wasm = tmp / "out.wasm"
 
-        # Discover local imports / embed_file assets introduced by the edited versions
-        # so the scratch tree contains the union of dependencies from BOTH before & after.
-        discovered_after = set(extra_stage_files)
-        seen_scan = set()
-        for orig, edited in edit_pairs:
-            if orig.suffix == ".goose" or edited.suffix == ".goose":
-                try:
-                    ed_text = edited.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    ed_text = ""
-                discovered_after.update(
-                    _discover_local_refs(ed_text, orig.parent, entry_path.parent, stdlib_dir, seen_scan)
-                )
+        # Discover all real project dependencies of the edited version via compiler overlay
+        # when not already precomputed by the caller, so scratch_proj holds the union of
+        # dependencies from BOTH before & after versions.
+        if extra_stage_files is None:
+            ov_files, _ = _discover_overlay_deps(
+                goosew_bin, entry_path, dict(edit_pairs), deps,
+                stdlib=stdlib, expansion_limit=expansion_limit, stdlib_dir=stdlib_dir,
+            )
+            discovered_after = set(ov_files)
+        else:
+            discovered_after = set(extra_stage_files)
 
         orig_paths = [orig for orig, _ in edit_pairs]
         common_root, scratch_entry = _stage_project_copy(
@@ -2984,24 +3282,19 @@ def main(argv=None):
         )
 
         # Validate --compare-edit targets belong to tracked deps (or companion .build,
-        # or local deps introduced by another edited file in the same invocation).
+        # or dependencies introduced by the edited versions via compiler-assisted overlay).
+        edit_extra_stage_files = set()
         if edit_pairs:
             tracked_resolved = {entry_path}
             for d in deps:
                 if d.get("path"):
                     tracked_resolved.add(Path(d["path"]).resolve())
-            introduced_refs = set()
-            seen_scan = set()
-            for orig, edited in edit_pairs:
-                if orig.suffix == ".goose" or edited.suffix == ".goose":
-                    try:
-                        ed_text = edited.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        ed_text = ""
-                    introduced_refs.update(
-                        _discover_local_refs(ed_text, orig.parent, entry_path.parent, stdlib_dir, seen_scan)
-                    )
-            allowed_targets = tracked_resolved | introduced_refs
+            ov_files, ov_consumed_targets = _discover_overlay_deps(
+                goosew_bin, entry_path, dict(edit_pairs), deps,
+                stdlib=args.stdlib, expansion_limit=args.expansion_node_limit, stdlib_dir=stdlib_dir,
+            )
+            edit_extra_stage_files = ov_files
+            allowed_targets = tracked_resolved | ov_files | ov_consumed_targets
             for orig, _ in edit_pairs:
                 if orig not in allowed_targets:
                     is_companion_build = (
@@ -3153,18 +3446,19 @@ def main(argv=None):
                 opt=args.opt, compiler=args.compiler, check_only=args.check_only,
                 stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
                 stdlib_dir=stdlib_dir,
+                extra_stage_files=edit_extra_stage_files,
             )
         elif snapshot_goose is not None:
             # Stage union of dependencies from BOTH snapshot_goose (before) and entry_path (after)
+            # using compiler-assisted overlay discovery on snapshot_goose.
+            before_extra, _ = _discover_overlay_deps(
+                goosew_bin, entry_path, {entry_path: snapshot_goose}, deps,
+                stdlib=args.stdlib, expansion_limit=args.expansion_node_limit, stdlib_dir=stdlib_dir,
+            )
             with tempfile.TemporaryDirectory(prefix="goose-profile-snap-") as snap_td:
                 snap_tmp = Path(snap_td)
                 cur_copy = snap_tmp / entry_path.name
                 shutil.copy2(entry_path, cur_copy)
-                try:
-                    before_text = snapshot_goose.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    before_text = ""
-                before_extra = _discover_local_refs(before_text, entry_path.parent, entry_path.parent, stdlib_dir)
                 proj_tmp = snap_tmp / "base_proj"
                 proj_tmp.mkdir()
                 _, staged_entry = _stage_project_copy(
@@ -3188,9 +3482,15 @@ def main(argv=None):
             prev_summary = snapshot_json.get("summary", {})
             prev_timings = snapshot_json.get("timings", {})
             prev_struct = snapshot_json.get("ir_structural")
-            ir_diff = diff_ir_structural_summaries(prev_struct, ir_structural) if prev_struct else None
+            prev_sver = prev_struct.get("structural_version") if isinstance(prev_struct, dict) else None
+            structural_compatible = prev_sver == STRUCTURAL_VERSION
+            ir_diff = diff_ir_structural_summaries(prev_struct, ir_structural) if structural_compatible else None
             reasons = []
-            if ir_diff:
+            if not structural_compatible:
+                reasons.append(
+                    f"Skipped structural IR diff: snapshot structural_version={prev_sver!r} is incompatible with current structural_version={STRUCTURAL_VERSION}; regenerate the snapshot with this version of compile-profile."
+                )
+            elif ir_diff:
                 if ir_diff["tokens_identical_all_files"]:
                     reasons.append("No token changes in user source files since snapshot (comment/whitespace-only or unchanged).")
                 if ir_diff["changed_globals"]:
@@ -3209,6 +3509,9 @@ def main(argv=None):
             cur_total_ms = timings["total"]["median_ms"]
             snapshot_report = {
                 "snapshot_file": str(Path(args.snapshot_before).resolve()),
+                "structural_compatible": structural_compatible,
+                "snapshot_structural_version": prev_sver,
+                "current_structural_version": STRUCTURAL_VERSION,
                 "total_ms_delta": round(cur_total_ms - prev_total_ms, 3),
                 "totals_delta": {
                     "nodes": int(primary_stats.get("nodes", 0) or 0) - int(prev_summary.get("nodes", 0) or 0),
@@ -3280,6 +3583,7 @@ def main(argv=None):
                 "imported_functions": wasm_info["imported_functions"],
                 "defined_functions": wasm_info["defined_functions"],
                 "named_defined_functions": wasm_info["named_defined_functions"],
+                "unattributed_functions": len(ir_analysis.get("unattributed_wasm_functions", [])),
             } if wasm_info else None,
             "deps": deps_summary,
             "ir": ir_analysis,

@@ -586,7 +586,7 @@ fn main() {
         self.assertIn("main.goose::Alias", ec3["ir_diff"]["changed_types"])
         self.assertTrue(any("alias" in r.lower() for r in ec3["explanation"]["reasons"]))
 
-        # Item 9: Global initializer change `var g_val: i64 = 10;` -> `var g_val: i64 = 11;`
+        # Item 9 + Review #2: Global initializer change `var g_val: i64 = 10;` -> `var g_val: i64 = 11;`
         init_mod = self.write("struct_diff/init_mod.goose", base_src.replace(
             "var g_val: i64 = 10;", "var g_val: i64 = 11;"
         ))
@@ -596,9 +596,28 @@ fn main() {
         self.assertEqual(ec4["ir_diff"]["changed_globals"], [])
         self.assertEqual(ec4["ir_diff"]["changed_global_initializers"], ["main.goose::g_val"])
         self.assertTrue(any("global initializer" in r.lower() for r in ec4["explanation"]["reasons"]))
+        if ec4["incremental_after_edit"]["life_cache_hit"]:
+            # Never claim lifetime certificate invalidation when life_cache_hit is True
+            self.assertFalse(any("invalidated lifetime certificate" in r.lower() for r in ec4["explanation"]["reasons"]))
+            self.assertTrue(any("reused" in r.lower() for r in ec4["explanation"]["reasons"]))
+
+        # Review #7: Rename parameter `x` -> `y` on BOTH overloads simultaneously -> both signature_changed, not added/removed
+        both_ren = self.write("struct_diff/both_ren.goose", base_src.replace(
+            "fn twice(x: i64) -> i64 { return x * 2; }",
+            "fn twice(y: i64) -> i64 { return y * 2; }",
+        ).replace(
+            "fn twice(x: i32) -> i32 { return x * 2; }",
+            "fn twice(y: i32) -> i32 { return y * 2; }",
+        ))
+        c5, o5, e5 = run_profile("--compare-edit", f"{entry}={both_ren}", "--json", entry)
+        self.assertEqual(c5, 0, e5)
+        d5 = json.loads(o5)["edit_comparison"]["ir_diff"]
+        self.assertEqual(d5["signature_changed_functions"], ["main.goose::twice(i32)", "main.goose::twice(i64)"])
+        self.assertEqual(d5["added_functions"], [])
+        self.assertEqual(d5["removed_functions"], [])
 
     def test_const_for_expansion_budget_exact_and_nested(self):
-        # Item 11: exclude replacement wrapper blocks (single and nested) to match goosew's budget
+        # Item 11 + Review #1: match goosew's exact check_clone expansion budget for single, nested, and const-if
         single = self.write("exp/single.goose", """\
 fn unrolled(x: i64) -> i64 {
     var acc = x;
@@ -619,7 +638,8 @@ fn main() { print(unrolled(0)); }
         c_fail, _, _ = run_profile("--expansion-node-limit", "15", "--json", single)
         self.assertEqual(c_fail, 2)
 
-        # Nested const for: both outer and inner wrapper blocks are excluded from generated node count
+        # Nested const for: outer charges 2*11=22 (including inner const_for clones),
+        # inner charges 2*6 + 2*6 = 24 -> exact total = 46 (46 passes, 45 fails in goosew!)
         nested = self.write("exp/nested.goose", """\
 fn nested_cf(x: i64) -> i64 {
     var acc = x;
@@ -632,12 +652,30 @@ fn nested_cf(x: i64) -> i64 {
 }
 fn main() { print(nested_cf(0)); }
 """)
-        cn, on, en = run_profile("--json", nested)
+        cn, on, en = run_profile("--expansion-node-limit", "46", "--json", nested)
         self.assertEqual(cn, 0, en)
         dn = json.loads(on)
-        # 2 outer iter blocks (2) + 4 inner iter blocks * 6 nodes (24) = 26 (excludes 3 wrapper blocks)
-        self.assertEqual(dn["ir"]["const_expansion"]["expanded_const_for_nodes"], 26)
-        self.assertEqual(dn["ir"]["const_expansion"]["expanded_const_for_sites"], 1)
+        self.assertEqual(dn["ir"]["const_expansion"]["expanded_const_for_nodes"], 46)
+        self.assertAlmostEqual(dn["ir"]["const_expansion"]["expansion_pressure_pct"], 100.0, places=2)
+        cn_fail, _, _ = run_profile("--expansion-node-limit", "45", "--json", nested)
+        self.assertEqual(cn_fail, 2)
+
+        # const for containing const if: check_clone clones full template body (3 * 13 = 39 exact)
+        cf_if = self.write("exp/cf_if.goose", """\
+fn f(x: i64) -> i64 {
+    var acc = x;
+    const for <v> in [1, 2, 3] {
+        const if v > 1 { acc += v; } else { acc += 100; }
+    }
+    return acc;
+}
+fn main() { print(f(0)); }
+""")
+        ci_ok, oi_ok, ei_ok = run_profile("--expansion-node-limit", "39", "--json", cf_if)
+        self.assertEqual(ci_ok, 0, ei_ok)
+        self.assertEqual(json.loads(oi_ok)["ir"]["const_expansion"]["expanded_const_for_nodes"], 39)
+        ci_fail, _, _ = run_profile("--expansion-node-limit", "38", "--json", cf_if)
+        self.assertEqual(ci_fail, 2)
 
     def test_corrupted_cache_blob_detected_and_explained(self):
         # Item 12: truncated or SHA-256-mismatched cached b_*.bin blob must be flagged in explanation
@@ -686,6 +724,138 @@ fn main() { print(RAW.len); }
         emb_deps = [d for d in data["deps"] if d["kind"] == "embed_file"]
         self.assertEqual(len(emb_deps), 1)
         self.assertEqual(emb_deps[0]["bytes"], 11)
+
+    def test_compare_edit_overlay_discovers_dotted_multi_import_and_const_embed(self):
+        # Review #4 & #5: compiler-assisted overlay resolves `import .a; import b;` on one line
+        # and `const PATH: const u8[:] = "raw.txt"; embed_file(PATH)` cleanly.
+        self.write("ov_proj/a.goose", "fn from_a() -> i64 { return 10; }\n")
+        self.write("ov_proj/b.goose", "fn from_b() -> i64 { return 20; }\n")
+        self.write("ov_proj/raw.txt", "hello-const-embed\n")
+        entry = self.write("ov_proj/main.goose", "fn main() { print(1); }\n")
+        edited = self.write("ov_edits/main_v2.goose", """\
+import .a; import b;
+const PATH: const u8[:] = "raw.txt";
+const RAW: const u8[:] = embed_file(PATH);
+fn main() { print(from_a() + from_b() + RAW.len); }
+""")
+        code, out, err = run_profile("--compare-edit", f"{entry}={edited}", "--json", entry)
+        self.assertEqual(code, 0, err)
+        ec = json.loads(out)["edit_comparison"]
+        self.assertTrue(ec["warm_noop"]["cache_hit"])
+        self.assertFalse(ec["incremental_after_edit"]["cache_hit"])
+        joined = "\n".join(ec["dep_changes"])
+        self.assertIn("a.goose", joined)
+        self.assertIn("b.goose", joined)
+        self.assertIn("raw.txt", joined)
+
+    def test_array_kind_change_detected_in_body_digest(self):
+        # Review #6: changing `i64[>..]` to `i64[>..<]` must show up in body_only_changed_functions
+        entry = self.write("arr_kind/main.goose", """\
+fn build() -> i64 {
+    var xs: i64[>..] = [];
+    xs.push(1);
+    return xs.len;
+}
+fn main() { print(build()); }
+""")
+        edited = self.write("arr_kind/main_v2.goose", """\
+fn build() -> i64 {
+    var xs: i64[>..<] = [];
+    xs.push(1);
+    return xs.len;
+}
+fn main() { print(build()); }
+""")
+        code, out, err = run_profile("--compare-edit", f"{entry}={edited}", "--json", entry)
+        self.assertEqual(code, 0, err)
+        ir_diff = json.loads(out)["edit_comparison"]["ir_diff"]
+        self.assertEqual(ir_diff["body_only_changed_functions"], ["main.goose::build"])
+
+    def test_snapshot_before_incompatible_structural_version(self):
+        # Review #3: decline structural IR diff when saved JSON snapshot has missing or older structural_version
+        entry = self.write("sver/main.goose", "fn work(x: i64) -> i64 { return x + 1; }\nfn main() { print(work(5)); }\n")
+        c1, o1, e1 = run_profile("--json", entry)
+        self.assertEqual(c1, 0, e1)
+        snap = json.loads(o1)
+        self.assertEqual(snap["ir_structural"]["structural_version"], 2)
+
+        # Compatible version -> structural_compatible == True and ir_diff populated
+        snap_ok = self.write("sver/ok.json", json.dumps(snap))
+        c_ok, o_ok, e_ok = run_profile("--snapshot-before", snap_ok, "--json", entry)
+        self.assertEqual(c_ok, 0, e_ok)
+        sc_ok = json.loads(o_ok)["snapshot_comparison"]
+        self.assertTrue(sc_ok["structural_compatible"])
+        self.assertIsNotNone(sc_ok["ir_diff"])
+
+        # Missing structural_version (v1 format) -> structural_compatible == False and ir_diff is None
+        del snap["ir_structural"]["structural_version"]
+        snap_old = self.write("sver/v1.json", json.dumps(snap))
+        c_old, o_old, e_old = run_profile("--snapshot-before", snap_old, "--json", entry)
+        self.assertEqual(c_old, 0, e_old)
+        sc_old = json.loads(o_old)["snapshot_comparison"]
+        self.assertFalse(sc_old["structural_compatible"])
+        self.assertIsNone(sc_old["ir_diff"])
+        self.assertTrue(any("structural_version" in r for r in sc_old["reasons"]))
+
+    def test_warm_cache_hit_wasm_overload_disambiguation_and_ambiguity(self):
+        # Review #8: disambiguate overloads by Wasm signature on warm cache hits,
+        # and leave ambiguous same-name/same-Wasm-signature overloads explicitly unattributed.
+        # Case A: distinct Wasm signatures `(i64)->i64` (inlined at -O2) vs `(i32)->i32` (recursive, kept at -O2)
+        self.write("ov_wasm/a.goose", """\
+fn calc(x: i64) -> i64 { return x + 1; }
+""")
+        self.write("ov_wasm/b.goose", """\
+recursive fn calc(x: i32) -> i32 {
+    if x <= 0 { return 1; }
+    return x + calc(x - 1);
+}
+""")
+        entry_a = self.write("ov_wasm/main.goose", """\
+import a;
+import b;
+fn main() { print(calc(5 as i64) + (calc(4 as i32) as i64)); }
+""")
+        cache_a = self.root / "ov_wasm_cache_a"
+        c1, _, e1 = run_profile("--opt", "-O2", "--cache-dir", cache_a, "--json", entry_a)
+        self.assertEqual(c1, 0, e1)
+        c2, o2, e2 = run_profile("--opt", "-O2", "--cache-dir", cache_a, "--json", entry_a)
+        self.assertEqual(c2, 0, e2)
+        d2 = json.loads(o2)
+        self.assertTrue(d2["summary"]["cache_hit"])
+        files_a = {f["display_path"]: f for f in d2["ir"]["top_files"]}
+        self.assertEqual(files_a["a.goose"]["wasm_bytes"], 0)
+        self.assertGreater(files_a["b.goose"]["wasm_bytes"], 0)
+        self.assertEqual(d2["ir"]["unattributed_wasm_functions"], [])
+
+        # Case B: same Wasm signature `(i32)->i32` across i32 & u32 overloads, -O2 inlines one -> ambiguous!
+        self.write("ov_amb/a.goose", """\
+fn same_abi(x: u32) -> u32 { return x + 1; }
+""")
+        self.write("ov_amb/b.goose", """\
+recursive fn same_abi(x: i32) -> i32 {
+    if x <= 0 { return 1; }
+    return x + same_abi(x - 1);
+}
+""")
+        entry_b = self.write("ov_amb/main.goose", """\
+import a;
+import b;
+fn main() { print((same_abi(5 as u32) as i64) + (same_abi(4 as i32) as i64)); }
+""")
+        cache_b = self.root / "ov_wasm_cache_b"
+        cb1, _, eb1 = run_profile("--opt", "-O2", "--cache-dir", cache_b, "--json", entry_b)
+        self.assertEqual(cb1, 0, eb1)
+        cb2, ob2, eb2 = run_profile("--opt", "-O2", "--cache-dir", cache_b, "--json", entry_b)
+        self.assertEqual(cb2, 0, eb2)
+        db2 = json.loads(ob2)
+        self.assertTrue(db2["summary"]["cache_hit"])
+        files_b = {f["display_path"]: f for f in db2["ir"]["top_files"]}
+        # Neither a.goose nor b.goose may be silently guessed for the ambiguous overload
+        self.assertEqual(files_b["a.goose"]["wasm_bytes"], 0)
+        self.assertEqual(files_b["b.goose"]["wasm_bytes"], 0)
+        unattr = db2["ir"]["unattributed_wasm_functions"]
+        self.assertTrue(any(u["name"] == "same_abi" and u["reason"] == "ambiguous_overload" for u in unattr))
+        self.assertGreaterEqual(db2["wasm"]["unattributed_functions"], 1)
 
     def test_snapshot_before_json_and_goose(self):
         entry = self.write("snap/main.goose", """\
