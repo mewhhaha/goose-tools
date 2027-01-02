@@ -676,13 +676,53 @@ def read_memarg(buf: bytes | memoryview, pos: int) -> Tuple[int, int, int, int]:
     return align, memidx, offset, pos
 
 
-def format_memarg(align: int, memidx: int, offset: int) -> str:
+def _natural_align_log2(mnemonic: str) -> Optional[int]:
+    """Return log2 of natural byte alignment for a Wasm memory instruction."""
+    if mnemonic in ("v128.load", "v128.store"):
+        return 4
+    if mnemonic.startswith("v128.load"):
+        if "8x8" in mnemonic or "16x4" in mnemonic or "32x2" in mnemonic or "64_" in mnemonic:
+            return 3
+        if "32_" in mnemonic:
+            return 2
+        if "16_" in mnemonic:
+            return 1
+        if "8_" in mnemonic:
+            return 0
+    if mnemonic.startswith("v128.store"):
+        if "64_" in mnemonic:
+            return 3
+        if "32_" in mnemonic:
+            return 2
+        if "16_" in mnemonic:
+            return 1
+        if "8_" in mnemonic:
+            return 0
+    if "load8" in mnemonic or "store8" in mnemonic or "rmw8" in mnemonic:
+        return 0
+    if "load16" in mnemonic or "store16" in mnemonic or "rmw16" in mnemonic:
+        return 1
+    if "load32" in mnemonic or "store32" in mnemonic or "rmw32" in mnemonic or "wait32" in mnemonic or "notify" in mnemonic:
+        return 2
+    if mnemonic.startswith(("i32.", "f32.")):
+        return 2
+    if mnemonic.startswith(("i64.", "f64.")) or "wait64" in mnemonic:
+        return 3
+    return None
+
+
+def format_memarg(
+    align: int,
+    memidx: int,
+    offset: int,
+    natural_align_log2: Optional[int] = None,
+) -> str:
     parts = []
     if memidx != 0:
         parts.append(str(memidx))
     if offset != 0:
         parts.append(f"offset={offset}")
-    if align != 0:
+    if natural_align_log2 is None or align != natural_align_log2:
         parts.append(f"align={1 << align}")
     return " ".join(parts)
 
@@ -1261,7 +1301,7 @@ def decode_instructions(
                 operands = f"(result {' '.join(vts)})"
             elif imm == "memarg":
                 align, memidx, offset, pos = read_memarg(mv, pos)
-                operands = format_memarg(align, memidx, offset)
+                operands = format_memarg(align, memidx, offset, _natural_align_log2(mnemonic))
             elif imm == "i32":
                 val, pos = read_sleb(mv, pos, 32)
                 operands = str(val)
@@ -1309,12 +1349,12 @@ def decode_instructions(
             operands = ""
             if imm == "memarg":
                 align, memidx, offset, pos = read_memarg(mv, pos)
-                operands = format_memarg(align, memidx, offset)
+                operands = format_memarg(align, memidx, offset, _natural_align_log2(mnemonic))
             elif imm == "memarg_lane":
                 align, memidx, offset, pos = read_memarg(mv, pos)
                 lane = mv[pos]
                 pos += 1
-                ma = format_memarg(align, memidx, offset)
+                ma = format_memarg(align, memidx, offset, _natural_align_log2(mnemonic))
                 operands = f"{ma} {lane}".strip()
             elif imm == "v128":
                 if pos + 16 > end:

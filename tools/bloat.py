@@ -271,6 +271,7 @@ def _build_origin_rows(analysis: az.ProgramAnalysis, wasm_only: bool) -> List[Di
                 "file_category": orig_cat,
                 "line": orig_line,
                 "is_generic": is_generic,
+                "functions": 0,
                 "specializations": 0,
                 "instances": [],
                 "const_for_iterations": 0,
@@ -280,7 +281,9 @@ def _build_origin_rows(analysis: az.ProgramAnalysis, wasm_only: bool) -> List[Di
             }
             grouped[key] = row
         row["is_generic"] = row["is_generic"] or is_generic
-        row["specializations"] += 1
+        row["functions"] += 1
+        if is_generic:
+            row["specializations"] += 1
         row["instances"].append(rec.display_name)
         row["const_for_iterations"] += rec.const_for_iterations
         row["inline_call_count"] += len(rec.inline_calls)
@@ -289,8 +292,9 @@ def _build_origin_rows(analysis: az.ProgramAnalysis, wasm_only: bool) -> List[Di
 
     rows = list(grouped.values())
     for r in rows:
-        if r["specializations"] > 1 and r["line"] > 0 and r["origin_name"].strip() != "block":
+        if r["functions"] > 1 and r["line"] > 0 and r["origin_name"].strip() != "block":
             r["is_generic"] = True
+            r["specializations"] = max(r["specializations"], r["functions"])
         r["wasm_pct"] = round(_pct(r["wasm_bytes"], total_w), 2)
         r["x64_pct"] = round(_pct(r["x64_bytes"], total_x), 2)
     if wasm_only:

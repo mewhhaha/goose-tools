@@ -259,7 +259,11 @@ def _render_single_text(
             if rec.x64_bytes > 0
             else (rec.x64_status if rec.x64_status != "none" else "-")
         )
-        x64i_s = str(rec.x64_insns) if rec.x64_insns > 0 else "-"
+        x64i_s = (
+            str(rec.x64_insns)
+            if rec.x64_insns is not None and rec.x64_insns > 0
+            else "-"
+        )
         loc = f"{rec.display_source}:{rec.line}" if rec.line else rec.display_source
         notes = _fn_notes(rec)
         lines.append(
@@ -349,10 +353,24 @@ def _render_single_text(
 # ---------------------------------------------------------------------------
 
 
-def _match_diff_key(rec: az.FunctionRecord, occurrence: int) -> Tuple[str, str, int]:
-    """Stable key for matching functions across two builds."""
-    # Omit line numbers so edits shifting lines still match the same function!
-    return (rec.display_name, rec.file_category, occurrence)
+def _diff_source_key(rec: az.FunctionRecord, entry_norm: str) -> str:
+    """Stable source identity across two files (entry files match each other regardless of path)."""
+    if rec.source and rec.source != "prelude":
+        try:
+            if str(Path(rec.source).resolve()) == entry_norm:
+                return "<entry>"
+        except OSError:
+            pass
+    return rec.display_source
+
+
+def _diff_sig_key(rec: az.FunctionRecord) -> str:
+    """Concrete signature key used to pair same-named overloads independently of declaration order."""
+    if rec.ir_type_sig:
+        return rec.ir_type_sig
+    if rec.wasm_params or rec.wasm_results:
+        return f"({', '.join(rec.wasm_params)}) -> ({', '.join(rec.wasm_results)})"
+    return ""
 
 
 def _pair_functions(
@@ -365,36 +383,86 @@ def _pair_functions(
     b_list = b_emitted + b_inlined
     a_list = a_emitted + a_inlined
 
-    b_map: Dict[Tuple[str, str, int], az.FunctionRecord] = {}
-    b_counts: Dict[Tuple[str, str], int] = {}
-    order: List[Tuple[str, str, int]] = []
-    for rec in b_list:
-        k2 = (rec.display_name, rec.file_category)
-        occ = b_counts.get(k2, 0)
-        b_counts[k2] = occ + 1
-        k3 = _match_diff_key(rec, occ)
-        b_map[k3] = rec
-        order.append(k3)
+    try:
+        b_entry_norm = str(Path(before.entry).resolve())
+    except OSError:
+        b_entry_norm = before.entry
+    try:
+        a_entry_norm = str(Path(after.entry).resolve())
+    except OSError:
+        a_entry_norm = after.entry
 
-    a_map: Dict[Tuple[str, str, int], az.FunctionRecord] = {}
-    a_counts: Dict[Tuple[str, str], int] = {}
+    # Group by (display_name, file_category, source_key) preserving encounter order.
+    b_groups: Dict[Tuple[str, str, str], List[az.FunctionRecord]] = {}
+    a_groups: Dict[Tuple[str, str, str], List[az.FunctionRecord]] = {}
+    group_order: List[Tuple[str, str, str]] = []
+    seen_groups = set()
+    for rec in b_list:
+        gk = (rec.display_name, rec.file_category, _diff_source_key(rec, b_entry_norm))
+        b_groups.setdefault(gk, []).append(rec)
+        if gk not in seen_groups:
+            seen_groups.add(gk)
+            group_order.append(gk)
     for rec in a_list:
-        k2 = (rec.display_name, rec.file_category)
-        occ = a_counts.get(k2, 0)
-        a_counts[k2] = occ + 1
-        k3 = _match_diff_key(rec, occ)
-        a_map[k3] = rec
-        if k3 not in b_map:
-            order.append(k3)
+        gk = (rec.display_name, rec.file_category, _diff_source_key(rec, a_entry_norm))
+        a_groups.setdefault(gk, []).append(rec)
+        if gk not in seen_groups:
+            seen_groups.add(gk)
+            group_order.append(gk)
 
     pairs: List[Tuple[str, Optional[az.FunctionRecord], Optional[az.FunctionRecord]]] = []
-    for k3 in order:
-        br = b_map.get(k3)
-        ar = a_map.get(k3)
-        label = (ar or br).display_name  # type: ignore[union-attr]
-        if k3[2] > 0:
-            label = f"{label} #{k3[2] + 1}"
-        pairs.append((label, br, ar))
+    for gk in group_order:
+        bl = list(b_groups.get(gk, []))
+        al = list(a_groups.get(gk, []))
+        matched_pairs: List[Tuple[Optional[az.FunctionRecord], Optional[az.FunctionRecord]]] = []
+
+        # Phase 1: match by concrete signature (ir_type_sig or Wasm signature) before occurrence order.
+        a_by_sig: Dict[str, List[int]] = {}
+        for ai, ar in enumerate(al):
+            sig = _diff_sig_key(ar)
+            if sig:
+                a_by_sig.setdefault(sig, []).append(ai)
+
+        used_a = set()
+        rem_b: List[az.FunctionRecord] = []
+        for br in bl:
+            sig = _diff_sig_key(br)
+            cand_indices = a_by_sig.get(sig, []) if sig else []
+            picked = None
+            while cand_indices:
+                ai = cand_indices.pop(0)
+                if ai not in used_a:
+                    picked = ai
+                    break
+            if picked is not None:
+                used_a.add(picked)
+                matched_pairs.append((br, al[picked]))
+            else:
+                rem_b.append(br)
+
+        rem_a = [ar for ai, ar in enumerate(al) if ai not in used_a]
+
+        # Phase 2: pair remaining unmatched records in the same group (e.g. single function whose signature changed).
+        for i in range(max(len(rem_b), len(rem_a))):
+            br = rem_b[i] if i < len(rem_b) else None
+            ar = rem_a[i] if i < len(rem_a) else None
+            matched_pairs.append((br, ar))
+
+        # Assign readable labels; disambiguate overloads with their concrete signature.
+        need_disambig = len(matched_pairs) > 1
+        label_counts: Dict[str, int] = {}
+        for br, ar in matched_pairs:
+            rep = ar or br
+            assert rep is not None
+            base_lbl = rep.display_name
+            if need_disambig:
+                sig = _diff_sig_key(rep)
+                if sig:
+                    base_lbl = f"{base_lbl}{sig}"
+            occ = label_counts.get(base_lbl, 0)
+            label_counts[base_lbl] = occ + 1
+            lbl = f"{base_lbl} #{occ + 1}" if occ > 0 else base_lbl
+            pairs.append((lbl, br, ar))
     return pairs
 
 
@@ -463,18 +531,26 @@ def _run_diff(args: argparse.Namespace) -> int:
         aw = ar.wasm_bytes if ar else 0
         bx = br.x64_bytes if br else 0
         ax = ar.x64_bytes if ar else 0
+        b_ir_norm = az.normalize_ir_for_diff(br.ir_text) if br and br.ir_text else []
+        a_ir_norm = az.normalize_ir_for_diff(ar.ir_text) if ar and ar.ir_text else []
         status = "unchanged"
         if br is None:
             status = "added"
         elif ar is None:
             status = "removed"
-        elif bw != aw or bx != ax or (br.wasm_disasm != ar.wasm_disasm) or (br.x64_disasm != ar.x64_disasm) or (want_ir and br.ir_text != ar.ir_text):
+        elif (
+            bw != aw
+            or bx != ax
+            or (want_wasm and br.wasm_disasm != ar.wasm_disasm)
+            or (want_asm and br.x64_disasm != ar.x64_disasm)
+            or (want_ir and b_ir_norm != a_ir_norm)
+        ):
             status = "changed"
 
         ir_diff = (
             _unified_diff_lines(
-                br.ir_text.splitlines() if br and br.ir_text else [],
-                ar.ir_text.splitlines() if ar and ar.ir_text else [],
+                b_ir_norm,
+                a_ir_norm,
                 f"before/{label}.ir",
                 f"after/{label}.ir",
             )

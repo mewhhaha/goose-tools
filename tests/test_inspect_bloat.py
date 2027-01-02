@@ -3,17 +3,21 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "bin/goose-tools"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools import analyze as az
 from tools import wasm_decode as wd
 
 
@@ -49,10 +53,11 @@ def _str(s: str) -> bytes:
     return _uleb(len(raw)) + raw
 
 
-def run_tool(*args, cwd=ROOT):
+def run_tool(*args, cwd=ROOT, env=None):
     proc = subprocess.run(
         [str(TOOL), *args],
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
         timeout=180,
@@ -252,9 +257,9 @@ class WasmDecodeUnitTest(unittest.TestCase):
         self.assertIn("memory.copy", mnemonics)
         self.assertIn("v128.const", mnemonics)
         self.assertIn("i32x4.extract_lane", mnemonics)
-        # Check multi-memory load operand formatting
+        # Check multi-memory load operand formatting (natural align=4 omitted for i32.load)
         load_insn = next(i for i in insns if i.mnemonic == "i32.load")
-        self.assertIn("1 offset=16 align=4", load_insn.operands)
+        self.assertEqual(load_insn.operands, "1 offset=16")
         # Check call resolves imported function name
         call_insn = next(i for i in insns if i.mnemonic == "call")
         self.assertEqual(call_insn.call_target, 0)
@@ -274,6 +279,24 @@ class WasmDecodeUnitTest(unittest.TestCase):
         self.assertEqual(len(mod.data_segments), 2)
         self.assertEqual((mod.data_segments[0].mode, mod.data_segments[0].offset, mod.data_segments[0].data), ("active", 1024, b"HELLO"))
         self.assertEqual((mod.data_segments[1].mode, mod.data_segments[1].offset, mod.data_segments[1].data), ("passive", None, b"PASS"))
+
+    def test_memarg_one_byte_alignment_preserved(self):
+        # Verify align_log2=0 prints align=1 on wider ops and is omitted only at natural width.
+        code = bytearray()
+        code += bytes([0x28, 0x00, 0x00])        # i32.load align_log2=0 (1 B != 4 B) -> align=1
+        code += bytes([0x28, 0x02, 0x00])        # i32.load align_log2=2 (4 B == natural) -> omitted
+        code += bytes([0x2D, 0x00, 0x00])        # i32.load8_u align_log2=0 (1 B == natural) -> omitted
+        code += bytes([0x29, 0x00, 0x08])        # i64.load align_log2=0 offset=8 -> offset=8 align=1
+        code += bytes([0xFD, 0x00, 0x00, 0x00])  # v128.load align_log2=0 -> align=1
+        code += bytes([0xFD, 0x00, 0x04, 0x00])  # v128.load align_log2=4 (16 B == natural) -> omitted
+        code += bytes([0x0B])
+        insns = wd.decode_instructions(bytes(code))
+        self.assertEqual(insns[0].text, "i32.load align=1")
+        self.assertEqual(insns[1].text, "i32.load")
+        self.assertEqual(insns[2].text, "i32.load8_u")
+        self.assertEqual(insns[3].text, "i64.load offset=8 align=1")
+        self.assertEqual(insns[4].text, "v128.load align=1")
+        self.assertEqual(insns[5].text, "v128.load")
 
 
 class InspectAndBloatCLITest(unittest.TestCase):
@@ -445,10 +468,16 @@ class InspectAndBloatCLITest(unittest.TestCase):
         scale_origin = next(r for r in odata["rows"] if r["origin_name"] == "scale_sum")
         self.assertTrue(scale_origin["is_generic"])
         self.assertEqual(scale_origin["specializations"], 3)
+        self.assertEqual(scale_origin["functions"], 3)
         self.assertEqual(
             set(scale_origin["instances"]),
             {"scale_sum<i64>", "scale_sum<i32>", "scale_sum<f64>"},
         )
+        # Non-generic functions must report 0 specializations and 1 function.
+        main_origin = next(r for r in odata["rows"] if r["origin_name"] == "main")
+        self.assertFalse(main_origin["is_generic"])
+        self.assertEqual(main_origin["specializations"], 0)
+        self.assertEqual(main_origin["functions"], 1)
         # Verify combined wasm bytes equals sum of individual specializations from --group-by fn
         code, fn_jout, fn_jerr = run_tool("bloat", "--group-by", "fn", "--top", "0", "--json", str(self.demo))
         self.assertEqual((code, fn_jerr), (0, ""), fn_jout)
@@ -526,6 +555,267 @@ class InspectAndBloatCLITest(unittest.TestCase):
         code, _out, err = run_tool("bloat", "--top", "-5", str(self.demo))
         self.assertEqual(code, 2)
         self.assertIn("--top must be >= 0", err)
+
+    def test_x64_sizes_invariant_and_unmeasured_insns(self):
+        # Verify x64 totals and per-function sizes do not change with --asm or --fn,
+        # and unmeasured x64_insns is null rather than 0.
+        code1, j1, e1 = run_tool("inspect", "--json", str(self.demo))
+        self.assertEqual((code1, e1), (0, ""), j1)
+        d1 = json.loads(j1)
+
+        code2, j2, e2 = run_tool("inspect", "--asm", "--json", str(self.demo))
+        self.assertEqual((code2, e2), (0, ""), j2)
+        d2 = json.loads(j2)
+
+        code3, j3, e3 = run_tool("inspect", "--fn", "main", "--json", str(self.demo))
+        self.assertEqual((code3, e3), (0, ""), j3)
+        d3 = json.loads(j3)
+
+        code4, j4, e4 = run_tool("bloat", "--group-by", "fn", "--top", "0", "--json", str(self.demo))
+        self.assertEqual((code4, e4), (0, ""), j4)
+        d4 = json.loads(j4)
+
+        self.assertEqual(d1["summary"]["total_x64_bytes"], d2["summary"]["total_x64_bytes"])
+        self.assertEqual(d1["summary"]["total_x64_bytes"], d3["summary"]["total_x64_bytes"])
+        self.assertEqual(d1["summary"]["total_x64_bytes"], d4["summary"]["total_x64_bytes"])
+
+        m1 = next(f for f in d1["functions"] if f["name"] == "main")
+        m2 = next(f for f in d2["functions"] if f["name"] == "main")
+        m3 = next(f for f in d3["functions"] if f["name"] == "main")
+        m4 = next(f for f in d4["rows"] if f["name"] == "main")
+        self.assertEqual(m1["x64_bytes"], m2["x64_bytes"])
+        self.assertEqual(m1["x64_bytes"], m3["x64_bytes"])
+        self.assertEqual(m1["x64_bytes"], m4["x64_bytes"])
+
+        # Unmeasured compiled function reports null; measured reports positive int; inlined reports 0.
+        self.assertIsNone(m1["x64_insns"])
+        self.assertIsInstance(m2["x64_insns"], int)
+        self.assertGreater(m2["x64_insns"], 0)
+        self.assertEqual(m2["x64_insns"], m3["x64_insns"])
+        inlined_fn = next(f for f in d1["functions"] if f["x64_status"] == "inlined")
+        self.assertEqual(inlined_fn["x64_insns"], 0)
+
+    def test_inlined_generic_specializations_distinct_in_classic(self):
+        # classic -O2 inlines all scale_sum specializations; each must bind to its own IR node.
+        code, jout, err = run_tool(
+            "inspect",
+            "--ir",
+            "--json",
+            "--fn",
+            "scale_sum",
+            "--goosew-flag",
+            "--compiler",
+            "--goosew-flag",
+            "classic",
+            str(self.demo),
+        )
+        self.assertEqual((code, err), (0, ""), jout)
+        data = json.loads(jout)
+        scales = [f for f in data["functions"] if f["name"] == "scale_sum"]
+        self.assertEqual(len(scales), 3)
+        self.assertEqual(
+            {f["display_name"] for f in scales},
+            {"scale_sum<i64>", "scale_sum<i32>", "scale_sum<f64>"},
+        )
+        # Filtering by one concrete specialization must match only that specialization.
+        code2, j2, err2 = run_tool(
+            "inspect",
+            "--ir",
+            "--json",
+            "--fn",
+            "scale_sum<i32>",
+            "--goosew-flag",
+            "--compiler",
+            "--goosew-flag",
+            "classic",
+            str(self.demo),
+        )
+        self.assertEqual((code2, err2), (0, ""), j2)
+        d2 = json.loads(j2)
+        self.assertEqual([f["display_name"] for f in d2["functions"]], ["scale_sum<i32>"])
+        self.assertIn("scale_sum<i32>", d2["functions"][0]["ir"])
+
+    def test_diff_reordered_overloads_and_renamed_identical_copy(self):
+        # 1. Byte-for-byte copy under a different filename must report 0 changed functions even with --ir.
+        copy_path = self.dir / "demo_renamed_copy.goose"
+        copy_path.write_text(DEMO_SOURCE, encoding="utf-8")
+        code, jout, err = run_tool(
+            "inspect", "--diff", str(copy_path), "--ir", "--wasm", "--asm", "--json", str(self.demo)
+        )
+        self.assertEqual((code, err), (0, ""), jout)
+        data = json.loads(jout)
+        changed = [f for f in data["functions"] if f["status"] != "unchanged"]
+        self.assertEqual(changed, [], f"unexpected diffs on identical copy: {changed}")
+
+        # 2. Reordering two unchanged overloads must pair by signature with zero delta.
+        ov_before = self.dir / "ov_before.goose"
+        ov_after = self.dir / "ov_after.goose"
+        ov_before.write_text(
+            "import os;\n"
+            "import std;\n"
+            "fn two(x: i32) -> i32 { return x * 3 + 1; }\n"
+            "fn two(x: i64) -> i64 { return x * 5 + 7; }\n"
+            "fn main() {\n"
+            "    var a: i32 = 4;\n"
+            "    var b: i64 = 9;\n"
+            "    var out: u8[>..] = [];\n"
+            "    format_int(out, (two(a) as i64) + two(b));\n"
+            "    write_stdout(out);\n"
+            "    flush_stdout();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        ov_after.write_text(
+            "import os;\n"
+            "import std;\n"
+            "fn two(x: i64) -> i64 { return x * 5 + 7; }\n"
+            "fn two(x: i32) -> i32 { return x * 3 + 1; }\n"
+            "fn main() {\n"
+            "    var a: i32 = 4;\n"
+            "    var b: i64 = 9;\n"
+            "    var out: u8[>..] = [];\n"
+            "    format_int(out, (two(a) as i64) + two(b));\n"
+            "    write_stdout(out);\n"
+            "    flush_stdout();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        code2, j2, err2 = run_tool(
+            "inspect", "--diff", str(ov_after), "--wasm", "--asm", "--fn", "two", "--json", str(ov_before)
+        )
+        self.assertEqual((code2, err2), (0, ""), j2)
+        d2 = json.loads(j2)
+        self.assertEqual(len(d2["functions"]), 2)
+        for row in d2["functions"]:
+            self.assertEqual(row["wasm_delta"], 0, row)
+            self.assertEqual(row["x64_delta"], 0, row)
+            self.assertEqual(row["status"], "unchanged", row)
+
+    def test_embed_shader_file_and_inline_payload_attribution(self):
+        vert_src = b"#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n"
+        (self.dir / "tri.vert").write_bytes(vert_src)
+        shader_goose = self.dir / "shaders.goose"
+        shader_goose.write_text(
+            'import os;\n'
+            'const VS: const u8[:] = embed_shader("tri.vert");\n'
+            'const FS: const u8[:] = embed_shader("frag", "#version 300 es", "void main() {}");\n'
+            'fn main() {\n'
+            '    write_stdout(VS);\n'
+            '    write_stdout(FS);\n'
+            '    flush_stdout();\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        code, jout, err = run_tool("bloat", "--group-by", "section", "--wasm-only", "--json", str(shader_goose))
+        self.assertEqual((code, err), (0, ""), jout)
+        data = json.loads(jout)
+        shaders = {d["binding"]: d for d in data["sections"]["data_segments"] if d["kind"] == "embed_shader"}
+        self.assertEqual(set(shaders.keys()), {"VS", "FS"})
+        # 10-byte GWEB\0<stage>\0 header + shader source bytes
+        self.assertEqual(shaders["VS"]["bytes"], 10 + len(vert_src))
+        self.assertEqual(shaders["FS"]["bytes"], 10 + len(b"#version 300 es\nvoid main() {}"))
+        total_attributed = sum(d["bytes"] for d in data["sections"]["data_segments"])
+        self.assertEqual(total_attributed, data["summary"]["wasm_data_bytes"])
+
+    def test_wasm_only_without_cached_wtime_and_bare_path_overrides(self):
+        # 1. Mirror tool layout with real copies of launcher/tools and ONLY the cached goosew archive
+        #    (no wtime-aot archive and an empty HOME so $HOME/.local/opt/wtime-* is absent).
+        with tempfile.TemporaryDirectory(prefix="goose-nowtime-") as mtmp:
+            mirror = Path(mtmp)
+            (mirror / "bin").mkdir()
+            (mirror / "build").mkdir()
+            shutil.copy2(ROOT / "bin/goose-tools", mirror / "bin/goose-tools")
+            shutil.copytree(ROOT / "tools", mirror / "tools")
+            shutil.copy2(ROOT / "toolchain.sh", mirror / "toolchain.sh")
+            goosew_archive = ROOT / "build/a403f6e2a02e4fdeb5cc3b96187b6ff8bf26b0457ecd24e3dfb529a75a01b5d0.tar.gz"
+            wtime_archive = ROOT / "build/f6e4558d54bc3c5685dcefefd57b246b3f464a2d158b866e3129b80c4e23aa08.tar.gz"
+            if goosew_archive.is_file():
+                os.symlink(goosew_archive, mirror / "build" / goosew_archive.name)
+            fake_home = mirror / "empty_home"
+            fake_home.mkdir()
+            env = {k: v for k, v in os.environ.items() if k not in ("GOOSEW", "WTIME_AOT")}
+            env["HOME"] = str(fake_home)
+
+            # Without --wasm-only, missing wtime-aot must fail cleanly (exit 2).
+            p_fail = subprocess.run(
+                [str(mirror / "bin/goose-tools"), "bloat", str(self.demo)],
+                cwd=str(self.dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(p_fail.returncode, 2)
+            self.assertIn("Missing cached compiler", p_fail.stderr)
+
+            # With --wasm-only, must succeed without wtime-aot!
+            p_ok = subprocess.run(
+                [str(mirror / "bin/goose-tools"), "bloat", "--wasm-only", "--json", "demo.goose"],
+                cwd=str(self.dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual((p_ok.returncode, p_ok.stderr), (0, ""), p_ok.stdout)
+            self.assertTrue(json.loads(p_ok.stdout)["wasm_only"])
+
+            # 2. Bare command names in GOOSEW and WTIME_AOT resolved via PATH (not relative to repo root).
+            bin_dir = mirror / "path_bin"
+            bin_dir.mkdir()
+            unpack_dir = mirror / "unpacked"
+            unpack_dir.mkdir()
+            subprocess.run(["tar", "-xzf", str(goosew_archive), "-C", str(unpack_dir)], check=True)
+            subprocess.run(["tar", "-xzf", str(wtime_archive), "-C", str(unpack_dir)], check=True)
+            os.symlink(
+                unpack_dir / "goose-to-wasm-v2026.6-40-linux-x64/bin/goosew",
+                bin_dir / "custom_goosew_cmd",
+            )
+            os.symlink(unpack_dir / "wtime-aot", bin_dir / "custom_wtime_cmd")
+            env_path = dict(env)
+            env_path["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+            env_path["GOOSEW"] = "custom_goosew_cmd"
+            env_path["WTIME_AOT"] = "custom_wtime_cmd"
+            p_bare = subprocess.run(
+                [str(TOOL), "inspect", "--json", "demo.goose"],
+                cwd=str(self.dir),
+                env=env_path,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual((p_bare.returncode, p_bare.stderr), (0, ""), p_bare.stdout)
+            bare_data = json.loads(p_bare.stdout)
+            self.assertGreater(bare_data["summary"]["total_wasm_bytes"], 0)
+            self.assertGreater(bare_data["summary"]["total_x64_bytes"], 0)
+
+    def test_compiler_timeout_terminates_and_reaps_children(self):
+        with tempfile.TemporaryDirectory(prefix="goose-timeout-") as ttmp:
+            tdir = Path(ttmp)
+            pid_file = tdir / "pids.txt"
+            fake_goosew = tdir / "slow_goosew.sh"
+            fake_goosew.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"echo $$ >> {str(pid_file)!r}\n"
+                f"exec sleep 30\n",
+                encoding="utf-8",
+            )
+            fake_goosew.chmod(fake_goosew.stat().st_mode | stat.S_IXUSR)
+
+            with mock.patch.dict(os.environ, {"GOOSEW": str(fake_goosew)}):
+                with self.assertRaises(az.CompileError) as ctx:
+                    az.compile_and_analyze(
+                        str(self.demo), need_ir=True, need_aot=False, timeout=0.4
+                    )
+            self.assertEqual(ctx.exception.returncode, 124)
+            self.assertIn("timed out", ctx.exception.stderr)
+
+            # Both spawned compiler processes must have been terminated and reaped.
+            pids = [int(x) for x in pid_file.read_text(encoding="utf-8").split() if x.strip()]
+            self.assertGreaterEqual(len(pids), 1)
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
 
 
 if __name__ == "__main__":
