@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from check_edits import EDITS, fix_rows
-from differential import CASES, PRE, scenarios
+from differential import CASES, assemble, scenarios
 from measure import GOOSEW, WTIME, WAT, TOOL, run
 from test_performance import COSTS, edit
 
@@ -24,9 +24,12 @@ GROUPS = {
     "load16": ("i32.load16_s", "i32.load16_u", "i64.load16_s", "i64.load16_u"),
     "store8": ("i32.store8", "i64.store8"),
     "wordStores": ("i32.store",),
+    "i64Stores": ("i64.store",),
     "i32Loads": ("i32.load",),
     "i64Loads": ("i64.load",),
     "i64Multiplies": ("i64.mul",),
+    "divs": ("i32.div_s", "i32.div_u", "i64.div_s", "i64.div_u",
+             "i32.rem_s", "i32.rem_u", "i64.rem_s", "i64.rem_u"),
     "branches": ("br_if", "if"),
     "calls": ("call",),
     "unsignedCompares": ("i32.lt_u", "i32.gt_u", "i64.lt_u", "i64.gt_u"),
@@ -109,7 +112,7 @@ def samples(root):
         # Fail the first predicate to exercise early exit.
         if name in ("count-all", "filter-all"):
             post = post.replace('"ab cd"', r'"\0b cd"')
-        original = (PRE + a + post).encode()
+        original = assemble(a, post).encode()
         # A change in the cost model must not silently turn a positive
         # measurement into a measurement of a withheld substitution.
         scratch = root / "manual.goose"
@@ -117,7 +120,7 @@ def samples(root):
         output, err = run([TOOL, "lint", "--advice", "--json", scratch])
         row, = json.loads(output)
         assert not err and row["rule"] == name and row["severity"] == "advice" and "fix" not in row, (name, row)
-        yield name, name, original, (PRE + b + post).encode(), {}
+        yield name, name, original, assemble(b, post).encode(), {}
 
 
 def main():
