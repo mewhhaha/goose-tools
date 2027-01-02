@@ -1,5 +1,6 @@
 import os;
 import fmt;
+import reduce_syntax;
 import version;
 import lsp.main;
 
@@ -13,6 +14,8 @@ const USAGE: const u8[:] = """
            goose-tools bloat [--opt -O0|-O2] [--top N] [--group-by fn|file|origin|section] [--wasm-only] [--goosew-flag FLAG]... [--json] entry.goose
            goose-tools regions [--input FILE]... [--args "..."] [--opt -O0|-O2] [--headroom PCT] [--compare-modes] [--write-profile FILE] [--json] TRUSTED.goose
            goose-tools compile-profile [--opt -O0|-O2] [--cache-dir DIR] [--explain-cache] [--check-warm] [--compare-edit FILE=MODIFIED_FILE | --snapshot-before FILE] [--top N] [--rounds N] [--json] ENTRY.goose
+           goose-tools reduce (--cmd SHELL | --crash [--match REGEX] | --diff-opt | --diff-compiler GOOSEW_A GOOSEW_B) [options] entry.goose
+           goose-tools syntax-spans [file | -]
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version
@@ -30,6 +33,9 @@ fn tools_main() -> i64 {
     let command = a[1];
     if command == "fmt" || command == "format" {
         return fmt_main(a[2..]);
+    }
+    if command == "syntax-spans" {
+        return reduce_syntax_main(a[2..]);
     }
     if command == "lsp" || command == "lint" {
         return checker_main(a[2..], command == "lint");

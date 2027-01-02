@@ -13,6 +13,7 @@ bin/goose-tools lint src/main.goose # check a program and its imports
 bin/goose-tools inspect src/main.goose # inspect IR, Wasm and AOT x64
 bin/goose-tools bloat src/main.goose   # attribute Wasm and x64 binary size
 bin/goose-tools regions app.goose      # profile & tune Wasm data regions (executes app.goose)
+bin/goose-tools reduce --crash --match "error" repro.goose  # shrink a reproducer
 bin/goose-tools lsp                 # for an editor to start
 ```
 
@@ -248,6 +249,46 @@ This separate command compiles and **executes** the trusted program using the ca
   warmup and timed execution.
 - **Structured output (`--json`):** Emits the full static map, high-water measurements,
   recommendations and mode comparison as JSON.
+
+## Reducer
+
+`bin/goose-tools reduce` is a syntax-aware delta debugger that shrinks a Goose reproducer down to a
+minimal valid Goose file. It combines the real lexer and parser in `src/syntax` (exposed via
+`bin/goose-tools syntax-spans`) with a multi-pass hierarchical `ddmin` driver (`tools/reduce.py`)
+and content-hash memoization so no candidate is evaluated twice.
+
+```sh
+bin/goose-tools reduce --cmd './check.sh {file}' big.goose --output min.goose
+bin/goose-tools reduce --crash --match 'returned reference' --check-only big.goose
+bin/goose-tools reduce --diff-opt big.goose --output min.goose --json
+bin/goose-tools reduce --diff-compiler /path/to/goosew-a /path/to/goosew-b --run big.goose
+```
+
+Oracles:
+
+- `--cmd SHELL`: runs `SHELL` (substituting `{file}`, or setting `$GOOSE_REDUCE_FILE` and passing
+  the candidate path as the last argument when neither appears). Exit status 0 is interesting.
+- `--crash [--match REGEX] [--check-only]`: runs `goosew`; interesting when `goosew` exits non-zero
+  (or crashes) and stdout+stderr matches `REGEX` (when given).
+- `--diff-opt [--include-compile-diff]`: compiles the candidate at `-O0` and `-O2` with `goosew`
+  and `wtime-aot` and runs both; interesting when both compile cleanly and their `(returncode,
+  stdout, stderr)` differ.
+- `--diff-compiler GOOSEW_A GOOSEW_B [--run]`: compares two `goosew` binaries (compile/check, or
+  also AOT-compile and execute both with `--run`).
+
+**Note:** `--cmd`, `--diff-opt`, and `--diff-compiler --run` execute the oracle command and/or
+compiled candidate program. Run those modes only on trusted local code.
+
+Reduction runs in a fixpoint loop over five hierarchical passes — top-level declarations (`decls`),
+function body stubbing (`bodies`), block statements and control-flow unwrapping (`stmts`),
+comma-separated fields/variants/parameters/arguments/elements (`items`), and a line-level `ddmin`
+fallback (`lines`) — followed by `bin/goose-tools fmt` (kept only if still interesting, or skipped
+with `--no-format`). When the initial input parses cleanly, syntax validity is preserved across
+reductions unless `--allow-invalid-syntax` is passed. The original file is never modified unless
+`--in-place` is given (and `--output` refuses to alias the input). Use `--output FILE`, `--timeout
+SEC`, `--max-steps N`, and `--json` for automation. Exits **0** on reduction and **2** on usage
+errors or when the initial file does not satisfy the oracle.
+
 ## Language server
 
 It checks programs with goosew's own front end, so an editor shows the errors that `goosew --check` would. It has:

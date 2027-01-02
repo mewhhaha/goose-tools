@@ -20,6 +20,10 @@ if [ "${1-}" = compile-profile ]; then
     shift
     exec bash "$root/tools/compile_profile.sh" "$@"
 fi
+if [ "${1-}" = reduce ]; then
+    shift
+    exec bash "$root/tools/reduce.sh" "$@"
+fi
 if [ "${1-}" = debug ]; then
     shift
     if [ "$#" -eq 0 ] || [ "$1" = --help ]; then
