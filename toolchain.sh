@@ -19,14 +19,14 @@ goose_tools_unpack() {
 # Return the resolved paths in goosew_bin and wtime_bin.
 goose_tools_compilers() {
     local stage="$1" mode="$2" pkg wtime_bin_sha wtime_home
-    pkg=goose-to-wasm-v2026.6-38-linux-x64
+    pkg=goose-to-wasm-v2026.6-39-linux-x64
     if [[ -n "${GOOSEW:-}" ]]; then
         goosew_bin="$GOOSEW"
     elif [[ -x "$HOME/.local/opt/$pkg/bin/goosew" ]]; then
         goosew_bin="$HOME/.local/opt/$pkg/bin/goosew"
     else
-        goose_tools_unpack "$stage" "$mode" "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-38/$pkg.tar.gz" \
-            efbd468fbd2cc6e44edb5dd160ad1f7e76eba443af3b6c393efabb214ffcbb9c
+        goose_tools_unpack "$stage" "$mode" "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-39/$pkg.tar.gz" \
+            643527c1bb8d3341c37cb0888b392337433d6478f106ddb5172ba13db691d7e6
         goosew_bin="$stage/$pkg/bin/goosew"
     fi
     wtime_bin_sha=01cd465f896350a71a0c5c5b2fa2ee850a28995f9fbd3bcea050f37c84e1b941

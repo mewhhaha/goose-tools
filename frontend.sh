@@ -5,7 +5,7 @@
 # verifies the content. GOOSE_TO_WASM may name a local clone to fetch from.
 set -euo pipefail
 cd "$(dirname "$0")"
-commit=40c91a8e703892b151fe59a874c0592d1ccc38b2    # v2026.6-38
+commit=0cd71aee8025237138e2d7040246c621988a4bd5    # v2026.6-39
 modules=(model lexer parser expansion_bind sources parallel watch thread_plan cache checker checker_threads
          checker_validation checker_operations checker_lifetimes checker_rendering)
 stamp="$commit $(sha256sum frontend.sh | cut -d' ' -f1)"
