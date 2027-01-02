@@ -127,11 +127,18 @@ fn analysis_brace_end(p: const Program&, open_tok: i64) -> i64 {
     if open_tok < 0 || open_tok >= p.tokens.len { return open_tok; }
     let src = p.tokens[open_tok].source as i64;
     if src < 0 || src >= p.sources.len { return open_tok; }
-    let limit = p.sources[src].token_end;
+    // Tokens produced by `parse_deferred_body` are appended past `p.sources[src].token_end`.
+    let limit = if open_tok < p.sources[src].token_end {
+        p.sources[src].token_end
+    } else {
+        p.tokens.len
+    };
     var depth = 0;
     var at = open_tok;
     while at < limit {
+        if p.tokens[at].source != src { break; }
         let k = p.tokens[at].kind as i64;
+        if k == T_EOF { break; }
         if k == T_LCURLY || k == T_LAZY_BODY {
             if k == T_LAZY_BODY && depth == 0 { return at; }
             depth++;
@@ -141,7 +148,7 @@ fn analysis_brace_end(p: const Program&, open_tok: i64) -> i64 {
         }
         at++;
     }
-    return max(open_tok, limit - 1);
+    return open_tok;
 }
 
 recursive fn analysis_snapshot_const_walk(

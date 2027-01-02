@@ -9,6 +9,7 @@ import lsp.lookup;
 import lsp.text;
 import inspect;
 import frontend.model;
+import frontend.sources;
 import frontend.thread_plan;
 
 const AUDIT_USAGE: const u8[:] = """
@@ -977,155 +978,426 @@ fn audit_normalize_embed_path(
     raw_path: const u8[:],
     out: u8[>..]&
 ) {
-    if raw_path.len > 0 && raw_path[0] == '/' {
-        add_parts(raw_path, out);
-    } else {
-        var joined: u8[>..] = [];
-        joined.append(directory_of(source_path(p, src)));
-        joined.push('/');
-        joined.append(raw_path);
-        add_parts(joined, out);
+    var joined: u8[>..] = [];
+    if !source_absolute(raw_path) {
+        source_directory(source_path(p, src), joined);
     }
+    joined.append(raw_path);
+    source_normalize(joined, out);
     if out.len == 0 && raw_path.len > 0 {
         out.append(raw_path);
     }
 }
 
-// Mirror frontend `source_embed_literal`: resolve string literals and immutable
-// constant variable references (including chained global/local constants).
-recursive fn audit_const_string_node(
+recursive fn audit_walk_parents(
     p: const Program&,
     node: i64,
-    out: u8[>..]&,
-    depth: i64 = 0
-) -> bool {
-    if node < 0 || node >= p.nodes.len || depth > 64 { return false; }
-    let n: const Node& = p.nodes[node];
-    if n.kind == N_STRING {
-        if n.token >= 0 && n.token < p.tokens.len {
-            let t: const Token& = p.tokens[n.token];
-            if t.text_start >= 0 && (t.text_start as i64) + t.text_len <= p.text.len {
-                out.append(p.text[t.text_start..t.text_start + t.text_len]);
-                return true;
-            }
-        }
-        return false;
+    parent: i64,
+    parents: i64[>..]&,
+    visited: bool[>..]&
+) {
+    if node < 0 || node >= p.nodes.len { return; }
+    if parents[node] < 0 && parent >= 0 {
+        parents[node] = parent;
     }
-    if n.kind == N_CAST || (n.kind == N_UNARY && n.integer == T_MUL) || n.kind == N_RESULT {
-        return audit_const_string_node(
+    if visited[node] { return; }
+    visited[node] = true;
+    let n: const Node& = p.nodes[node];
+    var ch = n.first as i64;
+    while ch >= 0 {
+        audit_walk_parents(
+            p,
+            ch,
+            node,
+            parents,
+            visited
+        );
+        ch = p.nodes[ch].next;
+    }
+    if n.left >= 0 {
+        audit_walk_parents(
             p,
             n.left,
-            out,
-            depth + 1
+            node,
+            parents,
+            visited
         );
     }
-    if n.kind != N_NAME { return false; }
-    if n.symbol >= 0 && n.symbol < p.symbols.len {
-        let sym: const Symbol& = p.symbols[n.symbol];
-        if (sym.flags & S_MUTABLE) == 0 && sym.node >= 0 && sym.node < p.nodes.len {
-            let decl: const Node& = p.nodes[sym.node];
-            if decl.kind == N_VARIABLE {
-                return audit_const_string_node(
-                    p,
-                    decl.right,
-                    out,
-                    depth + 1
-                );
-            }
+    if n.kind == N_VARIABLE {
+        var rhs = n.right as i64;
+        while rhs >= 0 {
+            audit_walk_parents(
+                p,
+                rhs,
+                node,
+                parents,
+                visited
+            );
+            rhs = p.nodes[rhs].next;
+        }
+    } else if n.right >= 0 {
+        audit_walk_parents(
+            p,
+            n.right,
+            node,
+            parents,
+            visited
+        );
+    }
+    if n.third >= 0 && (n.kind != N_CALL || (n.flags & F_DISPATCH) == 0) {
+        audit_walk_parents(
+            p,
+            n.third,
+            node,
+            parents,
+            visited
+        );
+    }
+}
+
+fn audit_build_node_parents(p: const Program&, parents: i64[>..]&) {
+    parents.clear();
+    parents.resize(p.nodes.len, -1);
+    var visited: bool[>..] = [];
+    visited.resize(p.nodes.len, false);
+    for s in p.sources {
+        if s.root >= 0 && s.root < p.nodes.len {
+            audit_walk_parents(
+                p,
+                s.root,
+                -1,
+                parents,
+                visited
+            );
         }
     }
-    // Fallback for uninstantiated generic templates where n.symbol == -1:
-    // look up an immutable global with the same identifier name.
-    if n.token >= 0 && n.token < p.tokens.len {
-        let target = token_text_ro(p, n.token);
-        for sym in p.symbols {
-            if (sym.flags & S_GLOBAL) == 0 || (sym.flags & S_MUTABLE) != 0 { continue; }
-            if sym.node < 0 || sym.node >= p.nodes.len { continue; }
-            if token_text_ro(p, sym.name_token) == target {
-                let decl: const Node& = p.nodes[sym.node];
-                if decl.kind == N_VARIABLE {
-                    return audit_const_string_node(
-                        p,
-                        decl.right,
-                        out,
-                        depth + 1
-                    );
+    for n, id in p.nodes {
+        if n.kind == N_FUNCTION && !visited[id] {
+            audit_walk_parents(
+                p,
+                id,
+                -1,
+                parents,
+                visited
+            );
+        }
+    }
+}
+
+fn audit_source_ns_token(p: const Program&, src: i64) -> i64 {
+    if src < 0 || src >= p.sources.len { return -1; }
+    let root = p.sources[src].root;
+    if root < 0 || root >= p.nodes.len { return -1; }
+    var item = p.nodes[root].first as i64;
+    while item >= 0 {
+        if p.nodes[item].kind == N_NAMESPACE &&
+            (p.nodes[item].flags & F_REFERENCE) == 0 {
+            return p.nodes[item].token;
+        }
+        item = p.nodes[item].next;
+    }
+    return -1;
+}
+
+fn audit_node_enclosing_ns_token(
+    p: const Program&,
+    parents: const i64[:],
+    node: i64
+) -> i64 {
+    if node < 0 || node >= p.nodes.len { return -1; }
+    var cur = if node < parents.len { parents[node] } else { -1 };
+    var steps = 0;
+    while cur >= 0 && cur < p.nodes.len && steps < 128 {
+        if p.nodes[cur].kind == N_NAMESPACE && (p.nodes[cur].flags & F_REFERENCE) == 0 {
+            return p.nodes[cur].token;
+        }
+        cur = parents[cur];
+        steps++;
+    }
+    let tok = p.nodes[node].token as i64;
+    if tok >= 0 && tok < p.tokens.len {
+        return audit_source_ns_token(p, p.tokens[tok].source);
+    }
+    return -1;
+}
+
+// Match an `N_VARIABLE` declaration against `ident_name` (supporting both
+// single-binding `const A = ...;` and multi-binding `const A, B = ..., ...;`).
+// Returns (matched, initializer_node).
+fn audit_var_decl_init_for(
+    p: const Program&,
+    decl_id: i64,
+    ident_name: const u8[:]
+) -> bool, i64 {
+    let d: const Node& = p.nodes[decl_id];
+    if d.kind != N_VARIABLE { return false, -1; }
+    if d.first < 0 {
+        if d.token >= 0 && d.token < p.tokens.len && token_text_ro(p, d.token) == ident_name {
+            return true, d.right;
+        }
+        return false, -1;
+    }
+    var b = d.first as i64;
+    var init = d.right as i64;
+    while b >= 0 {
+        if p.nodes[b].token >= 0 &&
+            p.nodes[b].token < p.tokens.len &&
+            token_text_ro(p, p.nodes[b].token) == ident_name {
+            return true, init;
+        }
+        b = p.nodes[b].next;
+        if init >= 0 {
+            init = p.nodes[init].next;
+        }
+    }
+    return false, -1;
+}
+
+// Resolve a constant string identifier within the actual lexical & global scope
+// of `ctx_node` (never matching locals in unrelated functions or sibling blocks).
+// Returns the initializer node of the matching immutable constant, or -1.
+fn audit_lookup_const_init_at(
+    p: const Program&,
+    parents: const i64[:],
+    ctx_node: i64,
+    src: i64,
+    call_start: i32,
+    ns_name: const u8[:],
+    ident_name: const u8[:],
+    global_only: bool
+) -> i64 {
+    // 1. Walk enclosing lexical scopes (blocks, functions, namespaces) of `ctx_node`.
+    if ns_name.len == 0 && !global_only && ctx_node >= 0 && ctx_node < parents.len {
+        var cur = parents[ctx_node];
+        var steps = 0;
+        while cur >= 0 && cur < p.nodes.len && steps < 128 {
+            let cn: const Node& = p.nodes[cur];
+            if cn.kind == N_BLOCK {
+                var best_decl = -1;
+                var best_init = -1;
+                var best_pos: i32 = -1;
+                var st = cn.first as i64;
+                while st >= 0 {
+                    if p.nodes[st].kind == N_VARIABLE &&
+                        p.nodes[st].token >= 0 &&
+                        p.nodes[st].token < p.tokens.len {
+                        let st_tok = p.tokens[p.nodes[st].token];
+                        if st_tok.start < call_start {
+                            let matched, init_node = audit_var_decl_init_for(p, st, ident_name);
+                            if matched && st_tok.start >= best_pos {
+                                best_pos = st_tok.start;
+                                best_decl = st;
+                                best_init = init_node;
+                            }
+                        }
+                    }
+                    st = p.nodes[st].next;
+                }
+                if best_decl >= 0 {
+                    if (p.nodes[best_decl].flags & F_VAR) != 0 { return -1; }
+                    return best_init;
+                }
+            } else if cn.kind == N_FUNCTION {
+                var pm = cn.first as i64;
+                while pm >= 0 {
+                    if p.nodes[pm].token >= 0 &&
+                        p.nodes[pm].token < p.tokens.len &&
+                        token_text_ro(p, p.nodes[pm].token) == ident_name {
+                        return -1;
+                    }
+                    pm = p.nodes[pm].next;
+                }
+            } else if cn.kind == N_NAMESPACE {
+                var st = cn.first as i64;
+                while st >= 0 {
+                    if p.nodes[st].kind == N_VARIABLE {
+                        let matched, init_node = audit_var_decl_init_for(p, st, ident_name);
+                        if matched {
+                            if (p.nodes[st].flags & F_VAR) != 0 { return -1; }
+                            return init_node;
+                        }
+                    }
+                    st = p.nodes[st].next;
+                }
+            }
+            cur = parents[cur];
+            steps++;
+        }
+    }
+
+    // 2. Check immutable global variables (matching optional namespace, or
+    //    enclosing file namespace -> global namespace, never leaking unrelated
+    //    namespaces into unqualified lookups).
+    let cur_ns_tok = if global_only { -1 } else { audit_source_ns_token(p, src) };
+    var same_ns_init: i64 = -1;
+    var same_src_global_init: i64 = -1;
+    var fallback_init: i64 = -1;
+    var full: u8[>..] = [];
+    var want: u8[>..] = [];
+    if ns_name.len > 0 {
+        want.append(ns_name);
+        want.append("::");
+        want.append(ident_name);
+    }
+    for sym in p.symbols {
+        if (sym.flags & S_GLOBAL) == 0 || (sym.flags & S_MUTABLE) != 0 { continue; }
+        if sym.node < 0 || sym.node >= p.nodes.len { continue; }
+        if token_text_ro(p, sym.name_token) != ident_name { continue; }
+        let matched, init_node = audit_var_decl_init_for(p, sym.node, ident_name);
+        if !matched || init_node < 0 { continue; }
+        let gsrc = if sym.name_token >= 0 && sym.name_token < p.tokens.len {
+            p.tokens[sym.name_token].source as i64
+        } else { src };
+        if ns_name.len > 0 {
+            full.clear();
+            inspect_decl_name(p, sym.node, full);
+            if full == want { return init_node; }
+            continue;
+        }
+        let gns_tok = audit_node_enclosing_ns_token(p, parents, sym.node);
+        if gns_tok >= 0 {
+            if cur_ns_tok >= 0 && token_text_ro(p, gns_tok) == token_text_ro(p, cur_ns_tok) {
+                if gsrc == src { return init_node; }
+                if same_ns_init < 0 {
+                    same_ns_init = init_node;
+                }
+            }
+            continue;
+        }
+        if gsrc == src && same_src_global_init < 0 {
+            same_src_global_init = init_node;
+        }
+        if fallback_init < 0 {
+            fallback_init = init_node;
+        }
+    }
+    if same_ns_init >= 0 { return same_ns_init; }
+    if same_src_global_init >= 0 { return same_src_global_init; }
+    return fallback_init;
+}
+
+// Mirror frontend `source_embed_literal`: iteratively resolve string literals
+// and immutable constant variable references (including chained constants).
+fn audit_const_string_node(
+    p: const Program&,
+    parents: const i64[:],
+    start_node: i64,
+    src: i64,
+    out: u8[>..]&
+) -> bool {
+    var node = start_node;
+    var cur_src = src;
+    var ns_name: u8[>..] = [];
+    for _ in 0..64 {
+        if node < 0 || node >= p.nodes.len { return false; }
+        let n: const Node& = p.nodes[node];
+        if n.kind == N_STRING {
+            if n.token >= 0 && n.token < p.tokens.len {
+                let t: const Token& = p.tokens[n.token];
+                if t.text_start >= 0 && (t.text_start as i64) + t.text_len <= p.text.len {
+                    out.append(p.text[t.text_start..t.text_start + t.text_len]);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if n.kind == N_CAST || (n.kind == N_UNARY && n.integer == T_MUL) || n.kind == N_RESULT {
+            node = n.left;
+            continue;
+        }
+        if n.kind != N_NAME { return false; }
+        if n.symbol >= 0 && n.symbol < p.symbols.len {
+            let sym: const Symbol& = p.symbols[n.symbol];
+            if (sym.flags & S_MUTABLE) == 0 && sym.node >= 0 && sym.node < p.nodes.len {
+                let ident_name = token_text_ro(p, sym.name_token);
+                let matched, init_node = audit_var_decl_init_for(p, sym.node, ident_name);
+                if matched && init_node >= 0 {
+                    if sym.name_token >= 0 && sym.name_token < p.tokens.len {
+                        cur_src = p.tokens[sym.name_token].source;
+                    }
+                    node = init_node;
+                    continue;
+                }
+            }
+            return false;
+        }
+        // Unchecked template AST node (n.symbol == -1): resolve in lexical/global scope.
+        if n.token < 0 || n.token >= p.tokens.len { return false; }
+        cur_src = p.tokens[n.token].source;
+        let call_start = p.tokens[n.token].start;
+        ns_name.clear();
+        var global_only = false;
+        if n.aux > 1 && n.integer >= 0 && n.integer + n.aux <= p.tokens.len {
+            let first_k = p.tokens[n.integer].kind as i64;
+            if first_k == T_COLONCOLON && n.aux == 2 {
+                global_only = true;
+            } else {
+                let prefix_end = n.integer + n.aux - 2;
+                var k = n.integer;
+                if k < prefix_end && p.tokens[k].kind == T_COLONCOLON {
+                    k++;
+                }
+                while k < prefix_end {
+                    ns_name.append(token_text_ro(p, k));
+                    k++;
                 }
             }
         }
+        let ident_name = token_text_ro(p, n.token);
+        let init_node = audit_lookup_const_init_at(
+            p,
+            parents,
+            node,
+            cur_src,
+            call_start,
+            ns_name,
+            ident_name,
+            global_only
+        );
+        if init_node < 0 { return false; }
+        node = init_node;
     }
     return false;
 }
 
 fn audit_resolve_const_name_at(
     p: const Program&,
+    parents: const i64[:],
+    ctx_node: i64,
     src: i64,
-    before_pos: i32,
+    call_start: i32,
     ns_name: const u8[:],
     ident_name: const u8[:],
+    global_only: bool,
     out: u8[>..]&
 ) -> bool {
-    // 1. Check immutable local const variables declared before the call in `src`.
-    if ns_name.len == 0 {
-        var best_node = -1;
-        var best_pos: i32 = -1;
-        for n, id in p.nodes {
-            if n.kind != N_VARIABLE || (n.flags & F_VAR) != 0 || n.right < 0 { continue; }
-            if n.token < 0 || n.token >= p.tokens.len { continue; }
-            let t: const Token& = p.tokens[n.token];
-            if t.source != src || t.start >= before_pos { continue; }
-            if token_text_ro(p, n.token) == ident_name && t.start > best_pos {
-                best_pos = t.start;
-                best_node = id;
-            }
-        }
-        if best_node >= 0 {
-            if audit_const_string_node(p, p.nodes[best_node].right, out) {
-                return true;
-            }
-            out.clear();
-        }
-    }
-    // 2. Check immutable global variables (matching optional namespace).
-    var fallback = -1;
-    for sym in p.symbols {
-        if (sym.flags & S_GLOBAL) == 0 || (sym.flags & S_MUTABLE) != 0 { continue; }
-        if sym.node < 0 || sym.node >= p.nodes.len { continue; }
-        if token_text_ro(p, sym.name_token) != ident_name { continue; }
-        let decl: const Node& = p.nodes[sym.node];
-        if decl.kind != N_VARIABLE { continue; }
-        if ns_name.len > 0 {
-            var full: u8[>..] = [];
-            inspect_decl_name(p, sym.node, full);
-            var want: u8[>..] = [];
-            want.append(ns_name);
-            want.append("::");
-            want.append(ident_name);
-            if full == want {
-                if audit_const_string_node(p, decl.right, out) { return true; }
-                out.clear();
-            }
-            continue;
-        }
-        if sym.name_token >= 0 && p.tokens[sym.name_token].source == src {
-            if audit_const_string_node(p, decl.right, out) { return true; }
-            out.clear();
-        }
-        if fallback < 0 {
-            fallback = sym.node;
-        }
-    }
-    if fallback >= 0 {
-        return audit_const_string_node(p, p.nodes[fallback].right, out);
-    }
-    return false;
+    let init_node = audit_lookup_const_init_at(
+        p,
+        parents,
+        ctx_node,
+        src,
+        call_start,
+        ns_name,
+        ident_name,
+        global_only
+    );
+    if init_node < 0 { return false; }
+    return audit_const_string_node(
+        p,
+        parents,
+        init_node,
+        src,
+        out
+    );
 }
 
-// Inspect tokens inside `embed_shader(...)` to distinguish file-backed
-// `embed_shader(PATH)` (including constant expressions) from inline shaders.
+// Inspect tokens inside `embed_shader(...)` / `embed_file(...)` to distinguish
+// 1-arg file-backed calls (including constant expressions) from inline shaders.
 // Returns (is_file_form, resolved_path).
 fn audit_resolve_shader_arg_tokens(
     p: const Program&,
+    parents: const i64[:],
+    ctx_node: i64,
     src: i64,
     call_ti: i64,
     out: u8[>..]&
@@ -1172,10 +1444,13 @@ fn audit_resolve_shader_arg_tokens(
         let ident = token_text_ro(p, lo);
         if !audit_resolve_const_name_at(
             p,
+            parents,
+            ctx_node,
             src,
             p.tokens[call_ti].start,
             "",
             ident,
+            false,
             raw
         ) {
             return true, false;
@@ -1188,10 +1463,13 @@ fn audit_resolve_shader_arg_tokens(
         let ident = token_text_ro(p, lo + 2);
         if !audit_resolve_const_name_at(
             p,
+            parents,
+            ctx_node,
             src,
             p.tokens[call_ti].start,
             ns,
             ident,
+            false,
             raw
         ) {
             return true, false;
@@ -1202,10 +1480,13 @@ fn audit_resolve_shader_arg_tokens(
         let ident = token_text_ro(p, lo + 1);
         if !audit_resolve_const_name_at(
             p,
+            parents,
+            ctx_node,
             src,
             p.tokens[call_ti].start,
             "",
             ident,
+            true,
             raw
         ) {
             return true, false;
@@ -1215,6 +1496,114 @@ fn audit_resolve_shader_arg_tokens(
     }
     audit_normalize_embed_path(p, src, raw, out);
     return true, out.len > 0;
+}
+
+// Return true if an unchecked `N_CALL` named `embed_file`/`embed_shader` is
+// actually a qualified/member call or shadowed by a user declaration in scope.
+fn audit_is_non_builtin_embed_call(
+    p: const Program&,
+    parents: const i64[:],
+    call_node: i64,
+    callee_tok: i64,
+    src: i64,
+    raw_tok: const u8[:]
+) -> bool {
+    let n: const Node& = p.nodes[call_node];
+    var global_only = false;
+    if n.left >= 0 && n.left < p.nodes.len {
+        let cn: const Node& = p.nodes[n.left];
+        if cn.kind != N_NAME { return true; }
+        if cn.aux > 1 {
+            if cn.aux == 2 && cn.integer >= 0 && p.tokens[cn.integer].kind == T_COLONCOLON {
+                global_only = true;
+            } else {
+                return true;
+            }
+        }
+    }
+    let src_tstart = p.sources[src].token_start;
+    if callee_tok > src_tstart {
+        let prev_k = p.tokens[callee_tok - 1].kind as i64;
+        if prev_k == T_DOT { return true; }
+        if prev_k == T_COLONCOLON {
+            if callee_tok - 2 >= src_tstart && p.tokens[callee_tok - 2].kind == T_IDENT {
+                return true;
+            }
+            global_only = true;
+        }
+    }
+    let call_start = p.tokens[callee_tok].start;
+    // Check lexical shadowing in enclosing blocks, functions, and namespaces.
+    if !global_only && call_node >= 0 && call_node < parents.len {
+        var cur = parents[call_node];
+        var steps = 0;
+        while cur >= 0 && cur < p.nodes.len && steps < 128 {
+            let an: const Node& = p.nodes[cur];
+            if an.kind == N_BLOCK {
+                var st = an.first as i64;
+                while st >= 0 {
+                    let sn: const Node& = p.nodes[st];
+                    if sn.kind == N_FUNCTION &&
+                        sn.token >= 0 &&
+                        sn.token < p.tokens.len &&
+                        token_text_ro(p, sn.token) == raw_tok {
+                        return true;
+                    }
+                    if sn.kind == N_VARIABLE &&
+                        sn.token >= 0 &&
+                        sn.token < p.tokens.len &&
+                        p.tokens[sn.token].start < call_start {
+                        let matched, _ = audit_var_decl_init_for(p, st, raw_tok);
+                        if matched { return true; }
+                    }
+                    st = sn.next;
+                }
+            } else if an.kind == N_FUNCTION {
+                var pm = an.first as i64;
+                while pm >= 0 {
+                    if p.nodes[pm].token >= 0 &&
+                        p.nodes[pm].token < p.tokens.len &&
+                        token_text_ro(p, p.nodes[pm].token) == raw_tok {
+                        return true;
+                    }
+                    pm = p.nodes[pm].next;
+                }
+            } else if an.kind == N_NAMESPACE {
+                var st = an.first as i64;
+                while st >= 0 {
+                    let sn: const Node& = p.nodes[st];
+                    if sn.kind == N_FUNCTION &&
+                        sn.token >= 0 &&
+                        sn.token < p.tokens.len &&
+                        token_text_ro(p, sn.token) == raw_tok {
+                        return true;
+                    }
+                    if sn.kind == N_VARIABLE {
+                        let matched, _ = audit_var_decl_init_for(p, st, raw_tok);
+                        if matched { return true; }
+                    }
+                    st = sn.next;
+                }
+            }
+            cur = parents[cur];
+            steps++;
+        }
+    }
+    // Check top-level user functions/globals in the global namespace or the
+    // call's own namespace (never letting an unrelated namespace shadow bare calls).
+    let cur_ns_tok = if global_only { -1 } else { audit_source_ns_token(p, src) };
+    for sym in p.symbols {
+        if (sym.flags & S_BUILTIN) != 0 || sym.owner >= 0 { continue; }
+        if (sym.flags & (S_FUNCTION | S_GLOBAL)) == 0 { continue; }
+        if sym.node < 0 || sym.node >= p.nodes.len { continue; }
+        if token_text_ro(p, sym.name_token) != raw_tok { continue; }
+        let sns_tok = audit_node_enclosing_ns_token(p, parents, sym.node);
+        if sns_tok < 0 { return true; }
+        if cur_ns_tok >= 0 && token_text_ro(p, sns_tok) == token_text_ro(p, cur_ns_tok) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn audit_shader_ext_stage(path: const u8[:]) -> const u8[:] {
@@ -1229,9 +1618,12 @@ fn audit_collect_embeds(
     options: AuditOptions,
     rep: AuditReport&
 ) {
+    var parents: i64[>..] = [];
+    audit_build_node_parents(p, parents);
+
     // 1. Checked & replaced embed_file / embed_shader nodes (now N_STRING with
     //    token.start..token.end still spanning "embed_file" / "embed_shader").
-    for n in p.nodes {
+    for n, id in p.nodes {
         if n.kind != N_STRING || n.token < 0 || n.token >= p.tokens.len { continue; }
         let t: const Token& = p.tokens[n.token];
         if t.start < 0 || t.end <= t.start || t.end > p.text.len { continue; }
@@ -1261,7 +1653,14 @@ fn audit_collect_embeds(
             } else {
                 let call_ti = find_source_token_at(p, src, t.start);
                 var resolved: u8[>..] = [];
-                let _, ok = audit_resolve_shader_arg_tokens(p, src, call_ti, resolved);
+                let _, ok = audit_resolve_shader_arg_tokens(
+                    p,
+                    parents,
+                    id,
+                    src,
+                    call_ti,
+                    resolved
+                );
                 if ok {
                     asset.append(resolved);
                 } else {
@@ -1285,6 +1684,8 @@ fn audit_collect_embeds(
             let call_ti = find_source_token_at(p, src, t.start);
             let is_file_shader, resolved_ok = audit_resolve_shader_arg_tokens(
                 p,
+                parents,
+                id,
                 src,
                 call_ti,
                 asset
@@ -1325,7 +1726,7 @@ fn audit_collect_embeds(
 
     // 2. Uninstantiated / unchecked embed_file & embed_shader N_CALL sites
     //    (e.g. inside uninstantiated generic functions).
-    for n in p.nodes {
+    for n, id in p.nodes {
         if n.kind != N_CALL || n.token < 0 || n.token >= p.tokens.len { continue; }
         if n.symbol >= 0 &&
             n.symbol < p.symbols.len &&
@@ -1342,6 +1743,15 @@ fn audit_collect_embeds(
         let src, start, end = inspect_token_span(p, callee_tok);
         let is_lib = p.sources[src].library;
         if is_lib && !options.include_stdlib { continue; }
+        if n.symbol < 0 &&
+            audit_is_non_builtin_embed_call(
+                p,
+                parents,
+                id,
+                callee_tok,
+                src,
+                raw_tok
+            ) { continue; }
         let kind_str: const u8[:] = if is_file { "embed_file" } else { "embed_shader" };
         if audit_embed_seen_at(
             rep,
@@ -1355,17 +1765,31 @@ fn audit_collect_embeds(
         var bytes: i64 = -1;
         if is_file {
             var raw_path: u8[>..] = [];
-            if n.first >= 0 && audit_const_string_node(p, n.first, raw_path) {
+            if n.first >= 0 &&
+                audit_const_string_node(
+                    p,
+                    parents,
+                    n.first,
+                    src,
+                    raw_path
+                ) {
                 audit_normalize_embed_path(p, src, raw_path, asset);
             } else {
                 let call_ti = find_source_token_at(p, src, p.tokens[callee_tok].start);
-                let _, ok = audit_resolve_shader_arg_tokens(p, src, call_ti, asset);
+                let _, ok = audit_resolve_shader_arg_tokens(
+                    p,
+                    parents,
+                    id,
+                    src,
+                    call_ti,
+                    asset
+                );
                 if !ok {
                     asset.clear();
                     asset.append("<embedded-file>");
                 }
             }
-            if asset.len > 0 && asset[0] == '/' && file_exists(asset) {
+            if asset.len > 0 && file_exists(asset) {
                 var tmp: u8[>..] = [];
                 if read_file(asset, tmp) {
                     bytes = tmp.len;
@@ -1376,12 +1800,25 @@ fn audit_collect_embeds(
             let arg1 = if arg0 >= 0 && arg0 < p.nodes.len { p.nodes[arg0].next as i64 } else { -1 };
             if arg0 >= 0 && arg1 < 0 {
                 var raw_path: u8[>..] = [];
-                if audit_const_string_node(p, arg0, raw_path) {
+                if audit_const_string_node(
+                    p,
+                    parents,
+                    arg0,
+                    src,
+                    raw_path
+                ) {
                     audit_normalize_embed_path(p, src, raw_path, asset);
                     stage.append(audit_shader_ext_stage(asset));
                 } else {
                     let call_ti = find_source_token_at(p, src, p.tokens[callee_tok].start);
-                    let _, ok = audit_resolve_shader_arg_tokens(p, src, call_ti, asset);
+                    let _, ok = audit_resolve_shader_arg_tokens(
+                        p,
+                        parents,
+                        id,
+                        src,
+                        call_ti,
+                        asset
+                    );
                     if ok {
                         stage.append(audit_shader_ext_stage(asset));
                     } else {
@@ -1389,9 +1826,49 @@ fn audit_collect_embeds(
                         asset.append("<shader-file>");
                     }
                 }
+                if stage.len > 0 && asset.len > 0 && file_exists(asset) {
+                    var tmp: u8[>..] = [];
+                    if read_file(asset, tmp) {
+                        // Mirror `source_embed_shader_blob`: "GWEB\0" + stage + "\0" + contents
+                        bytes = 6 + stage.len + tmp.len;
+                    }
+                }
             } else {
                 if arg0 >= 0 {
-                    audit_const_string_node(p, arg0, stage);
+                    audit_const_string_node(
+                        p,
+                        parents,
+                        arg0,
+                        src,
+                        stage
+                    );
+                }
+                if source_shader_stage(stage) {
+                    var part = arg1;
+                    var part_buf: u8[>..] = [];
+                    var parts_bytes: i64 = 0;
+                    var part_count: i64 = 0;
+                    var all_ok = true;
+                    while part >= 0 {
+                        part_buf.clear();
+                        if !audit_const_string_node(
+                            p,
+                            parents,
+                            part,
+                            src,
+                            part_buf
+                        ) {
+                            all_ok = false;
+                            break;
+                        }
+                        parts_bytes += part_buf.len;
+                        part_count++;
+                        part = p.nodes[part].next;
+                    }
+                    if all_ok && part_count > 0 {
+                        // Mirror `source_embed_shader_blob`: "GWEB\0" + stage + "\0" + parts joined by '\n'
+                        bytes = 6 + stage.len + parts_bytes + (part_count - 1);
+                    }
                 }
                 asset.append("<inline:");
                 asset.append(if stage.len > 0 { stage[..] } else { "shader" });

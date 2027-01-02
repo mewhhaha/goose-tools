@@ -1,12 +1,15 @@
 """Tests for `goose-tools expand` and `goose-tools audit`."""
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from client import ROOT, TOOL
+
+GOOSEW = shutil.which("goosew") or str(Path(ROOT) / "build" / "goosew")
 
 
 def make_custom_stdlib(base_dir):
@@ -490,7 +493,7 @@ fn main() {
         self.assertIn("match resume_tag", ctr_code)
         self.assertIn("for_i = frame.coro_state.for_i;", ctr_code)
         self.assertIn("for_end = frame.coro_state.for_end;", ctr_code)
-        self.assertIn("while for_i < for_end", ctr_code)
+        self.assertIn("while (resume_tag == 0 && for_i < for_end) || resume_tag == 3", ctr_code)
         self.assertNotIn("let i = for_i;", ctr_code)
 
     def test_unary_cast_precedence_and_nested_negation(self):
@@ -604,6 +607,10 @@ fn main() {
         self.assertEqual(items[0]["name"], "lib_choice")
         self.assertIn("return 77;", items[0]["code"])
         self.assertNotIn("88", items[0]["code"])
+        # Deferred stdlib `const if` range covers through the closing `}` of the else branch.
+        self.assertEqual(items[0]["range"]["start"], {"line": 4, "character": 4})
+        self.assertEqual(items[0]["range"]["end"], {"line": 8, "character": 5})
+        self.assertEqual(items[0]["originRange"], items[0]["range"])
 
     def test_const_expansions_in_cloned_nested_functions(self):
         entry = self.write("""
@@ -699,6 +706,197 @@ fn main() {
         self.assertIn("yield n * 2;", by_name["series"]["code"])
         self.assertEqual(by_name["gen_series<i64>"]["typeArgs"], ["i64"])
         self.assertIn("yield 10;", by_name["gen_series<i64>"]["code"])
+
+    def test_coro_control_flow_multi_yield_continue_nested_loops_and_hoisted_fn(self):
+        entry = self.write("""
+import std;
+
+coro fn two_yields_in_loop(n: i64) -> i64 yield i64 {
+    var log = 0;
+    for i in 0..n {
+        log += 1;
+        yield i;
+        log += 10;
+        yield i + 10;
+        log += 100;
+    }
+    return log;
+}
+
+coro fn skip_one(n: i64) yield i64 {
+    for i in 0..n {
+        var k = 0;
+        while k < 2 {
+            k += 1;
+            if k == 1 { continue; }
+        }
+        if i == 1 { continue; }
+        yield i;
+    }
+}
+
+coro fn grid(n: i64, m: i64) yield i64 {
+    for i in 0..n {
+        for j in 0..m {
+            yield i * 10 + j;
+        }
+    }
+}
+
+coro fn with_helper(n: i64) -> i64 yield i64 {
+    fn double(v: i64) -> i64 {
+        return v * 2;
+    }
+    yield double(n);
+    return double(n + 1);
+}
+
+fn main() {
+    var c1 = two_yields_in_loop { n: 2 };
+    loop {
+        let v, ok = resume(c1);
+        if !ok { break; }
+        print("c1:", v);
+    }
+    print("c1_res:", result(c1));
+
+    var c2 = skip_one { n: 4 };
+    loop {
+        let v, ok = resume(c2);
+        if !ok { break; }
+        print("c2:", v);
+    }
+
+    var c3 = grid { n: 2, m: 3 };
+    loop {
+        let v, ok = resume(c3);
+        if !ok { break; }
+        print("c3:", v);
+    }
+
+    var c4 = with_helper { n: 3 };
+    loop {
+        let v, ok = resume(c4);
+        if !ok { break; }
+        print("c4:", v);
+    }
+    print("c4_res:", result(c4));
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "coro", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        by_name = {it["name"]: it["code"] for it in items}
+        self.assertEqual(set(by_name.keys()), {"two_yields_in_loop", "skip_one", "grid", "with_helper"})
+
+        # 1. Multi-yield loop resumes at exact suspension tag without replaying earlier statements/yields.
+        ty_code = by_name["two_yields_in_loop"]
+        self.assertIn("} else if resume_tag == 3 {", ty_code)
+        self.assertIn("} else if resume_tag == 4 {", ty_code)
+        self.assertNotIn("resume_tag != 3", ty_code)
+
+        # 2. `continue` in lowered `for` advances `for_i`, while inner `while` `continue` does not.
+        sk_code = by_name["skip_one"]
+        self.assertIn("if i == 1 {\n                for_i += 1;\n                continue;\n            }", sk_code)
+        self.assertIn("if k == 1 {\n                    continue;\n                }", sk_code)
+
+        # 3. Nested range loops use disambiguated state slot names consistently in saves and restores.
+        gr_code = by_name["grid"]
+        self.assertIn("frame.coro_state.for_i = for_i;", gr_code)
+        self.assertIn("frame.coro_state.for_i_2 = for_i_2;", gr_code)
+        self.assertIn("frame.coro_state.for_end_2 = for_end_2;", gr_code)
+        self.assertNotIn("frame.coro_state.for_i_2 = for_i;", gr_code)
+
+        # 4. Nested `fn double` is hoisted above `match frame.coro_state.tag`.
+        wh_code = by_name["with_helper"]
+        self.assertLess(wh_code.index("fn double("), wh_code.index("match frame.coro_state.tag"))
+
+        # Runtime equivalence check: compile and run the expanded state machines with goosew!
+        if os.path.exists(GOOSEW):
+            expanded_src = (
+                "import std;\n\n"
+                + "\n\n".join(it["code"] for it in items)
+                + """
+
+fn main() {
+    var c1 = two_yields_in_loop_frame { n: 2, coro_state: default<two_yields_in_loop_state>() };
+    loop {
+        let v, ok = two_yields_in_loop_resume(c1);
+        if !ok { break; }
+        print("c1:", v);
+    }
+    print("c1_res:", two_yields_in_loop_result(c1));
+
+    var c2 = skip_one_frame { n: 4, coro_state: default<skip_one_state>() };
+    loop {
+        let v, ok = skip_one_resume(c2);
+        if !ok { break; }
+        print("c2:", v);
+    }
+
+    var c3 = grid_frame { n: 2, m: 3, coro_state: default<grid_state>() };
+    loop {
+        let v, ok = grid_resume(c3);
+        if !ok { break; }
+        print("c3:", v);
+    }
+
+    var c4 = with_helper_frame { n: 3, coro_state: default<with_helper_state>() };
+    loop {
+        let v, ok = with_helper_resume(c4);
+        if !ok { break; }
+        print("c4:", v);
+    }
+    print("c4_res:", with_helper_result(c4));
+}
+"""
+            )
+            exp_file = self.root / "expanded_coros.goose"
+            exp_file.write_text(expanded_src, encoding="utf-8")
+            env = dict(os.environ, GOOSEW_DAEMON="0")
+            orig_run = subprocess.run([GOOSEW, "--run", str(entry)], env=env, capture_output=True, text=True, timeout=30)
+            exp_run = subprocess.run([GOOSEW, "--run", str(exp_file)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual((orig_run.returncode, orig_run.stderr), (0, ""))
+            self.assertEqual((exp_run.returncode, exp_run.stderr), (0, ""))
+            self.assertEqual(exp_run.stdout, orig_run.stdout)
+
+    def test_callback_helper_preserves_colliding_caller_captures(self):
+        entry = self.write("""
+import std;
+
+fn apply<T, F>(x: T) -> T {
+    return F(x);
+}
+
+fn main() {
+    let x = 5;
+    var acc = 10;
+    let a = apply(10) { v => v + x };
+    let b = apply(20) { v => acc += v; v + acc };
+    print(a, b, acc);
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "generic", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        self.assertEqual(len(items), 2)
+        codes = "\n".join(it["code"] for it in items)
+        self.assertIn("fn __callback_0(v: i64, __cap_x: i64) -> i64", codes)
+        self.assertIn("return v + __cap_x;", codes)
+        self.assertIn("return __callback_0(x, __cap_x);", codes)
+        self.assertIn("fn __callback_0(v: i64, __cap_acc: i64&) -> i64", codes)
+        self.assertIn("return __callback_0(x, __cap_acc);", codes)
+        self.assertNotIn("return v + x;", codes)
+        for it in items:
+            fmt_res = subprocess.run(
+                [TOOL, "fmt"],
+                input=it["code"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(fmt_res.returncode, 0, fmt_res.stderr)
 
 
 class AuditTests(unittest.TestCase):
@@ -1251,6 +1449,149 @@ fn main() {
                 (str(self.root / "a.frag"), "frag"),
                 (str(self.root / "b.vert"), "vert"),
                 ("<inline:comp>", "comp"),
+            ],
+        )
+
+    def test_unchecked_embed_distinguishes_qualified_and_shadowed_user_fns(self):
+        (self.root / "mylib.goose").write_text(
+            """
+namespace mylib;
+
+fn embed_file(p: const u8[:]) -> const u8[:] {
+    return p;
+}
+
+fn embed_shader(p: const u8[:]) -> const u8[:] {
+    return p;
+}
+
+fn inside_ns<T>(x: T) {
+    let a = embed_file("ns_shadowed.txt");
+    print(a, x);
+}
+""",
+            encoding="utf-8",
+        )
+        entry = self.write("""
+import std;
+import mylib;
+
+fn unused_qualified<T>(x: T) {
+    let a = mylib::embed_file("fake1.txt");
+    let b = mylib::embed_shader("fake2.frag");
+    print(a, b, x);
+}
+
+fn unused_local_shadow<T>(x: T) {
+    fn embed_file(p: const u8[:]) -> const u8[:] {
+        return p;
+    }
+    let a = embed_file("local_shadow.txt");
+    print(a, x);
+}
+
+fn main() {}
+""")
+        code, out, err = run_tool("audit", "--fail-on", "embed", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["embeds"], [])
+
+        # Top-level user fn shadowing embed_file must also be ignored.
+        top_shadow = self.write("""
+import std;
+
+fn embed_file(p: const u8[:]) -> const u8[:] {
+    return p;
+}
+
+fn unused<T>(x: T) {
+    let a = embed_file("top_shadow.txt");
+    print(a, x);
+}
+
+fn main() {}
+""")
+        sc, sout, serr = run_tool("audit", "--fail-on", "embed", "--json", top_shadow)
+        self.assertEqual((sc, serr), (0, ""), sout)
+        self.assertEqual(json.loads(sout)["embeds"], [])
+
+        # Namespaced `mylib::embed_file` must NOT hide real bare `embed_file` in another file.
+        (self.root / "real.txt").write_text("real", encoding="utf-8")
+        bare_real = self.write("""
+import std;
+import mylib;
+
+fn unused_real<T>(x: T) {
+    let a = embed_file("real.txt");
+    print(a.len, x);
+}
+
+fn main() {}
+""")
+        rc, rout, rerr = run_tool("audit", "--fail-on", "embed", "--json", bare_real)
+        self.assertEqual((rc, rerr), (1, ""), rout)
+        embeds = json.loads(rout)["embeds"]
+        self.assertEqual(len(embeds), 1)
+        self.assertEqual(embeds[0]["asset"], str(self.root / "real.txt"))
+        self.assertEqual(embeds[0]["bytes"], 4)
+
+    def test_embed_shader_const_resolution_respects_lexical_scope(self):
+        (self.root / "wrong.frag").write_text("wrong\n", encoding="utf-8")
+        (self.root / "real.frag").write_text("void main() {}\n", encoding="utf-8")
+        entry = self.write("""
+import std;
+
+fn earlier_unrelated() {
+    let PATH: const u8[:] = "wrong.frag";
+    print(PATH);
+}
+
+const PATH: const u8[:] = "real.frag";
+
+fn main() {
+    {
+        let PATH: const u8[:] = "wrong.frag";
+        print(PATH);
+    }
+    let s = embed_shader(PATH);
+    print(s.len);
+}
+""")
+        code, out, err = run_tool("audit", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        embeds = json.loads(out)["embeds"]
+        self.assertEqual(len(embeds), 1)
+        self.assertEqual(embeds[0]["asset"], str(self.root / "real.frag"))
+        self.assertEqual(embeds[0]["bytes"], 25)
+
+    def test_uninstantiated_shader_byte_counts_and_backslash_normalization(self):
+        sub = self.root / "sub"
+        sub.mkdir()
+        (sub / "a.txt").write_text("winpath", encoding="utf-8")
+        (sub / "u.frag").write_text("void main() {}\n", encoding="utf-8")
+        entry = self.write(r"""
+import std;
+
+const UPATH: const u8[:] = "sub\\u.frag";
+
+fn unused<T>(x: T) {
+    let f = embed_file("sub\\a.txt");
+    let s1 = embed_shader(UPATH);
+    let s2 = embed_shader("vert", "line1", "line22");
+    print(f.len + s1.len + s2.len, x);
+}
+
+fn main() {}
+""")
+        code, out, err = run_tool("audit", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        embeds = json.loads(out)["embeds"]
+        self.assertEqual(
+            [(e["kind"], e["asset"], e.get("stage", ""), e["bytes"]) for e in embeds],
+            [
+                ("embed_file", str(sub / "a.txt"), "", 7),
+                ("embed_shader", str(sub / "u.frag"), "frag", 25),
+                ("embed_shader", "<inline:vert>", "vert", 22),
             ],
         )
 
