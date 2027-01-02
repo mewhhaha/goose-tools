@@ -9,6 +9,9 @@ if [ "${1-}" = verify-gain ]; then
     shift
     exec bash "$root/bench/run.sh" "$@"
 fi
+if [ "${1-}" = inspect ] || [ "${1-}" = bloat ]; then
+    exec bash "$root/tools/run_tool.sh" "$@"
+fi
 if [ "${1-}" = compile-profile ]; then
     shift
     exec bash "$root/tools/compile_profile.sh" "$@"
