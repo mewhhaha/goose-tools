@@ -12,6 +12,10 @@ fi
 if [ "${1-}" = inspect ] || [ "${1-}" = bloat ]; then
     exec bash "$root/tools/run_tool.sh" "$@"
 fi
+if [ "${1-}" = regions ]; then
+    shift
+    exec bash "$root/tools/regions.sh" "$@"
+fi
 if [ "${1-}" = compile-profile ]; then
     shift
     exec bash "$root/tools/compile_profile.sh" "$@"

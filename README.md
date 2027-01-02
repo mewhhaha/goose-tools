@@ -12,6 +12,7 @@ bin/goose-tools fmt --diff src      # preview the formatting patch
 bin/goose-tools lint src/main.goose # check a program and its imports
 bin/goose-tools inspect src/main.goose # inspect IR, Wasm and AOT x64
 bin/goose-tools bloat src/main.goose   # attribute Wasm and x64 binary size
+bin/goose-tools regions app.goose      # profile & tune Wasm data regions (executes app.goose)
 bin/goose-tools lsp                 # for an editor to start
 ```
 
@@ -215,6 +216,38 @@ bin/goose-tools verify-gain bench.goose --compare-flags "" "--unsafe-no-index-ch
 bin/goose-tools verify-gain bench.goose --compare-goosew /opt/goosew-old /opt/goosew-new --allow-regression-report
 ```
 
+## Region profiler & tuner
+
+For a trusted Goose program, profile and tune Wasm data regions and sparse stacks with:
+
+```sh
+bin/goose-tools regions [--input FILE]... [--args "..."] [--opt -O0|-O2] [--headroom PCT] \
+    [--compare-modes] [--write-profile FILE] [--json] TRUSTED.goose
+```
+
+This separate command compiles and **executes** the trusted program using the cached `goosew` and
+`wtime-aot` toolchain (never downloading during execution). Ordinary `lint` never executes code.
+
+- **Static region map:** Reads `goose.region_table` / `goose.region_meta` and `--dump-ir` to list
+  every persistent global region and scoped stack-region slot with its Goose symbol, type and
+  source location.
+- **Dynamic high-water measurement:** Runs the workload with `--compiler classic` under both
+  Wasm32 fixed regions and Wasm64 sparse stacks (growing capacity automatically on exhaustion and
+  aggregating per-region maxima across repeated `--input FILE` cases and `--args "..."`), captures
+  exact peak bytes vs reserved capacity, and flags unused, underutilized/oversized, near-exhaustion
+  and overflowed regions.
+- **Profile & reserve recommendations:** Computes tuned `--wasm-region-profile` weights from Wasm32
+  peaks (and `--wasm-max-pages` when default 16 MiB is insufficient) plus `--wasm-stack-reserve`
+  from Wasm64 sparse-stack peaks with configurable `--headroom PCT` (default 25%), writes the
+  profile via `--write-profile FILE` (refusing to overwrite sources or inputs), and validates that
+  both tuned builds compile and produce identical stdout and stderr.
+- **Mode comparison (`--compare-modes`):** Compares Wasm size, ELF size, memory bank count,
+  isolated guest peak RSS and wall/CPU time across `--compiler classic` builds of
+  `--wasm-fixed-regions`, tuned `--wasm-fixed-regions --wasm-region-profile ...`,
+  `--wasm-sparse-stacks` and `--wasm-multi-memory`, checking identical stdout and stderr on every
+  warmup and timed execution.
+- **Structured output (`--json`):** Emits the full static map, high-water measurements,
+  recommendations and mode comparison as JSON.
 ## Language server
 
 It checks programs with goosew's own front end, so an editor shows the errors that `goosew --check` would. It has:
@@ -520,6 +553,7 @@ python3 tests/test_performance.py
 python3 tests/test_verify_gain.py
 python3 tests/test_costs.py
 python3 tests/test_compile_profile.py
+python3 tests/test_regions.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.
