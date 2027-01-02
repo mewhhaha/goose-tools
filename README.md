@@ -147,12 +147,9 @@ See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
 For a trusted, standalone benchmark, [verify the actual patch](PERFORMANCE.md#check-a-workload-before-taking-a-patch)
 with `bin/goose-tools verify-gain /path/to/bench.goose --diff`.
 This separate command **executes** the benchmark. Ordinary lint never does.
-Repeat `--input FILE` to test different stdin cases independently. The whole
-patch and every edit must pass in both compiler profiles on each input.
-For up to four edits it tests every way to add one edit. It withholds
-the patch if output changes, if the gains are inconsistent or if the 90th
-percentile gets slower. Use `--json` to see the raw timings. Allow for
-startup cost and choose inputs that represent your workload.
+It also supports general A/B verification across source files, multi-file patches,
+Git revisions, `goosew` codegen flags and compiler binaries; see
+[Verify performance gains](#verify-performance-gains).
 
 Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
 Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.
@@ -171,12 +168,52 @@ bin/goose-tools lint --json tests/performance/disjoint.goose
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte
 order and recheck the result.
 
-`--advice` enables 90 more rules for loop work, buffers, materialization, repeated passes and
-dictionaries. Some observations describe a cost without recommending a substitution. For example,
+`--advice` enables 104 more rules for loop work, buffers, materialization, repeated passes,
+dictionaries, bounds, layout, stdlib reuse and control cost. Some observations describe a cost without recommending a substitution. For example,
 pre-sizing a conversion loop can add an initialization pass even on large inputs. Advice never
 carries edits or affects the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from
 the compiler diagnostics. Editor formatting, including on save, uses the [same layout](STYLE.md) as `fmt`.
+
+## Verify performance gains
+
+`bin/goose-tools verify-gain` compiles and **executes** trusted local Goose benchmarks on Linux x86-64
+using strict paired A/B gating. Ordinary `lint` never executes code. Every mode stages variants in a
+private temporary directory with identical relative paths, never mutates source files or Git state,
+requires identical nonempty stdout, empty stderr and exit status 0 across all warm-ups and measured
+pairs, rejects identical Wasm/ELF builds, and gates every profile, input, execution order
+(`original-first`, `edited-first`) and metric (elapsed, child CPU) on split-half consistency and
+nearest-rank p90 non-regression.
+
+| Mode | Command | What it compares |
+| --- | --- | --- |
+| Lint edits (default) | `verify-gain bench.goose [--diff]` | CLI performance edits on one standalone file (all subsets up to 4 edits) |
+| Source files | `verify-gain --compare-file BEFORE.goose AFTER.goose` | Two `.goose` source files directly |
+| Multi-file patch | `verify-gain entry.goose --patch change.diff` | Isolated scratch copy of a project before and after `git apply` |
+| Git revisions | `verify-gain entry.goose --compare-git BASE_REF [--head-ref HEAD_REF]` | `git archive` of `BASE_REF` against the working tree or `HEAD_REF` |
+| Codegen flags | `verify-gain entry.goose --compare-flags FLAGS_A FLAGS_B` | Same target compiled with two validated `goosew` flag strings |
+| Compiler upgrade | `verify-gain entry.goose --compare-goosew GOOSEW_A GOOSEW_B` | Same target compiled with two `goosew` compiler binaries |
+
+Common options:
+
+- `--profiles LIST`: comma-separated profiles from `-O0`, `-O1`, `-O2` (default `-O0,-O2`; e.g. `--profiles -O2` for `-O2`-only flags such as `--wasm-word-views`).
+- `--rounds N`: even number of paired rounds, at least 32 (default 32).
+- `--input FILE`: feed `FILE` on stdin; repeat to require independent agreement and gain on every case.
+- `--args "..."`: extra runtime argv passed to the compiled benchmark after `--`.
+- `--project-dir DIR`: explicit project root for multi-file staging (defaults to the entry directory, or Git root for `--compare-git`).
+- `--goosew-flags "..."`: common validated `goosew` codegen flags applied to both sides in non-lint modes (disallowed with `--compare-flags` and `--diff`).
+- `--json`: emit full samples, per-order medians, p90, split halves, compiler/source/Wasm/ELF/stdout SHA-256 digests and profiles.
+- `--diff`: in default lint mode only, write the verified CLI patch to stdout if and only if every check passes.
+- `--allow-regression-report`: exit 0 after a clean measurement even when gain is unconfirmed (output mismatches and errors still exit 2; incompatible with `--diff`).
+
+```sh
+bin/goose-tools verify-gain bench.goose --diff >build/bench.patch
+bin/goose-tools verify-gain --compare-file before.goose after.goose --rounds 48 --json
+bin/goose-tools verify-gain src/entry.goose --patch fix.diff --project-dir . --input case.bin
+bin/goose-tools verify-gain src/entry.goose --compare-git HEAD~1 --args "10000"
+bin/goose-tools verify-gain bench.goose --compare-flags "" "--unsafe-no-index-checks" --profiles -O2
+bin/goose-tools verify-gain bench.goose --compare-goosew /opt/goosew-old /opt/goosew-new --allow-regression-report
+```
 
 ## Language server
 
@@ -443,6 +480,34 @@ bin/goose-tools bloat --wasm-only --json main.goose
 
 `bloat` accepts `--opt -O0|-O2`, `--top N` (`0` for all), `--group-by fn|file|origin|section`, `--wasm-only`, repeatable `--goosew-flag FLAG`, and `--json`. `--group-by origin` attributes generic specializations back to their generic declarations using `--dump-ir` `origin` chains and reports `const for` and `inline` expansions. `--group-by section` breaks down Wasm sections, ELF segments, and `embed_file` / `embed_shader` payloads inside Wasm data segments.
 
+## Compile profiler
+
+`bin/goose-tools compile-profile [--opt -O0|-O2] [--cache-dir DIR] [--explain-cache] [--check-warm] [--compare-edit FILE=MODIFIED_FILE | --snapshot-before FILE] [--top N] [--rounds N] [--json] ENTRY.goose`
+profiles `goosew` compile phases, AST/generic/lifetime complexity, and incremental cache behavior.
+It **does not execute** the compiled target program (it only invokes `goosew` in compilation, `--check`,
+and `--dump-ir` modes). However, `goosew` itself runs with the caller's filesystem and environment access,
+reads `embed_file` paths, and can fetch remote package imports, so run `compile-profile` only on trusted
+inputs or inside an isolated environment.
+
+- **Phase timings** (`--rounds N` for median/min/max): parse, typecheck, lifetime, optimize, and backend times
+  in ms and % share, plus node, type, function, source-file, and Wasm module sizes.
+- **Complexity attribution**: top source files by AST nodes/declarations/emitted functions, top functions by AST
+  nodes and decoded Wasm body bytes (`--wasm-names`), generic monomorphization fan-out grouped back to each
+  generic `origin`, `const if` / `const for` expansion pressure relative to `expansion_limit` (100,000), and
+  lifetime-checker signals (`F_CHECKFREE`, reference-parameter and `root struct` density, recursive call-graph
+  SCCs, and `lifetime_ns` share of check time).
+- **Incremental cache & lifetime-island analysis** (`--cache-dir DIR`, `--explain-cache`, `--check-warm`,
+  `--compare-edit FILE=MODIFIED_FILE`, `--snapshot-before FILE`): inspects `m_*.manifest`, `l_*.life`, and
+  `is_*.isl`/`.isld` before and after builds, verifies cold-vs-warm hits, and attributes invalidations to exact
+  changed sources/`.build`/`embed_file` entries, token-identical comment edits, global/type/signature vs body-only
+  changes, `F_CHECKFREE` presence, or build-flag changes.
+
+```sh
+bin/goose-tools compile-profile --rounds 3 --top 10 src/main.goose
+bin/goose-tools compile-profile --check-warm tests/performance/costs.goose
+bin/goose-tools compile-profile --cache-dir build/cache --explain-cache src/main.goose
+bin/goose-tools compile-profile --compare-edit lib.goose=lib_v2.goose --json main.goose
+```
 ## Tests
 
 ```sh
@@ -452,7 +517,9 @@ python3 tests/test_format.py
 python3 tests/test_lsp.py
 python3 tests/test_lint.py
 python3 tests/test_performance.py
+python3 tests/test_verify_gain.py
 python3 tests/test_costs.py
+python3 tests/test_compile_profile.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.
