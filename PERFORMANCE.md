@@ -15,7 +15,7 @@ bin/goose-tools lint --advice tests/performance/controls.goose   # clean, exit 0
 
 The [CLI reference](README.md#linter) describes compiler diagnostics, exit codes and UTF-8 byte ranges.
 A type or lifetime error suppresses the performance pass. The 30 warnings below affect the exit
-status. The 90 suggestions require `--advice`, carry severity `advice`, never include a fix and do
+status. The 104 suggestions require `--advice`, carry severity `advice`, never include a fix and do
 not affect the exit status. Each message identifies the work visible at the site, if it executes.
 Profile a representative input before adopting an alternative.
 
@@ -1207,6 +1207,40 @@ table from 8 to 16 slots. Assigning through `get` instead of inserting on a hit 
 make the opposite change. The [differential tests](tests/performance/differential.py)
 check that the keys and values still agree while the slot counts differ. These cases
 never receive edits.
+
+### Bounds and checkfree
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `unproven-loop-index` | A dynamic index or slice inside a loop retains runtime bounds checks. Consider a typed index, a hoisted length guard or direct element iteration. |
+| `checkfree-blocker` | An unproven index, slice or non-checkfree helper call blocks `checkfree` execution in a `checkfree` or typed-index function. |
+
+### Layout and copies
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `large-value-param` | A read-only fixed-size struct parameter of at least 64 bytes is copied by value. Consider passing `const T&`. |
+| `struct-padding-hole` | Explicit alignment `pad` fields inflate a packed struct’s size. Grouping fields by descending natural alignment reduces padding bytes and shrinks the struct’s real size. |
+| `variable-layout-field` | A variable-size field makes a struct non-fixed while used as an array or slice element, disallowing constant-time indexing and `pop`. |
+
+### Loop scratch and stdlib
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `loop-scratch-buffer` | A local growable array is reinitialized and grown inside a loop without escaping. Hoist it before the loop and call `clear()` each iteration. |
+| `loop-regex-compile` | Single-argument `regex::compile` rebuilds the pattern automaton from a loop-invariant pattern every iteration. Compile once before the loop. |
+| `loop-json-parse` | `json::parse` reparses a loop-invariant byte slice every iteration. Parse once before the loop. |
+| `loop-csv-parse` | `csv::each_record` rescans a loop-invariant CSV slice every iteration. Parse once before the loop. |
+| `loop-pool-churn` | A fixed-size `slice_pool` or `slot_pool` allocation is freed on every path in the same loop iteration. Hoist the allocation outside the loop and overwrite or reset reused elements. |
+
+### Scalar, defer and coroutine cost
+
+| Rule | Evidence and alternative to measure |
+| --- | --- |
+| `loop-invariant-div` | Unconditional integer division or remainder inside a loop uses a loop-invariant non-power-of-two divisor. Hoist invariant work behind a non-empty loop guard, preserving zero-trip and divide-by-zero checks. |
+| `signed-pow2-div` | Signed integer division by a positive power of two inside a loop retains signed division fixup. For nonnegative values, unsigned conversion or shifting avoids division. |
+| `loop-defer-unwind` | A `defer` statement inside a multi-exit loop body duplicates cleanup across `continue`, `break`, `return` and fallthrough paths. Hoist cleanup or reset explicitly. |
+| `coro-yield-live-frame` | A local fixed array or struct of at least 64 bytes stays live across a `yield`, inflating the saved coroutine frame. |
 
 ## Limits and reproduction
 
