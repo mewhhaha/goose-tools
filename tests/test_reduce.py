@@ -201,15 +201,24 @@ class SyntaxSpans(unittest.TestCase):
         )
         self.assertIn("variants", lists_by_kind)
 
-        # Verify relative import flag on `import .helper;`
-        rel_src = b"import .helper;\nimport std;\nfn main() {}\n"
+        # Verify relative import, spaced import tokens, and sourced package import.
+        rel_src = (
+            b"import .helper;\n"
+            b"import foo /* note */ . bar;\n"
+            b'import pkg from "./vendor";\n'
+            b"import std;\n"
+            b"fn main() {}\n"
+        )
         rcode, rout, rerr = run_tool("syntax-spans", "-", stdin=rel_src)
         self.assertEqual((rcode, rerr), (0, ""))
         rdata = json.loads(rout)
         self.assertTrue(rdata["ok"])
         self.assertTrue(rdata["decls"][0].get("relative"))
         self.assertEqual(rdata["decls"][0]["name"], "helper")
-        self.assertFalse(rdata["decls"][1].get("relative", False))
+        self.assertEqual(rdata["decls"][1]["name"], "foo.bar")
+        self.assertEqual(rdata["decls"][2]["name"], "pkg")
+        self.assertEqual(rdata["decls"][2].get("source"), '"./vendor"')
+        self.assertFalse(rdata["decls"][3].get("relative", False))
 
         # Verify standalone block was classified as `block`.
         block_kinds = [b["kind"] for b in data["blocks"]]
@@ -1445,6 +1454,293 @@ grep -q "from_sub" "$f" && grep -q "gen_num" "$f"
         self.assertEqual((code, err), (0, ""))
         self.assertIn("keep_nul", out)
         self.assertNotIn("Traceback", err)
+
+    def test_local_package_import_with_build_file_fallback(self):
+        # Regression for P1 #1: `import pkg from "./vendor";` copies vendor/pkg.goose,
+        # vendor/pkg.build, and package-internal imports even without `--wasm-deps`.
+        self.write(
+            "pkgproj/vendor/util.goose",
+            "struct PkgType { n: i64 }\nfn util_v() -> PkgType { return PkgType { n: 9 }; }\n",
+        )
+        self.write(
+            "pkgproj/vendor/mylib.goose",
+            "import util;\nfn lib_v() -> PkgType { return util_v(); }\n",
+        )
+        self.write("pkgproj/vendor/mylib.build", "main_thread_only = true;\n")
+        entry = self.write(
+            "pkgproj/entry.goose",
+            'import mylib from "./vendor";\n'
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let bad: bool = lib_v();\n"
+            "    print(bad);\n"
+            "}\n",
+        )
+        # First verify via --cmd (no GOOSEW -> pure BFS fallback!) that vendor files
+        # including mylib.build and util.goose were staged as isolated copies.
+        oracle = self.write(
+            "check_pkg_bfs.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/vendor/mylib.goose" ] && [ ! -L "$d/vendor/mylib.goose" ] || exit 1
+[ -f "$d/vendor/mylib.build" ] && [ ! -L "$d/vendor/mylib.build" ] || exit 1
+[ -f "$d/vendor/util.goose" ] && [ ! -L "$d/vendor/util.goose" ] || exit 1
+grep -q "lib_v" "$f"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool("reduce", "--cmd", f"{oracle} {{file}}", entry)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("lib_v", out)
+        self.assertNotIn("dead", out)
+
+        # Also verify with real goosew --crash --check-only!
+        code2, out2, err2 = run_tool(
+            "reduce", "--crash", "--check-only", "--match", "PkgType", entry
+        )
+        self.assertEqual((code2, err2), (0, ""))
+        self.assertIn('import mylib from "./vendor";', out2)
+        self.assertNotIn("dead", out2)
+
+    def test_stages_embed_shader_even_when_wasm_deps_succeeds(self):
+        # Regression for P1 #2: `embed_shader("tri.vert")` is not emitted by
+        # `goosew --wasm-deps`, so staging must discover and copy it explicitly.
+        self.write("shproj/tri.vert", "#version 450\nvoid main() {}\n")
+        entry = self.write(
+            "shproj/entry.goose",
+            "fn dead() -> i64 { return 1; }\n"
+            "fn main() {\n"
+            '    let bad: bool = embed_shader("tri.vert").len;\n'
+            "    print(bad);\n"
+            "}\n",
+        )
+        oracle = self.write(
+            "check_shader.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/tri.vert" ] && [ ! -L "$d/tri.vert" ] || exit 1
+out=$("$GOOSEW" --check "$f" 2>&1)
+[ "$?" -ne 0 ] || exit 1
+printf "%s" "$out" | grep -q "cannot open embedded shader" && exit 1
+printf "%s" "$out" | grep -q "got .i64., expected .bool."
+""",
+            executable=True,
+        )
+        code, out, err = run_tool(
+            "reduce", "--cmd", f"{oracle} {{file}} # $GOOSEW", entry
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("embed_shader", out)
+        self.assertNotIn("dead", out)
+
+    def test_resolves_const_embed_file_and_embed_shader_paths(self):
+        # Regression for P2 #3: chained immutable `const`/`let` aliases and parens
+        # in `embed_file(expr)` and `embed_shader(expr)` are resolved during BFS staging.
+        self.write("cembed/payload.txt", "const-payload")
+        self.write("cembed/fx.frag", "#version 450\nvoid main() {}\n")
+        entry = self.write(
+            "cembed/entry.goose",
+            'const RAW_DATA: const u8[:] = "payload.txt";\n'
+            "let DATA_ALIAS = (RAW_DATA);\n"
+            'const SHADER_PATH = ("fx.frag");\n'
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let a = embed_file((DATA_ALIAS));\n"
+            "    let b = embed_shader(SHADER_PATH);\n"
+            "    print(a.len + b.len);\n"
+            "}\n",
+        )
+        # Pure --cmd (no GOOSEW -> forces fallback BFS resolution!).
+        oracle = self.write(
+            "check_const_embed.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/payload.txt" ] || exit 1
+[ -f "$d/fx.frag" ] || exit 1
+grep -q "embed_file" "$f" && grep -q "embed_shader" "$f"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool("reduce", "--cmd", f"{oracle} {{file}}", entry)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("embed_file", out)
+        self.assertIn("embed_shader", out)
+        self.assertNotIn("dead", out)
+
+    def test_spaced_import_tokens_resolve_cleanly(self):
+        # Regression for P2 #4: `import sub /* c */ . mod;` resolves to `sub/mod.goose`.
+        self.write("spimp/sub/mod.goose", "fn sub_v() -> i64 { return 3; }\n")
+        entry = self.write(
+            "spimp/entry.goose",
+            "import sub /* comment */ . mod;\n"
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let keep_sp = sub_v();\n"
+            "    print(keep_sp);\n"
+            "}\n",
+        )
+        oracle = self.write(
+            "check_spimp.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/sub/mod.goose" ] || exit 1
+grep -q "keep_sp" "$f"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool("reduce", "--cmd", f"{oracle} {{file}}", entry)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("keep_sp", out)
+        self.assertNotIn("dead", out)
+
+    def test_keeps_project_local_symlink_pointing_into_stdlib(self):
+        # Regression for P2 #5: a project-local symlink `data.txt -> build/stdlib/std.goose`
+        # referenced by `embed_file("data.txt")` must still be copied into staging.
+        stdlib_file = ROOT / "build/stdlib/std.goose"
+        self.assertTrue(stdlib_file.is_file())
+        proj = self.root / "stdalias"
+        proj.mkdir()
+        (proj / "data.txt").symlink_to(stdlib_file)
+        entry = self.write(
+            "stdalias/entry.goose",
+            "fn dead() {}\n"
+            "fn main() {\n"
+            '    let bad: bool = embed_file("data.txt").len;\n'
+            "    print(bad);\n"
+            "}\n",
+        )
+        oracle = self.write(
+            "check_stdalias.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/data.txt" ] && [ ! -L "$d/data.txt" ] || exit 1
+out=$("$GOOSEW" --check "$f" 2>&1)
+[ "$?" -ne 0 ] || exit 1
+printf "%s" "$out" | grep -q "cannot open embedded file" && exit 1
+printf "%s" "$out" | grep -q "got .i64., expected .bool."
+""",
+            executable=True,
+        )
+        code, out, err = run_tool(
+            "reduce", "--cmd", f"{oracle} {{file}} # $GOOSEW", entry
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("embed_file", out)
+        self.assertNotIn("dead", out)
+
+    def test_preserves_explicitly_referenced_companion_build_paths(self):
+        # Regression for P2 #6: companion `.build` is copied to candidate stem AND
+        # explicit embeds referencing a symlink to it (`cfg.txt`) or the original
+        # renamed `.build` (`bad name.build`) remain staged at their referenced paths.
+        self.write("bref/bad name.build", "main_thread_only = true;\n")
+        (self.root / "bref/cfg.txt").symlink_to(self.root / "bref/bad name.build")
+        entry = self.write(
+            "bref/bad name.goose",
+            "fn dead() {}\n"
+            "fn main() {\n"
+            '    let a = embed_file("cfg.txt");\n'
+            '    let b = embed_file("bad name.build");\n'
+            "    let bad: bool = a.len + b.len;\n"
+            "    print(bad);\n"
+            "}\n",
+        )
+        oracle = self.write(
+            "check_bref.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/cfg.txt" ] && [ -f "$d/bad name.build" ] || exit 1
+out=$("$GOOSEW" --check "$f" 2>&1)
+[ "$?" -ne 0 ] || exit 1
+printf "%s" "$out" | grep -q "cannot open embedded file" && exit 1
+printf "%s" "$out" | grep -q "got .i64., expected .bool."
+""",
+            executable=True,
+        )
+        code, out, err = run_tool(
+            "reduce", "--cmd", f"{oracle} {{file}} # $GOOSEW", entry
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("embed_file", out)
+        self.assertNotIn("dead", out)
+
+    def test_preserves_filesystem_semantics_for_symlinked_entry_path(self):
+        # Regression for P2 #7: `link/../sub/entry.goose` where `link -> real/sub`
+        # resolves via POSIX filesystem semantics instead of collapsing `link/..` lexically.
+        self.write("fssem/real/sub/dep.goose", "fn dep_v() -> i64 { return 7; }\n")
+        self.write(
+            "fssem/real/sub/entry.goose",
+            "import dep;\n"
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let bad: bool = dep_v();\n"
+            "    print(bad);\n"
+            "}\n",
+        )
+        (self.root / "fssem/link").symlink_to(self.root / "fssem/real/sub")
+        via_symlink = self.root / "fssem/link/../sub/entry.goose"
+        code, out, err = run_tool(
+            "reduce",
+            "--crash",
+            "--check-only",
+            "--match",
+            "got .i64., expected .bool.",
+            via_symlink,
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("dep_v", out)
+        self.assertNotIn("dead", out)
+
+    def test_escaped_quotes_in_backticks_and_quoted_heredocs(self):
+        # Regression for P2 #8 (escaped quotes inside double-quoted backticks)
+        # and P3 #9 (literal path substitution inside quoted heredocs).
+        spaced_tmp = self.root / "bt heredoc spaces"
+        spaced_tmp.mkdir()
+        entry = self.write(
+            "bt_hd.goose",
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let keep_bthd = 1;\n"
+            "}\n",
+        )
+        env = dict(os.environ, TMPDIR=str(spaced_tmp))
+        heredoc_squote = (
+            f"{sys.executable} - <<'EOF'\n"
+            'import pathlib, sys\n'
+            'sys.exit(0 if "keep_bthd" in pathlib.Path("{file}").read_text() else 1)\n'
+            "EOF"
+        )
+        heredoc_dquote = (
+            'p=$(cat <<"EOF"\n'
+            "{file}\n"
+            "EOF\n"
+            ')\n'
+            'grep -q keep_bthd "$p"'
+        )
+        heredoc_tab_escaped = (
+            "p=$(cat <<-\\EOF\n"
+            "\t{file}\n"
+            "\tEOF\n"
+            ")\n"
+            'p=${p#\t}\n'
+            'grep -q keep_bthd "$p"'
+        )
+        for cmd in (
+            r'test -d "`dirname \"{file}\"`" && grep -q keep_bthd "{file}"',
+            heredoc_squote,
+            heredoc_dquote,
+            heredoc_tab_escaped,
+        ):
+            with self.subTest(cmd=cmd):
+                code, out, err = run_tool("reduce", "--cmd", cmd, entry, env=env)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("keep_bthd", out)
+                self.assertNotIn("dead", out)
 
 
 if __name__ == "__main__":

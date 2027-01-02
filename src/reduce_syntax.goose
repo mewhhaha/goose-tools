@@ -736,12 +736,29 @@ fn emit_syntax_spans(raw: const u8[:], out: u8[>..]&) {
             let d = tree.decls[di];
             if d.kind == syn::D_IMPORT {
                 out.append("{\"kind\":\"import\",\"name\":");
-                let imp_name = if d.name >= 0 && d.header >= d.name && d.header < ntoks {
-                    src[l.toks[d.name].start..l.toks[d.header].end]
-                } else { "" };
-                put_string(out, imp_name);
+                var imp_buf: u8[>..] = [];
+                if d.name >= 0 && d.header >= d.name && d.header < ntoks {
+                    var ip = d.name;
+                    while ip <= d.header {
+                        if l.toks[ip].kind == syn::T_IDENT {
+                            if imp_buf.len > 0 {
+                                imp_buf.push('.');
+                            }
+                            imp_buf.append(tok_text(src, l, ip));
+                        }
+                        ip++;
+                    }
+                }
+                put_string(out, imp_buf);
                 if d.name > first && l.toks[d.name - 1].kind == syn::T_DOT {
                     out.append(",\"relative\":true");
+                }
+                if d.header + 2 <= last &&
+                    l.toks[d.header + 1].kind == syn::T_IDENT &&
+                    tok_text(src, l, d.header + 1) == "from" &&
+                    l.toks[d.header + 2].kind == syn::T_STR {
+                    out.append(",\"source\":");
+                    put_string(out, tok_text(src, l, d.header + 2));
                 }
                 format(
                     out,

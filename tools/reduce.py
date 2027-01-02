@@ -30,7 +30,13 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TOOL = ROOT / "bin/goose-tools"
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.goose$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:]*(?:<.*>)?$")
-EMBED_FILE_RE = re.compile(rb'\bembed_file\s*\(\s*"([^"\\\r\n]+)"\s*\)')
+SIMPLE_BIND_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?$")
+EMBED_CALL_LIT_RE = re.compile(rb'\bembed_(?:file|shader)\s*\(\s*"([^"\\\r\n]+)"\s*\)')
+CONST_BIND_RE = re.compile(
+    r"^\s*(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?)"
+    r"(?:\s*:\s*[^=]+?)?\s*=\s*(.+?)\s*;?\s*$",
+    re.DOTALL,
+)
 REL_IMPORT_RE = re.compile(rb"^import\s*\.")
 SINGLE_VALUE_OPTS = frozenset({
     "--cmd", "--match", "--stdlib", "--timeout", "--max-steps", "--output",
@@ -113,19 +119,79 @@ class Oracle:
         raise NotImplementedError
 
 
-def expand_file_placeholder(shell_cmd: str, _candidate: Path | None = None) -> str:
-    """Replace `{file}` using `$GOOSE_REDUCE_FILE`, tracking nested POSIX shell quoting."""
+def _parse_heredoc_op(shell_cmd: str, i: int) -> tuple[str, bool, bool, int] | None:
+    """Parse `<<[-]?word` starting at `i` (at `<<`). Returns (delim, strip_tabs, is_quoted, end)."""
+    n = len(shell_cmd)
+    if not shell_cmd.startswith("<<", i) or shell_cmd.startswith("<<<", i):
+        return None
+    j = i + 2
+    strip_tabs = False
+    if j < n and shell_cmd[j] == "-":
+        strip_tabs = True
+        j += 1
+    while j < n and shell_cmd[j] in (" ", "\t"):
+        j += 1
+    if j >= n:
+        return None
+    delim_chars: list[str] = []
+    is_quoted = False
+    stop_chars = set(" \t\r\n;|&()<>")
+    while j < n and shell_cmd[j] not in stop_chars:
+        ch = shell_cmd[j]
+        if ch == "\\":
+            is_quoted = True
+            if j + 1 < n and shell_cmd[j + 1] != "\n":
+                delim_chars.append(shell_cmd[j + 1])
+                j += 2
+            else:
+                j += 1
+        elif ch == "'":
+            is_quoted = True
+            j += 1
+            while j < n and shell_cmd[j] != "'":
+                delim_chars.append(shell_cmd[j])
+                j += 1
+            if j < n:
+                j += 1
+        elif ch == '"':
+            is_quoted = True
+            j += 1
+            while j < n and shell_cmd[j] != '"':
+                if shell_cmd[j] == "\\" and j + 1 < n and shell_cmd[j + 1] in ('"', "\\", "$", "`"):
+                    delim_chars.append(shell_cmd[j + 1])
+                    j += 2
+                else:
+                    delim_chars.append(shell_cmd[j])
+                    j += 1
+            if j < n:
+                j += 1
+        else:
+            delim_chars.append(ch)
+            j += 1
+    delim = "".join(delim_chars)
+    if not delim:
+        return None
+    return delim, strip_tabs, is_quoted, j
+
+
+def expand_file_placeholder(shell_cmd: str, candidate: Path) -> str:
+    """Replace `{file}` using `$GOOSE_REDUCE_FILE` (or literal path in quoted heredocs)."""
+    path_str = str(candidate)
     out: list[str] = []
     stack: list[str] = ["normal"]
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     i = 0
     n = len(shell_cmd)
     while i < n:
         top = stack[-1]
         if shell_cmd.startswith("{file}", i):
-            if top == "dquote":
+            if top in ("dquote", "bquote_dquote"):
                 out.append("${GOOSE_REDUCE_FILE}")
             elif top == "squote":
-                out.append('\'"${GOOSE_REDUCE_FILE}"\'')
+                if "bquote" in stack and "dquote" in stack:
+                    out.append('\'\\"${GOOSE_REDUCE_FILE}\\"\'')
+                else:
+                    out.append('\'"${GOOSE_REDUCE_FILE}"\'')
             elif top == "bquote" and "dquote" in stack:
                 out.append('\\"${GOOSE_REDUCE_FILE}\\"')
             else:
@@ -136,6 +202,24 @@ def expand_file_placeholder(shell_cmd: str, _candidate: Path | None = None) -> s
         if top == "squote":
             if ch == "'":
                 stack.pop()
+            out.append(ch)
+            i += 1
+        elif top == "bquote_dquote":
+            if ch == "\\" and i + 1 < n:
+                nxt = shell_cmd[i + 1]
+                out.append(shell_cmd[i:i + 2])
+                i += 2
+                if nxt == '"':
+                    stack.pop()
+                continue
+            if ch == "`":
+                # Unclosed inner escaped quote before closing backtick.
+                stack.pop()
+                if stack and stack[-1] == "bquote":
+                    stack.pop()
+                out.append(ch)
+                i += 1
+                continue
             out.append(ch)
             i += 1
         elif top == "dquote":
@@ -159,10 +243,49 @@ def expand_file_placeholder(shell_cmd: str, _candidate: Path | None = None) -> s
                 out.append(ch)
                 i += 1
         else:  # normal, cmdsub, paren, bquote
+            if top == "bquote" and "dquote" in stack and ch == "\\" and i + 1 < n:
+                nxt = shell_cmd[i + 1]
+                out.append(shell_cmd[i:i + 2])
+                i += 2
+                if nxt == '"':
+                    stack.append("bquote_dquote")
+                continue
             if ch == "\\" and i + 1 < n:
                 out.append(shell_cmd[i:i + 2])
                 i += 2
                 continue
+            if ch == "\n" and pending_heredocs:
+                out.append(ch)
+                i += 1
+                for delim, strip_tabs, is_quoted in pending_heredocs:
+                    while i < n:
+                        nl = shell_cmd.find("\n", i)
+                        if nl < 0:
+                            line = shell_cmd[i:]
+                            i = n
+                        else:
+                            line = shell_cmd[i:nl + 1]
+                            i = nl + 1
+                        body_check = line.rstrip("\r\n")
+                        if strip_tabs:
+                            body_check = body_check.lstrip("\t")
+                        if body_check == delim:
+                            out.append(line)
+                            break
+                        if is_quoted:
+                            out.append(line.replace("{file}", path_str))
+                        else:
+                            out.append(line.replace("{file}", "${GOOSE_REDUCE_FILE}"))
+                pending_heredocs.clear()
+                continue
+            if top != "bquote" and shell_cmd.startswith("<<", i):
+                parsed_hd = _parse_heredoc_op(shell_cmd, i)
+                if parsed_hd is not None:
+                    delim, strip_tabs, is_quoted, end_idx = parsed_hd
+                    pending_heredocs.append((delim, strip_tabs, is_quoted))
+                    out.append(shell_cmd[i:end_idx])
+                    i = end_idx
+                    continue
             if ch == "'":
                 stack.append("squote")
                 out.append(ch)
@@ -1564,13 +1687,17 @@ def choose_candidate_name(entry: Path) -> str:
 
 
 def _stdlib_roots(goosew: str | None, stdlib: str | None) -> list[Path]:
-    """Return resolved stdlib directories to exclude from project staging."""
+    """Return logical and resolved stdlib directories to exclude compiler stdlib files."""
     roots: list[Path] = []
     seen: set[Path] = set()
 
     def add(p: Path | None) -> None:
         if p is None:
             return
+        for cand in (Path(os.path.normpath(os.path.abspath(str(p)))),):
+            if cand not in seen:
+                seen.add(cand)
+                roots.append(cand)
         try:
             rp = p.resolve()
         except OSError:
@@ -1586,6 +1713,9 @@ def _stdlib_roots(goosew: str | None, stdlib: str | None) -> list[Path]:
             gdir = Path(goosew).resolve().parent
             add(gdir / "stdlib")
             add(gdir.parent / "stdlib")
+            gdir_log = Path(os.path.normpath(os.path.abspath(goosew))).parent
+            add(gdir_log / "stdlib")
+            add(gdir_log.parent / "stdlib")
         except OSError:
             pass
     env_stdlib = os.environ.get("GOOSE_TOOLS_STDLIB")
@@ -1601,9 +1731,194 @@ def _is_under_any(path: Path, roots: list[Path]) -> bool:
     return any(r == path or r in path.parents for r in roots)
 
 
-def _logical_abspath(path: Path) -> Path:
-    """Return an absolute path with `.` / `..` normalized without resolving symlinks."""
-    return Path(os.path.normpath(os.path.abspath(str(path))))
+def _is_stdlib_logical_path(logical_path: Path, stdlib_roots: list[Path]) -> bool:
+    """Check if `logical_path` lives inside a stdlib directory without dereferencing a file symlink."""
+    if _is_under_any(logical_path, stdlib_roots):
+        return True
+    try:
+        parent_real = Path(os.path.realpath(str(logical_path.parent)))
+    except OSError:
+        return False
+    return _is_under_any(parent_real / logical_path.name, stdlib_roots)
+
+
+def _entry_logical_path(entry: Path) -> Path:
+    """Resolve `entry.parent` with real filesystem semantics while keeping `entry.name`."""
+    parent_real = Path(os.path.realpath(str(entry.parent)))
+    return parent_real / entry.name
+
+
+def decode_goose_string_literal(raw: str) -> str | None:
+    """Decode a Goose string literal (`"..."` or `\"\"\"...\"\"\"`), or return None."""
+    s = raw.strip()
+    if len(s) >= 6 and s.startswith('"""') and s.endswith('"""'):
+        inner = s[3:-3]
+        if "\n" not in inner:
+            return inner
+        nl = inner.find("\n")
+        if inner[:nl].strip(" \t\r"):
+            return None
+        rest = inner[nl + 1:]
+        last_nl = rest.rfind("\n")
+        if last_nl < 0:
+            margin = rest
+            body_lines: list[str] = []
+        else:
+            margin = rest[last_nl + 1:]
+            body_lines = rest[:last_nl].split("\n")
+        if any(c not in (" ", "\t") for c in margin):
+            return None
+        out_lines: list[str] = []
+        for ln in body_lines:
+            if ln.endswith("\r"):
+                ln = ln[:-1]
+            if ln.startswith(margin):
+                out_lines.append(ln[len(margin):])
+            else:
+                out_lines.append("")
+        return "\n".join(out_lines)
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        out_chars: list[str] = []
+        i = 1
+        end = len(s) - 1
+        while i < end:
+            ch = s[i]
+            if ch != "\\":
+                out_chars.append(ch)
+                i += 1
+                continue
+            if i + 1 >= end:
+                return None
+            esc = s[i + 1]
+            if esc == "n":
+                out_chars.append("\n")
+                i += 2
+            elif esc == "t":
+                out_chars.append("\t")
+                i += 2
+            elif esc == "r":
+                out_chars.append("\r")
+                i += 2
+            elif esc == "0":
+                out_chars.append("\x00")
+                i += 2
+            elif esc in ("\\", '"', "'"):
+                out_chars.append(esc)
+                i += 2
+            elif esc == "x" and i + 3 < end:
+                try:
+                    out_chars.append(chr(int(s[i + 2:i + 4], 16)))
+                except ValueError:
+                    return None
+                i += 4
+            else:
+                return None
+        return "".join(out_chars)
+    return None
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched = True
+        in_str: str | None = None
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if in_str is not None:
+                if ch == "\\" and in_str == '"':
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    matched = False
+                    break
+            i += 1
+        if not matched or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
+def _collect_string_bindings(src_bytes: bytes, spans: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract immutable `const`/`let` bindings from top-level decls and block statements."""
+    global_binds: dict[str, str] = {}
+    local_binds: dict[str, str] = {}
+    for d in spans.get("decls", []):
+        if d.get("kind") != "const":
+            continue
+        snippet = src_bytes[d["start"]:d["end"]].decode("utf-8", "replace")
+        m = CONST_BIND_RE.match(snippet)
+        if m:
+            global_binds[m.group(1)] = m.group(2).strip()
+    for blk in spans.get("blocks", []):
+        for st in blk.get("stmts", []):
+            snippet = src_bytes[st["start"]:st["end"]].decode("utf-8", "replace")
+            m = CONST_BIND_RE.match(snippet)
+            if m:
+                local_binds[m.group(1)] = m.group(2).strip()
+    return global_binds, local_binds
+
+
+def _resolve_const_string_expr(
+    expr: str,
+    local_binds: dict[str, str],
+    global_binds: dict[str, str],
+    depth: int = 0,
+) -> str | None:
+    if depth > 32:
+        return None
+    s = _strip_outer_parens(expr)
+    if not s:
+        return None
+    lit = decode_goose_string_literal(s)
+    if lit is not None:
+        return lit
+    # Handle casts like `PATH as const u8[:]`
+    as_idx = s.rfind(" as ")
+    if as_idx > 0:
+        cand = _resolve_const_string_expr(s[:as_idx], local_binds, global_binds, depth + 1)
+        if cand is not None:
+            return cand
+    if SIMPLE_BIND_IDENT_RE.match(s):
+        rhs = local_binds.get(s)
+        if rhs is None:
+            rhs = global_binds.get(s)
+        if rhs is None and "::" in s:
+            short = s.split("::")[-1]
+            rhs = local_binds.get(short) or global_binds.get(short)
+        if rhs is not None:
+            return _resolve_const_string_expr(rhs, local_binds, global_binds, depth + 1)
+    return None
+
+
+def _resolve_dep_file(base_dir: Path, rel: str) -> Path | None:
+    """Resolve a dependency path against `base_dir`, keeping logical paths when valid."""
+    if not rel or "\x00" in rel:
+        return None
+    try:
+        raw_target = Path(rel) if Path(rel).is_absolute() else (base_dir / rel)
+        logical_t = Path(os.path.normpath(str(raw_target)))
+        if logical_t.is_file():
+            return logical_t
+        # Fallback if `..` traversed a symlinked directory segment.
+        parent_real = Path(os.path.realpath(str(raw_target.parent)))
+        fs_target = parent_real / raw_target.name
+        if fs_target.is_file():
+            return fs_target
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _discover_wasm_deps(
@@ -1639,20 +1954,24 @@ def _discover_wasm_deps(
     entry_dir = entry_logical.parent
     found: list[Path] = []
     for row in rows if isinstance(rows, list) else []:
-        raw_p = row.get("path") if isinstance(row, dict) else None
+        if not isinstance(row, dict):
+            continue
+        # The entry's companion `.build` row is copied explicitly to the candidate's stem.
+        if row.get("kind") == "build":
+            continue
+        raw_p = row.get("path")
         if not raw_p or not isinstance(raw_p, str) or "\x00" in raw_p:
             continue
+        logical_p = _resolve_dep_file(entry_dir, raw_p)
+        if logical_p is None:
+            continue
         try:
-            p = Path(raw_p)
-            logical_p = Path(os.path.normpath(str(p if p.is_absolute() else (entry_dir / p))))
-            if not logical_p.is_file():
-                continue
             real_p = Path(os.path.realpath(str(logical_p)))
         except (OSError, ValueError):
             continue
         if real_p == entry_real:
             continue
-        if _is_under_any(real_p, stdlib_roots):
+        if _is_stdlib_logical_path(logical_p, stdlib_roots):
             continue
         found.append(logical_p)
     return found
@@ -1664,86 +1983,188 @@ def _collect_local_deps_bfs(
     tool_bin: str,
     source: bytes,
     stdlib_roots: list[Path],
+    extra_goose_files: list[Path] | None = None,
 ) -> list[Path]:
-    """Recursively discover transitive imports and embed_file() targets at logical paths."""
+    """Recursively discover imports (including local `from "..."` packages),
+    companion `.build` files, and `embed_file`/`embed_shader` targets."""
     entry_dir = entry_logical.parent
+    # Queue items: (logical_path, bytes, package_root, is_root_file)
     visited_goose: set[tuple[Path, Path]] = {(entry_dir, entry_real)}
-    queue: list[tuple[Path, bytes]] = [(entry_logical, source)]
+    queue: list[tuple[Path, bytes, Path, bool]] = [(entry_logical, source, entry_dir, True)]
+    packages: dict[str, Path] = {}
     found: list[Path] = []
     found_set: set[Path] = set()
+    global_binds: dict[str, str] = {}
+    deferred_embeds: list[tuple[Path, str, dict[str, str]]] = []
 
-    while queue:
-        cur_path, cur_bytes = queue.pop(0)
-        cur_dir = cur_path.parent
-        # Scan literal embed_file("...") paths.
-        for m in EMBED_FILE_RE.finditer(cur_bytes):
-            raw_rel = m.group(1)
-            if b"\x00" in raw_rel:
-                continue
-            rel = raw_rel.decode("utf-8", "replace")
-            if not rel or "\x00" in rel:
-                continue
+    def add_dep(logical_p: Path) -> None:
+        if logical_p in found_set:
+            return
+        try:
+            real_p = Path(os.path.realpath(str(logical_p)))
+        except (OSError, ValueError):
+            return
+        if real_p == entry_real or _is_stdlib_logical_path(logical_p, stdlib_roots):
+            return
+        found_set.add(logical_p)
+        found.append(logical_p)
+
+    def enqueue_goose(logical_m: Path, pkg_root: Path) -> None:
+        try:
+            real_m = Path(os.path.realpath(str(logical_m)))
+        except (OSError, ValueError):
+            return
+        if real_m == entry_real or _is_stdlib_logical_path(logical_m, stdlib_roots):
+            return
+        add_dep(logical_m)
+        comp_build = logical_m.with_suffix(".build")
+        if comp_build.is_file():
+            add_dep(comp_build)
+        vkey = (logical_m.parent, real_m)
+        if vkey not in visited_goose:
+            visited_goose.add(vkey)
             try:
-                target = Path(rel) if Path(rel).is_absolute() else (cur_dir / rel)
-                logical_t = Path(os.path.normpath(str(target)))
-                if not logical_t.is_file():
-                    continue
-                real_t = Path(os.path.realpath(str(logical_t)))
-            except (OSError, ValueError):
-                continue
-            if real_t == entry_real or _is_under_any(real_t, stdlib_roots):
-                continue
-            if logical_t not in found_set:
-                found_set.add(logical_t)
-                found.append(logical_t)
+                queue.append((logical_m, logical_m.read_bytes(), pkg_root, False))
+            except OSError:
+                pass
 
-        # Parse imports with syntax-spans.
+    seeded_extra = False
+    while queue or not seeded_extra:
+        if not queue:
+            seeded_extra = True
+            for extra in extra_goose_files or []:
+                if extra.suffix == ".goose" and extra.is_file():
+                    enqueue_goose(extra, entry_dir)
+            if not queue:
+                break
+        cur_path, cur_bytes, cur_pkg_root, is_root = queue.pop(0)
+        cur_dir = cur_path.parent
+
         rc, out, _, timed_out = run_proc(
             [tool_bin, "syntax-spans", "-"],
             stdin_bytes=cur_bytes,
             timeout=15.0,
         )
-        if timed_out or rc != 0:
-            continue
-        try:
-            spans = json.loads(out)
-        except json.JSONDecodeError:
-            continue
+        spans: dict = {}
+        if not timed_out and rc == 0:
+            try:
+                spans = json.loads(out)
+            except json.JSONDecodeError:
+                spans = {}
+
+        file_globals, file_locals = _collect_string_bindings(cur_bytes, spans)
+        for k, v in file_globals.items():
+            global_binds.setdefault(k, v)
+        merged_local = dict(file_globals)
+        merged_local.update(file_locals)
+
+        # 1. Discover `embed_file(expr)` and 1-argument `embed_shader(expr)` via parsed calls.
+        for lst in spans.get("lists", []):
+            if lst.get("kind") != "call_args":
+                continue
+            callee = lst.get("callee", "")
+            items = lst.get("items", [])
+            if callee not in ("embed_file", "embed_shader") or len(items) != 1:
+                continue
+            arg_s, arg_e = items[0]
+            arg_text = cur_bytes[arg_s:arg_e].decode("utf-8", "replace").strip()
+            resolved = _resolve_const_string_expr(arg_text, merged_local, global_binds)
+            if resolved is not None:
+                dep_p = _resolve_dep_file(cur_dir, resolved)
+                if dep_p is not None:
+                    add_dep(dep_p)
+            else:
+                # Retry after all imported modules' globals are collected.
+                deferred_embeds.append((cur_dir, arg_text, merged_local))
+
+        # Fallback literal scan if the file has syntax errors.
+        if not spans.get("ok", False):
+            for m in EMBED_CALL_LIT_RE.finditer(cur_bytes):
+                raw_rel = m.group(1)
+                if b"\x00" in raw_rel:
+                    continue
+                rel = raw_rel.decode("utf-8", "replace")
+                dep_p = _resolve_dep_file(cur_dir, rel)
+                if dep_p is not None:
+                    add_dep(dep_p)
+
+        # 2. Discover imported modules (including local `import pkg from "./dir";`).
         for d in spans.get("decls", []):
             if d.get("kind") != "import":
                 continue
             mod = d.get("name", "")
             if not mod or "\x00" in mod:
                 continue
+            mod_parts = [p.strip() for p in mod.split(".") if p.strip() and p.strip() not in (".", "..")]
+            if not mod_parts:
+                continue
+
+            raw_source = d.get("source")
+            if raw_source:
+                src_val = decode_goose_string_literal(raw_source)
+                if src_val and "\x00" not in src_val:
+                    try:
+                        pkg_raw = Path(src_val) if Path(src_val).is_absolute() else (cur_dir / src_val)
+                        pkg_dir = Path(os.path.normpath(str(pkg_raw)))
+                        if not pkg_dir.is_dir():
+                            pkg_dir = Path(os.path.realpath(str(pkg_raw)))
+                    except (OSError, ValueError):
+                        pkg_dir = Path("")
+                    if str(pkg_dir) and pkg_dir.is_dir():
+                        pkg_name = mod_parts[0]
+                        if is_root or pkg_name not in packages:
+                            packages[pkg_name] = pkg_dir
+                        mod_rel = os.path.join(*mod_parts) + ".goose"
+                        logical_m = _resolve_dep_file(pkg_dir, mod_rel)
+                        if logical_m is not None:
+                            enqueue_goose(logical_m, pkg_dir)
+                        pkg_build = _resolve_dep_file(pkg_dir, pkg_name + ".build")
+                        if pkg_build is not None:
+                            add_dep(pkg_build)
+                continue
+
             decl_slice = cur_bytes[d.get("start", 0):d.get("end", 0)]
             is_rel = bool(d.get("relative")) or bool(REL_IMPORT_RE.match(decl_slice))
-            rel_parts = [p for p in mod.split(".") if p and p not in (".", "..")]
-            if not rel_parts:
+            mod_rel = os.path.join(*mod_parts) + ".goose"
+            if is_rel:
+                logical_m = _resolve_dep_file(cur_dir, mod_rel)
+                if logical_m is not None:
+                    enqueue_goose(logical_m, cur_pkg_root)
                 continue
-            # Relative imports (`import .foo;`) resolve against the importing file's dir.
-            search_dirs = (cur_dir,) if is_rel else (entry_dir, cur_dir)
-            for base_dir in search_dirs:
-                try:
-                    mod_file = base_dir.joinpath(*rel_parts).with_suffix(".goose")
-                    logical_m = Path(os.path.normpath(str(mod_file)))
-                    if not logical_m.is_file():
-                        continue
-                    real_m = Path(os.path.realpath(str(logical_m)))
-                except (OSError, ValueError):
+
+            # Plain import: first check current package/program root.
+            logical_m = _resolve_dep_file(cur_pkg_root, mod_rel)
+            if logical_m is not None:
+                enqueue_goose(logical_m, cur_pkg_root)
+                continue
+
+            # Next check declared local packages (`import pkg;` or `import pkg.sub;`).
+            pkg_dir = packages.get(mod_parts[0])
+            if pkg_dir is not None and pkg_dir != cur_pkg_root:
+                sub_parts = mod_parts[1:] if len(mod_parts) > 1 else mod_parts
+                sub_rel = os.path.join(*sub_parts) + ".goose"
+                logical_pm = _resolve_dep_file(pkg_dir, sub_rel)
+                if logical_pm is not None:
+                    enqueue_goose(logical_pm, pkg_dir)
+                    pkg_build = _resolve_dep_file(pkg_dir, mod_parts[0] + ".build")
+                    if pkg_build is not None:
+                        add_dep(pkg_build)
                     continue
-                if real_m == entry_real or _is_under_any(real_m, stdlib_roots):
-                    break
-                if logical_m not in found_set:
-                    found_set.add(logical_m)
-                    found.append(logical_m)
-                vkey = (logical_m.parent, real_m)
-                if vkey not in visited_goose:
-                    visited_goose.add(vkey)
-                    try:
-                        queue.append((logical_m, logical_m.read_bytes()))
-                    except OSError:
-                        pass
-                break
+
+            # Fallback to importing file's directory if different from package root.
+            if cur_dir != cur_pkg_root:
+                logical_m = _resolve_dep_file(cur_dir, mod_rel)
+                if logical_m is not None:
+                    enqueue_goose(logical_m, cur_pkg_root)
+
+    # Resolve any deferred cross-module constant embed expressions now that all globals are loaded.
+    for cur_dir, arg_text, merged_local in deferred_embeds:
+        resolved = _resolve_const_string_expr(arg_text, merged_local, global_binds)
+        if resolved is not None:
+            dep_p = _resolve_dep_file(cur_dir, resolved)
+            if dep_p is not None:
+                add_dep(dep_p)
+
     return found
 
 
@@ -1771,39 +2192,35 @@ def stage_workspace_dependencies(
     stdlib: str | None = None,
     artifacts_dir: Path | None = None,
 ) -> Path:
-    """Copy required transitive imports and embedded files into isolated `work_dir`.
+    """Copy required transitive imports, packages, shaders, and embedded files into `work_dir`.
 
     Never symlinks back to the user's source directory so oracle writes beside
     `{file}` can never mutate original project files.
     """
-    entry_logical = _logical_abspath(entry)
+    entry_logical = _entry_logical_path(entry)
     entry_real = Path(os.path.realpath(str(entry_logical)))
     entry_parent = entry_logical.parent
     entry_build = entry_logical.with_suffix(".build")
-    entry_build_real = (
-        Path(os.path.realpath(str(entry_build))) if entry_build.is_file() else None
-    )
     stdlib_roots = _stdlib_roots(goosew, stdlib)
+
+    wasm_deps = _discover_wasm_deps(
+        entry_logical, entry_real, goosew, stdlib, stdlib_roots, artifacts_dir or work_dir
+    )
+    bfs_deps = _collect_local_deps_bfs(
+        entry_logical,
+        entry_real,
+        tool_bin,
+        source,
+        stdlib_roots,
+        extra_goose_files=wasm_deps,
+    )
 
     deps: list[Path] = []
     deps_set: set[Path] = set()
-    for p in _discover_wasm_deps(
-        entry_logical, entry_real, goosew, stdlib, stdlib_roots, artifacts_dir or work_dir
-    ):
+    for p in (*wasm_deps, *bfs_deps):
         if p not in deps_set:
             deps.append(p)
             deps_set.add(p)
-    for p in _collect_local_deps_bfs(entry_logical, entry_real, tool_bin, source, stdlib_roots):
-        if p not in deps_set:
-            deps.append(p)
-            deps_set.add(p)
-
-    # Filter out the entry's own companion `.build` (copied explicitly to candidate stem).
-    if entry_build_real is not None:
-        deps = [
-            p for p in deps
-            if p != entry_build and Path(os.path.realpath(str(p))) != entry_build_real
-        ]
 
     # Check whether any discovered project dependency sits outside `entry_parent`.
     external_deps = [
@@ -2108,7 +2525,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"goose-tools reduce: {err}", file=sys.stderr)
             return 2
 
-        cand_name = choose_candidate_name(_logical_abspath(entry))
+        cand_name = choose_candidate_name(_entry_logical_path(entry))
         candidate_path = stage_workspace_dependencies(
             entry,
             stage_base,
