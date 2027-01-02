@@ -1,11 +1,21 @@
 """Tests for `goose-tools expand` and `goose-tools audit`."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from client import ROOT, TOOL
+
+
+def make_custom_stdlib(base_dir):
+    stdlib_dir = base_dir / "custom_stdlib"
+    stdlib_dir.mkdir()
+    real_std = Path(ROOT) / "build" / "stdlib"
+    for item in real_std.iterdir():
+        os.symlink(item, stdlib_dir / item.name)
+    return stdlib_dir
 
 
 def run_tool(*args, cwd=ROOT):
@@ -359,6 +369,337 @@ fn main() {
         self.assertGreaterEqual(len(payload["diagnostics"]), 1)
         self.assertIn("unknown name", payload["diagnostics"][0]["message"])
 
+    def test_excludes_unresolved_generic_specializations(self):
+        entry = self.write("""
+import std;
+
+struct Box<T> {
+    val: T,
+}
+
+fn make_arr<T>(x: T) -> Box<T[1]> {
+    return Box<T[1]> { val: [x] };
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+    return Box<T> { val: x };
+}
+
+fn main() {
+    let b = wrap<i64>(42);
+    print(b.val);
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "generic", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        self.assertEqual([it["name"] for it in items], ["Box<i64>", "wrap<i64>"])
+
+    def test_bound_anonymous_callbacks_render_helpers(self):
+        entry = self.write("""
+import std;
+
+fn apply<T, F>(x: T) -> T {
+    return F(x);
+}
+
+fn apply_val<T>(x: T, f: fn(T) -> T) -> T {
+    return f(x);
+}
+
+fn inc(n: i64) -> i64 {
+    return n + 1;
+}
+
+fn main() {
+    let a = apply(10) { v => v + 1 };
+    let b = apply(20) { it * 2 };
+    let c = apply_val(30, inc);
+    print(a, b, c);
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "generic", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        apply_items = [it for it in items if it["name"].startswith("apply<")]
+        self.assertEqual(len(apply_items), 2)
+        codes = "\n".join(it["code"] for it in apply_items)
+        self.assertIn("fn __callback_0(v: i64) -> i64", codes)
+        self.assertIn("return v + 1;", codes)
+        self.assertIn("fn __callback_0(it: i64) -> i64", codes)
+        self.assertIn("return it * 2;", codes)
+        self.assertIn("return __callback_0(x);", codes)
+        self.assertNotIn("{(x)", codes)
+        for it in apply_items:
+            self.assertEqual(it["typeArgs"], ["i64", "fn(i64) -> i64"])
+            # Rendered snippet must be valid parseable Goose.
+            fmt_res = subprocess.run(
+                [TOOL, "fmt"],
+                input=it["code"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(fmt_res.returncode, 0, fmt_res.stderr)
+
+    def test_coro_multi_yield_dispatch_and_loop_restoration(self):
+        entry = self.write("""
+import std;
+
+coro fn seq(x: i64) -> i64 yield i64 {
+    let a = x + 1;
+    yield a;
+    let b = a * 2;
+    yield b;
+    return b + 1;
+}
+
+coro fn counter(n: i64) -> i64 yield i64 {
+    for i in 0..n {
+        yield i * 10;
+    }
+    return -1;
+}
+
+fn main() {
+    var s = seq { x: 3 };
+    let v1, ok1 = resume(s);
+    var c = counter { n: 4 };
+    let v2, ok2 = resume(c);
+    print(v1, ok1, v2, ok2);
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "coro", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        by_name = {it["name"]: it for it in json.loads(out)}
+        self.assertEqual(set(by_name.keys()), {"seq", "counter"})
+
+        seq_code = by_name["seq"]["code"]
+        self.assertIn("match frame.coro_state.tag", seq_code)
+        self.assertIn("0 => {", seq_code)
+        self.assertIn("3 => {", seq_code)
+        self.assertIn("var a: i64 = frame.coro_state.a;", seq_code)
+        self.assertIn("4 => {", seq_code)
+        self.assertIn("var b: i64 = frame.coro_state.b;", seq_code)
+        self.assertIn("1 => {", seq_code)
+
+        ctr_code = by_name["counter"]["code"]
+        self.assertIn("var for_i: i64 = default<i64>();", ctr_code)
+        self.assertIn("var for_end: i64 = default<i64>();", ctr_code)
+        self.assertIn("match resume_tag", ctr_code)
+        self.assertIn("for_i = frame.coro_state.for_i;", ctr_code)
+        self.assertIn("for_end = frame.coro_state.for_end;", ctr_code)
+        self.assertIn("while for_i < for_end", ctr_code)
+        self.assertNotIn("let i = for_i;", ctr_code)
+
+    def test_unary_cast_precedence_and_nested_negation(self):
+        entry = self.write("""
+import std;
+
+fn ops<T>(b: bool, x: T) -> i64 {
+    let a = (!b) as i64;
+    let u = (-x) as! u64;
+    let c = -(-x);
+    let d = -(-1);
+    return a + (u as! i64) + (c as i64) + d;
+}
+
+fn main() {
+    print(ops<i64>(false, 5));
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "generic", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        self.assertEqual(len(items), 1)
+        snippet = items[0]["code"]
+        self.assertIn("(!b) as i64", snippet)
+        self.assertIn("(-x) as! u64", snippet)
+        self.assertIn("-(-x)", snippet)
+        self.assertIn("-(-1)", snippet)
+        self.assertNotIn("--x", snippet)
+        self.assertNotIn("!b as i64", snippet)
+
+    def test_generic_default_expression_type_substitution(self):
+        entry = self.write("""
+import std;
+
+struct Box<T> {
+    v: T = default<T>(),
+}
+
+enum Maybe<T> {
+    None,
+    Some {
+        v: T = default<T>(),
+    },
+}
+
+fn take_default<T>(x: T = default<T>()) -> T {
+    return x;
+}
+
+fn main() {
+    let b = Box<i64> {};
+    let m = Maybe<i64>.Some {};
+    let y = take_default<i64>();
+    print(b.v, m, y);
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "generic", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        by_name = {it["name"]: it["code"] for it in json.loads(out)}
+        self.assertEqual(set(by_name.keys()), {"Box<i64>", "Maybe<i64>", "take_default<i64>"})
+        for name, snippet in by_name.items():
+            with self.subTest(name=name):
+                self.assertIn("default<i64>()", snippet)
+                self.assertNotIn("default<T>()", snippet)
+
+    def test_const_sites_in_lazily_parsed_stdlib_bodies(self):
+        stdlib_dir = make_custom_stdlib(self.root)
+        (stdlib_dir / "mylib.goose").write_text(
+            """
+const FLAG: bool = true;
+
+fn lib_choice() -> i64 {
+    const if FLAG {
+        return 77;
+    } else {
+        return 88;
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        entry = self.write("""
+import std;
+import mylib;
+
+fn main() {
+    print(lib_choice());
+}
+""")
+        code_no, out_no, err_no = run_tool(
+            "expand", "--stdlib", stdlib_dir, "--kind", "const", "--filter", "lib_choice", "--json", entry
+        )
+        self.assertEqual((code_no, err_no), (0, ""), out_no)
+        self.assertEqual(json.loads(out_no), [])
+
+        code, out, err = run_tool(
+            "expand",
+            "--stdlib",
+            stdlib_dir,
+            "--include-stdlib",
+            "--kind",
+            "const",
+            "--filter",
+            "lib_choice",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "lib_choice")
+        self.assertIn("return 77;", items[0]["code"])
+        self.assertNotIn("88", items[0]["code"])
+
+    def test_const_expansions_in_cloned_nested_functions(self):
+        entry = self.write("""
+import std;
+
+fn outer<T>(x: T) -> i64 {
+    fn inner() -> i64 {
+        const if same<T, i64> {
+            return 111;
+        } else {
+            return 222;
+        }
+    }
+    return inner();
+}
+
+fn main() {
+    print(outer<i64>(1), outer<f64>(1.0));
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "const", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        by_name = {it["name"]: it for it in json.loads(out)}
+        self.assertEqual(set(by_name.keys()), {"outer<i64>::inner", "outer<f64>::inner"})
+        self.assertIn("return 111;", by_name["outer<i64>::inner"]["code"])
+        self.assertIn("return 222;", by_name["outer<f64>::inner"]["code"])
+
+    def test_preserves_non_utf8_bytes_in_string_literals(self):
+        entry = self.write(r"""
+import std;
+
+const ON: bool = true;
+
+fn raw_bytes<T>(x: T) -> const u8[:] {
+    const if ON {
+        return "\xff\xfeA";
+    }
+    return "";
+}
+
+fn main() {
+    print(raw_bytes<i64>(1).len);
+}
+""")
+        code_t, out_t, err_t = run_tool("expand", "--kind", "all", entry)
+        self.assertEqual((code_t, err_t), (0, ""), out_t)
+        self.assertIn(r'"\xff\xfeA"', out_t)
+        self.assertNotIn("\ufffd", out_t)
+
+        code_j, out_j, err_j = run_tool("expand", "--kind", "all", "--json", entry)
+        self.assertEqual((code_j, err_j), (0, ""), out_j)
+        items = json.loads(out_j)
+        self.assertEqual(len(items), 2)
+        for it in items:
+            self.assertIn(r'"\xff\xfeA"', it["code"])
+            self.assertNotIn("\ufffd", it["code"])
+
+    def test_non_generic_coro_const_omits_synthetic_frame_args(self):
+        entry = self.write("""
+import std;
+
+const DOUBLE: bool = true;
+
+coro fn series(n: i64) yield i64 {
+    const if DOUBLE {
+        yield n * 2;
+    } else {
+        yield n;
+    }
+}
+
+coro fn gen_series<T>(x: T) yield i64 {
+    const if same<T, i64> {
+        yield 10;
+    } else {
+        yield 20;
+    }
+}
+
+fn main() {
+    var s = series { n: 5 };
+    let v0, ok0 = resume(s);
+    var a = gen_series<i64> { x: 1 };
+    let v1, ok1 = resume(a);
+    print(v0, ok0, v1, ok1);
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "const", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        by_name = {it["name"]: it for it in json.loads(out)}
+        self.assertEqual(set(by_name.keys()), {"series", "gen_series<i64>"})
+        self.assertEqual(by_name["series"]["typeArgs"], [])
+        self.assertIn("yield n * 2;", by_name["series"]["code"])
+        self.assertEqual(by_name["gen_series<i64>"]["typeArgs"], ["i64"])
+        self.assertIn("yield 10;", by_name["gen_series<i64>"]["code"])
+
 
 class AuditTests(unittest.TestCase):
     def setUp(self):
@@ -665,6 +1006,253 @@ fn main() {
         payload = json.loads(out_j)
         self.assertEqual(payload["error"], "check failed")
         self.assertGreaterEqual(len(payload["diagnostics"]), 1)
+
+    def test_thread_multi_initializer_globals_and_queues(self):
+        entry = self.write("""
+import std;
+
+struct Msg {
+    v: i64,
+}
+
+var g: i64 = 1;
+
+thread_fn worker() {
+    let a, b = 1, g;
+    let c, d = 2, qget<Msg>();
+    print(a, b, c, d.v);
+}
+
+fn main() {
+    let h = thread_spawn(worker);
+    qput(Msg { v: 7 });
+    thread_wait(h);
+}
+""")
+        code, out, err = run_tool("audit", "--fail-on", "thread-global", "--json", entry)
+        self.assertEqual((code, err), (1, ""), out)
+        rep = json.loads(out)
+        self.assertEqual(rep["failedGates"], ["thread-global"])
+        self.assertEqual(len(rep["threads"]), 1)
+        th = rep["threads"][0]
+        self.assertEqual(
+            [(g["name"], g["type"], g["mutable"]) for g in th["globals"]],
+            [("g", "i64", True)],
+        )
+        self.assertEqual(
+            [(q["type"], q["ops"]) for q in th["queues"]],
+            [("Msg", ["qget"])],
+        )
+
+    def test_uninstantiated_generic_embed_calls_trigger_gate(self):
+        (self.root / "asset.txt").write_text("hello asset", encoding="utf-8")
+        (self.root / "s2.frag").write_text("void main() {}\n", encoding="utf-8")
+        entry = self.write("""
+import std;
+
+const SP: const u8[:] = "s2.frag";
+
+fn unused<T>(x: T) {
+    let a = embed_file("asset.txt");
+    let b = embed_shader(SP);
+    print(a.len + b.len, x);
+}
+
+fn main() {}
+""")
+        code, out, err = run_tool("audit", "--fail-on", "embed", "--json", entry)
+        self.assertEqual((code, err), (1, ""), out)
+        rep = json.loads(out)
+        self.assertEqual(rep["failedGates"], ["embed"])
+        by_kind = {e["kind"]: e for e in rep["embeds"]}
+        self.assertEqual(set(by_kind.keys()), {"embed_file", "embed_shader"})
+        self.assertEqual(by_kind["embed_file"]["asset"], str(self.root / "asset.txt"))
+        self.assertEqual(by_kind["embed_file"]["bytes"], 11)
+        self.assertEqual(by_kind["embed_shader"]["asset"], str(self.root / "s2.frag"))
+        self.assertEqual(by_kind["embed_shader"]["stage"], "frag")
+
+    def test_unknown_stdlib_extern_classified_as_ffi(self):
+        stdlib_dir = make_custom_stdlib(self.root)
+        (stdlib_dir / "customlib.goose").write_text(
+            """
+extern fn custom_call() -> i64 = "my_api";
+
+fn call_custom() -> i64 {
+    return custom_call();
+}
+""",
+            encoding="utf-8",
+        )
+        entry = self.write("""
+import std;
+import customlib;
+
+fn main() {
+    print(call_custom());
+}
+""")
+        code, out, err = run_tool("audit", "--stdlib", stdlib_dir, "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        rep = json.loads(out)
+        self.assertFalse(rep["capabilities"]["pure"])
+        self.assertEqual(rep["capabilities"]["required"], ["ffi"])
+        self.assertEqual(rep["capabilities"]["reasons"][0]["symbols"], ["my_api"])
+
+        # Known pure math intrinsics remain capability-free.
+        pure_entry = self.write("""
+import std;
+import math;
+
+fn main() {
+    print(sqrt(9.0));
+}
+""")
+        pc, pout, perr = run_tool("audit", "--json", pure_entry)
+        self.assertEqual((pc, perr), (0, ""), pout)
+        self.assertTrue(json.loads(pout)["capabilities"]["pure"])
+
+    def test_unspawned_thread_fn_does_not_grant_capabilities(self):
+        idle_entry = self.write("""
+import std;
+import os;
+
+thread_fn idle_worker() {
+    var buf: u8[>..] = [];
+    let _ = read_file("secret.txt", buf);
+}
+
+fn main() {
+    print(1);
+}
+""")
+        code, out, err = run_tool("audit", "--json", idle_entry)
+        self.assertEqual((code, err), (0, ""), out)
+        rep = json.loads(out)
+        self.assertEqual([t["name"] for t in rep["threads"]], ["idle_worker"])
+        self.assertTrue(rep["capabilities"]["pure"])
+        self.assertEqual(rep["capabilities"]["wtimeFlags"], [])
+
+        spawned_entry = self.write("""
+import std;
+import os;
+
+thread_fn active_worker() {
+    var buf: u8[>..] = [];
+    let _ = read_file("secret.txt", buf);
+}
+
+fn main() {
+    let h = thread_spawn(active_worker);
+    thread_wait(h);
+}
+""")
+        sc, sout, serr = run_tool("audit", "--json", spawned_entry)
+        self.assertEqual((sc, serr), (0, ""), sout)
+        srep = json.loads(sout)
+        self.assertFalse(srep["capabilities"]["pure"])
+        self.assertEqual(srep["capabilities"]["wtimeFlags"], ["--allow-files"])
+
+    def test_passing_callback_without_invoking_keeps_pure(self):
+        skip_entry = self.write("""
+import std;
+import os;
+
+fn probe_file() -> bool {
+    return file_exists("nope.txt");
+}
+
+fn pure_cb() -> bool {
+    return true;
+}
+
+fn skip(f: fn() -> bool) {}
+fn skip_blk<F>() {}
+fn run_cb(f: fn() -> bool) -> bool {
+    return f();
+}
+
+fn main() {
+    skip(probe_file);
+    skip_blk() { file_exists("nope2.txt") };
+    print(run_cb(pure_cb));
+}
+""")
+        code, out, err = run_tool("audit", "--json", skip_entry)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertTrue(json.loads(out)["capabilities"]["pure"])
+
+        call_entry = self.write("""
+import std;
+import os;
+
+fn call_blk<F>() -> bool {
+    return F();
+}
+
+fn main() {
+    print(call_blk() { file_exists("yes.txt") });
+}
+""")
+        cc, cout, cerr = run_tool("audit", "--json", call_entry)
+        self.assertEqual((cc, cerr), (0, ""), cout)
+        crep = json.loads(cout)
+        self.assertFalse(crep["capabilities"]["pure"])
+        self.assertEqual(crep["capabilities"]["wtimeFlags"], ["--allow-files"])
+
+    def test_unsafe_cast_reachability_uses_program_call_graph(self):
+        entry = self.write("""
+import std;
+
+fn dead_cast(x: i64) -> u8 {
+    return x as! u8;
+}
+
+fn live_cast(x: i64) -> u8 {
+    return x as! u8;
+}
+
+fn main() {
+    print(live_cast(7));
+}
+""")
+        code, out, err = run_tool("audit", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        casts = json.loads(out)["unsafeCasts"]
+        self.assertEqual(len(casts), 2)
+        self.assertEqual([(c["range"]["start"]["line"], c["reachable"]) for c in casts], [(4, False), (8, True)])
+
+    def test_embed_shader_const_path_expressions(self):
+        (self.root / "a.frag").write_text("void main() {}\n", encoding="utf-8")
+        (self.root / "b.vert").write_text("void main() {}\n", encoding="utf-8")
+        (self.root / "paths_mod.goose").write_text(
+            'const MOD_SHADER: const u8[:] = "b.vert";\n', encoding="utf-8"
+        )
+        entry = self.write("""
+import std;
+import paths_mod;
+
+const A: const u8[:] = "a.frag";
+const B: const u8[:] = A;
+const ST: const u8[:] = "comp";
+const S1 = embed_shader(B);
+const S2 = embed_shader(MOD_SHADER);
+const S3 = embed_shader(ST, "void main() {}");
+
+fn main() {
+    print(S1.len, S2.len, S3.len);
+}
+""")
+        code, out, err = run_tool("audit", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        embeds = json.loads(out)["embeds"]
+        self.assertEqual(
+            [(e["asset"], e["stage"]) for e in embeds],
+            [
+                (str(self.root / "a.frag"), "frag"),
+                (str(self.root / "b.vert"), "vert"),
+                ("<inline:comp>", "comp"),
+            ],
+        )
 
 
 if __name__ == "__main__":

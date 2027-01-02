@@ -4,6 +4,7 @@ import os;
 import lsp.documents;
 import lsp.text;
 import frontend.model;
+import frontend.parser;
 import frontend.sources;
 import frontend.checker;
 
@@ -81,6 +82,7 @@ struct ConstSite {
     kind: i32 = 0,
     context: i64 = 0,
     owner_fn: i64 = -1,
+    top_fn: i64 = -1,
     owner_var: i64 = -1,
     parent: i64 = -1,
     parent_token: i64 = -1,
@@ -147,6 +149,7 @@ recursive fn analysis_snapshot_const_walk(
     node: i64,
     parent: i64,
     owner_fn: i64,
+    top_fn: i64,
     owner_var: i64,
     is_stdlib: bool,
     scopes: Scopes&
@@ -180,6 +183,7 @@ recursive fn analysis_snapshot_const_walk(
             kind: N_CONST_IF,
             context: n.integer,
             owner_fn: owner_fn,
+            top_fn: top_fn,
             owner_var: owner_var,
             parent: parent,
             parent_token: ptok,
@@ -204,6 +208,7 @@ recursive fn analysis_snapshot_const_walk(
             context: if br >= 0 && p.nodes[br].kind == N_RECORD { 1 } else if br >= 0 &&
                 p.nodes[br].kind == N_MATCH { 2 } else { 0 },
             owner_fn: owner_fn,
+            top_fn: top_fn,
             owner_var: owner_var,
             parent: parent,
             parent_token: ptok,
@@ -215,10 +220,14 @@ recursive fn analysis_snapshot_const_walk(
     }
 
     var next_fn = owner_fn;
+    var next_top = top_fn;
     var next_var = owner_var;
     if n.kind == N_FUNCTION {
         if (n.flags & F_CORO_RESUME_FN) != 0 { return; }
         next_fn = node;
+        if next_top < 0 {
+            next_top = node;
+        }
     } else if n.kind == N_VARIABLE && owner_fn < 0 {
         next_var = node;
     }
@@ -230,6 +239,7 @@ recursive fn analysis_snapshot_const_walk(
             child,
             node,
             next_fn,
+            next_top,
             next_var,
             is_stdlib,
             scopes
@@ -242,6 +252,7 @@ recursive fn analysis_snapshot_const_walk(
             n.left,
             node,
             next_fn,
+            next_top,
             next_var,
             is_stdlib,
             scopes
@@ -255,6 +266,7 @@ recursive fn analysis_snapshot_const_walk(
                 init,
                 node,
                 next_fn,
+                next_top,
                 next_var,
                 is_stdlib,
                 scopes
@@ -267,6 +279,7 @@ recursive fn analysis_snapshot_const_walk(
             n.right,
             node,
             next_fn,
+            next_top,
             next_var,
             is_stdlib,
             scopes
@@ -278,6 +291,7 @@ recursive fn analysis_snapshot_const_walk(
             n.third,
             node,
             next_fn,
+            next_top,
             next_var,
             is_stdlib,
             scopes
@@ -292,7 +306,8 @@ fn analyze(
     root: const u8[:],
     scopes: Scopes&,
     retain_effects: bool = false,
-    retain_specs: bool = false
+    retain_specs: bool = false,
+    parse_stdlib_bodies: bool = false
 ) -> bool {
     clear_program(p);
     p.check_only = true;
@@ -310,11 +325,20 @@ fn analyze(
     scopes.specs.clear();
     scopes.bindings.clear();
     if retain_specs {
+        if parse_stdlib_bodies {
+            let parsed_nodes = p.nodes.len;
+            for id in 0..parsed_nodes {
+                if p.nodes[id].kind == N_FUNCTION {
+                    parse_deferred_body(p, id);
+                }
+            }
+        }
         for s in p.sources {
             if s.root < 0 { continue; }
             analysis_snapshot_const_walk(
                 p,
                 s.root,
+                -1,
                 -1,
                 -1,
                 -1,
