@@ -1,0 +1,792 @@
+"""Tests for `goose-tools syntax-spans` and `goose-tools reduce`."""
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOL = ROOT / "bin/goose-tools"
+
+
+def run_tool(*args, stdin=None, cwd=None, env=None, timeout=60):
+    data = None
+    if stdin is not None:
+        data = stdin if isinstance(stdin, bytes) else stdin.encode("utf-8")
+    proc = subprocess.run(
+        [str(TOOL), *map(str, args)],
+        input=data,
+        capture_output=True,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+    )
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", "replace"),
+        proc.stderr.decode("utf-8", "replace"),
+    )
+
+
+def slice_span(raw: bytes, span) -> str:
+    if isinstance(span, dict):
+        return raw[span["start"]:span["end"]].decode("utf-8")
+    return raw[span[0]:span[1]].decode("utf-8")
+
+
+class SyntaxSpans(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_complex_goose_syntax(self):
+        src = (
+            'import std;\n'
+            'import syntax.tokens;\n'
+            'namespace demo;\n'
+            'type Num = i64;\n'
+            'const LIMIT: i64 = 10;\n'
+            'var counter: i64 = 0;\n'
+            'extern fn host_ping(x: i64) -> i64 = "ping";\n'
+            'extern "env" {\n'
+            '    fn ext_a(a: i64);\n'
+            '    fn ext_b(b: u8, c: i64);\n'
+            '}\n'
+            'root struct Box<T> {\n'
+            '    // nested /* comment /* inner */ */\n'
+            '    first: i64 = 1,\n'
+            '    pad 4,\n'
+            '    val: T,\n'
+            '}\n'
+            'enum Msg<T> {\n'
+            '    Empty,\n'
+            '    Data { id: i64, payload: T },\n'
+            '}\n'
+            'coro fn stepper(n: i64) -> i64 yield i64 resume bool {\n'
+            '    let r = yield n;\n'
+            '    if r { return n + 1; }\n'
+            '    return 0;\n'
+            '}\n'
+            'fn work(a: Box<i64>, b: i64) -> i64 {\n'
+            '    let raw = """\n'
+            '        if fake { while fake { match fake { 1 => 2 } } }\n'
+            '        /* not a comment */\n'
+            '        """;\n'
+            '    let xs = [1, 2, 3];\n'
+            '    let item = Box<i64> { first: 1, val: b };\n'
+            '    {\n'
+            '        counter += 1;\n'
+            '    }\n'
+            '    if a.first > 0 {\n'
+            '        return b;\n'
+            '    } else if a.first < 0 {\n'
+            '        return -b;\n'
+            '    } else {\n'
+            '        while b > 0 {\n'
+            '            b--;\n'
+            '        }\n'
+            '    }\n'
+            '    for i in 0..3 {\n'
+            '        let m = match i {\n'
+            '            0, 1 => {\n'
+            '                helper(i, b);\n'
+            '                10\n'
+            '            },\n'
+            '            _ => 20,\n'
+            '        };\n'
+            '    }\n'
+            '    loop {\n'
+            '        break;\n'
+            '    }\n'
+            '    const for <f> in fields<Box<i64>> {\n'
+            '        counter += 0;\n'
+            '    }\n'
+            '    return raw.len + xs.len + item.val;\n'
+            '}\n'
+        )
+        raw = src.encode("utf-8")
+        code, out, err = run_tool("syntax-spans", "-", stdin=raw)
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["errors"], 0)
+        self.assertEqual(data["bytes"], len(raw))
+
+        # Top-level declarations.
+        decls = data["decls"]
+        self.assertEqual(
+            [(d["kind"], d["name"]) for d in decls],
+            [
+                ("import", "std"),
+                ("import", "syntax.tokens"),
+                ("namespace", "demo"),
+                ("type", "Num"),
+                ("const", "LIMIT"),
+                ("var", "counter"),
+                ("extern", "host_ping"),
+                ("extern", ""),
+                ("struct", "Box"),
+                ("enum", "Msg"),
+                ("fn", "stepper"),
+                ("fn", "work"),
+            ],
+        )
+
+        # Verify extern block members.
+        ext_block = decls[7]
+        self.assertEqual([m["name"] for m in ext_block["members"]], ["ext_a", "ext_b"])
+        self.assertEqual(slice_span(raw, ext_block["members"][0]), "fn ext_a(a: i64);")
+
+        # Verify struct fields (including pad).
+        box_decl = decls[8]
+        self.assertEqual([f["name"] for f in box_decl["fields"]], ["first", "", "val"])
+        self.assertEqual(slice_span(raw, box_decl["fields"][1]), "pad 4")
+
+        # Verify enum variants and variant fields.
+        msg_decl = decls[9]
+        self.assertEqual([v["name"] for v in msg_decl["variants"]], ["Empty", "Data"])
+        data_var = msg_decl["variants"][1]
+        self.assertEqual([f["name"] for f in data_var["fields"]], ["id", "payload"])
+
+        # Verify coro fn return type stops before `yield`.
+        stepper = decls[10]
+        self.assertEqual(slice_span(raw, stepper["return_type"]), "i64")
+        self.assertTrue(slice_span(raw, stepper["body"]).startswith("{"))
+
+        # Verify work() params with generic type (comma inside Box<i64> not split).
+        work = decls[11]
+        self.assertEqual(
+            [slice_span(raw, p) for p in work["params"]],
+            ["a: Box<i64>", "b: i64"],
+        )
+
+        # Verify control-flow constructs (raw string fake keywords must NOT appear).
+        cf_kinds = [c["kind"] for c in data["control_flow"]]
+        self.assertEqual(
+            cf_kinds,
+            ["if", "if", "while", "for", "match", "loop", "const_for"],
+        )
+        work_if = data["control_flow"][1]
+        self.assertEqual([b["kind"] for b in work_if["branches"]], ["if", "else_if", "else"])
+        self.assertEqual(slice_span(raw, work_if["cond"]), "a.first > 0")
+
+        match_cf = data["control_flow"][4]
+        self.assertEqual(slice_span(raw, match_cf["scrutinee"]), "i")
+        self.assertEqual(len(match_cf["arms"]), 2)
+        self.assertIn("0, 1 =>", slice_span(raw, match_cf["arms"][0]))
+        self.assertEqual(slice_span(raw, match_cf["arms"][1]["expr"]), "20")
+
+        # Verify lists include arrays, init_list with type_name, call_args with callee, variants.
+        lists_by_kind = {}
+        for lst in data["lists"]:
+            lists_by_kind.setdefault(lst["kind"], []).append(lst)
+        self.assertIn("array", lists_by_kind)
+        self.assertEqual(
+            [slice_span(raw, it) for it in lists_by_kind["array"][0]["items"]],
+            ["1", "2", "3"],
+        )
+        self.assertIn("init_list", lists_by_kind)
+        self.assertEqual(lists_by_kind["init_list"][0].get("type_name"), "Box")
+        self.assertIn("call_args", lists_by_kind)
+        self.assertEqual(lists_by_kind["call_args"][0].get("callee"), "helper")
+        self.assertEqual(
+            [slice_span(raw, it) for it in lists_by_kind["call_args"][0]["items"]],
+            ["i", "b"],
+        )
+        self.assertIn("variants", lists_by_kind)
+
+        # Verify standalone block was classified as `block`.
+        block_kinds = [b["kind"] for b in data["blocks"]]
+        self.assertIn("block", block_kinds)
+
+    def test_bom_crlf_and_file_paths(self):
+        src = b"\xef\xbb\xbffn main() {\r\n    let x = 1;\r\n}\r\n"
+        sub = self.root / "a/b"
+        sub.mkdir(parents=True)
+        path = self.root / "a/test.goose"
+        path.write_bytes(src)
+
+        code, out, err = run_tool("syntax-spans", "../test.goose", cwd=sub)
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(slice_span(src, data["decls"][0]), "fn main() {\r\n    let x = 1;\r\n}")
+
+    def test_syntax_error_reported_cleanly(self):
+        bad = "fn broken(x: i64 { let y = ; }\nfn ok() { return; }\n"
+        code, out, err = run_tool("syntax-spans", "-", stdin=bad)
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)
+        self.assertFalse(data["ok"])
+        self.assertGreater(data["errors"], 0)
+
+    def test_cli_errors_and_unknown_pwd(self):
+        code, _, err = run_tool("syntax-spans", self.root / "missing.goose")
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read", err)
+
+        elf = ROOT / "build/goose-tools.elf"
+        r = subprocess.run(
+            [str(elf), "--allow-files", "/", "--", "syntax-spans", "../x.goose"],
+            cwd=self.root,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual((r.returncode, r.stdout), (2, b""))
+        self.assertIn(b"$PWD", r.stderr)
+
+
+class ReduceDriver(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, name: str, text: str, executable: bool = False) -> Path:
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        if executable:
+            p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return p
+
+    def make_large_reproducer(self) -> str:
+        """Build a 120+ line valid Goose file with dead decls, structs, enums,
+        params, branches, loops, match arms, arrays, and a small target core."""
+        parts = [
+            "import std;",
+            "// Dead header comment",
+            "const UNUSED_CONST: i64 = 999;",
+            "var unused_global: i64 = 123;",
+        ]
+        for i in range(12):
+            parts.append(f"struct DeadStruct{i} {{ f1: i64, f2: u8, f3: bool }}")
+            parts.append(
+                f"fn dead_fn_{i}(a: i64, b: i64) -> i64 {{\n"
+                f"    var total = a + b;\n"
+                f"    for k in 0..4 {{\n"
+                f"        total += k;\n"
+                f"    }}\n"
+                f"    return total;\n"
+                f"}}"
+            )
+        parts.append(
+            "enum Mode {\n"
+            "    UnusedA,\n"
+            "    Active,\n"
+            "    UnusedB,\n"
+            "}\n"
+            "\n"
+            "struct Config {\n"
+            "    dead_a: i64,\n"
+            "    magic: i64,\n"
+            "    dead_b: bool,\n"
+            "}\n"
+            "\n"
+            "fn compute(dead_p: i64, cfg: Config, dead_q: i64) -> i64 {\n"
+            "    var noise = 1;\n"
+            "    noise += dead_p;\n"
+            "    noise += dead_q;\n"
+            "    let arr = [10, 20, 30, 40];\n"
+            "    if noise > 5000 {\n"
+            "        return arr[0];\n"
+            "    } else {\n"
+            "        let target_val = cfg.magic * 7;\n"
+            "        return target_val;\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "fn main() {\n"
+            "    let c = Config { dead_a: 1, magic: 6, dead_b: false };\n"
+            "    let unused_x = dead_fn_0(1, 2);\n"
+            "    let unused_y = dead_fn_1(3, 4);\n"
+            "    var picked = 0;\n"
+            "    match 1 {\n"
+            "        0 => { picked = 10; },\n"
+            "        1 => { picked = compute(11, c, 22); },\n"
+            "        _ => { picked = 99; },\n"
+            "    }\n"
+            "    print(picked + unused_x - unused_x + unused_y - unused_y);\n"
+            "}\n"
+        )
+        return "\n".join(parts) + "\n"
+
+    def test_cmd_reduces_large_file_to_minimal_fmt_clean_goose(self):
+        src = self.make_large_reproducer()
+        self.assertGreater(len(src.splitlines()), 110)
+        entry = self.write("big.goose", src)
+        out_file = self.root / "reduced.goose"
+
+        # Fast shell oracle: must parse cleanly (verified by `fmt -`) AND
+        # preserve `struct Config`, `magic: i64`, `cfg: Config`, `cfg.magic * 7`,
+        # and a call to `compute(` inside `fn main()`.
+        oracle = self.write(
+            "oracle.sh",
+            f"""#!/bin/sh
+f="$1"
+grep -q "struct Config" "$f" || exit 1
+grep -q "magic: i64" "$f" || exit 1
+grep -q "cfg: Config" "$f" || exit 1
+grep -q "cfg.magic \\* 7" "$f" || exit 1
+grep -q "fn main()" "$f" || exit 1
+grep -q "compute(" "$f" || exit 1
+"{TOOL}" fmt - < "$f" >/dev/null 2>&1
+""",
+            executable=True,
+        )
+
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            f"{oracle} {{file}}",
+            "--output",
+            out_file,
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        # Original file untouched.
+        self.assertEqual(entry.read_text(encoding="utf-8"), src)
+
+        report = json.loads(out)
+        self.assertEqual(report["oracle"], "cmd")
+        self.assertEqual(report["output"], str(out_file))
+        self.assertTrue(report["formatted"])
+        self.assertFalse(report["stopped_early"])
+        self.assertLess(report["final_lines"], 15)
+        self.assertLess(report["final_bytes"], report["initial_bytes"] // 5)
+        self.assertGreater(report["accepted_reductions"], 0)
+        # Accounting invariant: sum of per-pass bytes_removed == initial - final.
+        self.assertEqual(
+            sum(p["bytes_removed"] for p in report["passes"]),
+            report["initial_bytes"] - report["final_bytes"],
+        )
+
+        reduced = out_file.read_text(encoding="utf-8")
+        self.assertEqual(reduced, report["reduced_source"])
+        # Dead items pruned cleanly.
+        self.assertNotIn("DeadStruct", reduced)
+        self.assertNotIn("dead_fn_", reduced)
+        self.assertNotIn("dead_a", reduced)
+        self.assertNotIn("dead_b", reduced)
+        self.assertNotIn("dead_p", reduced)
+        self.assertNotIn("dead_q", reduced)
+        self.assertNotIn("UnusedA", reduced)
+        # Must be fmt-clean!
+        fmt_code, fmt_out, fmt_err = run_tool("fmt", "--check", out_file)
+        self.assertEqual((fmt_code, fmt_out, fmt_err), (0, "", ""))
+
+    def test_cmd_env_var_and_trailing_arg_modes_and_memoization(self):
+        src = (
+            "fn dead1() { print(1); }\n"
+            "fn dead2() { print(2); }\n"
+            "fn keep() {\n"
+            "    let a = 1;\n"
+            "    let b = 2;\n"
+            "    if true { print(42); } else { print(99); }\n"
+            "}\n"
+        )
+        entry = self.write("memo.goose", src)
+        seen_log = self.root / "seen_hashes.txt"
+
+        # Script that logs sha256 of EVERY candidate it is invoked on, using trailing arg.
+        logger = self.write(
+            "log_oracle.sh",
+            f"""#!/bin/sh
+f="$1"
+[ "$GOOSE_REDUCE_FILE" = "$f" ] || exit 99
+sha256sum "$f" | awk '{{print $1}}' >> "{seen_log}"
+grep -q "print(42);" "$f" && grep -q "fn keep()" "$f"
+""",
+            executable=True,
+        )
+
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            str(logger),
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        hashes = seen_log.read_text(encoding="utf-8").splitlines()
+        # No duplicate candidate was EVER passed to the oracle!
+        self.assertEqual(len(hashes), len(set(hashes)))
+        self.assertEqual(len(hashes), report["oracle_calls"])
+        self.assertGreater(report["cache_hits"], 0)
+        self.assertIn("print(42);", report["reduced_source"])
+        self.assertNotIn("dead1", report["reduced_source"])
+        self.assertNotIn("print(99);", report["reduced_source"])
+
+        # Also verify explicit $GOOSE_REDUCE_FILE mode without {file}.
+        code2, out2, err2 = run_tool(
+            "reduce",
+            "--cmd",
+            'grep -q "print(42);" "$GOOSE_REDUCE_FILE"',
+            entry,
+        )
+        self.assertEqual((code2, err2), (0, ""))
+        self.assertIn("print(42);", out2)
+
+    def test_crash_match_real_goosew_diagnostic(self):
+        parts = ["import std;"]
+        for i in range(6):
+            parts.append(f"fn filler_{i}(n: i64) -> i64 {{ return n + {i}; }}")
+        parts.append(
+            "fn bad_ref() -> i64& {\n"
+            "    var x = 1;\n"
+            "    x += 2;\n"
+            "    var local = 7;\n"
+            "    return local;\n"
+            "}\n"
+            "fn main() {\n"
+            "    let a = filler_0(1);\n"
+            "    let r = bad_ref();\n"
+            "    print(a, r);\n"
+            "}\n"
+        )
+        entry = self.write("lifetime.goose", "\n".join(parts) + "\n")
+
+        # Check-only mode with --match.
+        code, out, err = run_tool(
+            "reduce",
+            "--crash",
+            "--check-only",
+            "--match",
+            "returned reference",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        self.assertEqual(report["oracle"], "crash")
+        self.assertLessEqual(report["final_lines"], 6)
+        self.assertIn("bad_ref", report["reduced_source"])
+        self.assertNotIn("filler_", report["reduced_source"])
+        self.assertTrue(report["formatted"])
+
+        # Compile mode (without --check-only) on a type error.
+        type_err = self.write(
+            "type_err.goose",
+            "fn dead() -> i64 { return 1; }\n"
+            "fn main() {\n"
+            "    let ok = 1;\n"
+            "    print(no_such_ident);\n"
+            "}\n",
+        )
+        code2, out2, err2 = run_tool(
+            "reduce",
+            "--crash",
+            "--match",
+            "unknown name",
+            type_err,
+        )
+        self.assertEqual((code2, err2), (0, ""))
+        self.assertIn("no_such_ident", out2)
+        self.assertNotIn("dead", out2)
+
+    def test_diff_opt_clean_program_fails_initial_check_and_mock_diff(self):
+        clean = self.write("clean.goose", "fn main() {\n    print(123);\n}\n")
+        code, out, err = run_tool("reduce", "--diff-opt", clean)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("does not satisfy oracle", err)
+        self.assertIn("identical output", err)
+
+        # Test --diff-opt with tiny shell wrappers simulating a -O2 miscompile
+        # whenever a file contains `trigger_opt_bug`.
+        fake_goosew = self.write(
+            "fake_goosew.sh",
+            """#!/bin/sh
+src=""
+out=""
+o2=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+        -O2) o2=1 ;;
+        *.goose) src="$1" ;;
+    esac
+    shift
+done
+grep -q "fn main()" "$src" && grep -q "{" "$src" || { echo "compile error" >&2; exit 1; }
+if [ "$o2" = 1 ] && grep -q "compile_only_bug" "$src"; then
+    echo "o2 crash" >&2
+    exit 1
+fi
+if [ "$o2" = 1 ] && grep -q "trigger_opt_bug" "$src"; then
+    printf "BUG\\n" > "$out"
+else
+    printf "OK\\n" > "$out"
+fi
+""",
+            executable=True,
+        )
+        fake_wtime = self.write(
+            "fake_wtime.sh",
+            """#!/bin/sh
+wasm="$1"
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+    esac
+    shift
+done
+payload=$(cat "$wasm")
+printf '#!/bin/sh\\necho "%s"\\n' "$payload" > "$out"
+chmod 755 "$out"
+""",
+            executable=True,
+        )
+        miscompile = self.write(
+            "miscompile.goose",
+            "fn dead_helper() -> i64 { return 99; }\n"
+            "fn main() {\n"
+            "    let a = 1;\n"
+            "    let trigger_opt_bug = 2;\n"
+            "    print(a + trigger_opt_bug);\n"
+            "}\n",
+        )
+        env = dict(os.environ, GOOSEW=str(fake_goosew), WTIME_AOT=str(fake_wtime))
+        code2, out2, err2 = run_tool("reduce", "--diff-opt", "--json", miscompile, env=env)
+        self.assertEqual((code2, err2), (0, ""))
+        rep = json.loads(out2)
+        self.assertEqual(rep["oracle"], "diff-opt")
+        self.assertIn("trigger_opt_bug", rep["reduced_source"])
+        self.assertNotIn("dead_helper", rep["reduced_source"])
+        self.assertLess(rep["final_bytes"], rep["initial_bytes"])
+
+        # Compile diff is rejected by default, accepted with --include-compile-diff.
+        comp_diff = self.write(
+            "comp_diff.goose",
+            "fn dead() {}\nfn main() { let compile_only_bug = 1; }\n",
+        )
+        code3, _, err3 = run_tool("reduce", "--diff-opt", comp_diff, env=env)
+        self.assertEqual(code3, 2)
+        self.assertIn("--include-compile-diff", err3)
+        code4, out4, err4 = run_tool(
+            "reduce", "--diff-opt", "--include-compile-diff", comp_diff, env=env
+        )
+        self.assertEqual((code4, err4), (0, ""))
+        self.assertIn("compile_only_bug", out4)
+        self.assertNotIn("dead", out4)
+
+    def test_diff_compiler_with_mock_wrappers(self):
+        # Compiler A accepts everything with `fn main()`; Compiler B fails when `bad_token` appears.
+        comp_a = self.write(
+            "comp_a.sh",
+            """#!/bin/sh
+src=""; out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+        *.goose) src="$1" ;;
+    esac
+    shift
+done
+grep -q "fn main()" "$src" || { echo "missing main" >&2; exit 1; }
+[ -n "$out" ] && printf "SAME\\n" > "$out"
+exit 0
+""",
+            executable=True,
+        )
+        comp_b = self.write(
+            "comp_b.sh",
+            """#!/bin/sh
+src=""; out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+        *.goose) src="$1" ;;
+    esac
+    shift
+done
+grep -q "fn main()" "$src" || { echo "missing main" >&2; exit 1; }
+if grep -q "bad_token" "$src"; then
+    echo "compiler B ICE" >&2
+    exit 1
+fi
+if [ -n "$out" ]; then
+    if grep -q "runtime_diff_bug" "$src"; then
+        printf "DIFF\\n" > "$out"
+    else
+        printf "SAME\\n" > "$out"
+    fi
+fi
+exit 0
+""",
+            executable=True,
+        )
+        fake_wtime = self.write(
+            "fake_wtime_dc.sh",
+            """#!/bin/sh
+wasm="$1"; out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+    esac
+    shift
+done
+payload=$(cat "$wasm")
+printf '#!/bin/sh\\necho "%s"\\n' "$payload" > "$out"
+chmod 755 "$out"
+""",
+            executable=True,
+        )
+
+        entry = self.write(
+            "diff_comp.goose",
+            "fn unused() -> i64 { return 5; }\n"
+            "fn main() {\n"
+            "    let a = 1;\n"
+            "    let bad_token = 2;\n"
+            "    let c = 3;\n"
+            "    print(a, bad_token, c);\n"
+            "}\n",
+        )
+        code, out, err = run_tool(
+            "reduce",
+            "--diff-compiler",
+            comp_a,
+            comp_b,
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        rep = json.loads(out)
+        self.assertEqual(rep["oracle"], "diff-compiler")
+        self.assertIn("bad_token", rep["reduced_source"])
+        self.assertNotIn("unused", rep["reduced_source"])
+        self.assertNotIn("let c = 3;", rep["reduced_source"])
+
+        # Same file without `bad_token` must fail initial check with exit 2.
+        same = self.write("same.goose", "fn main() { print(1); }\n")
+        code2, _, err2 = run_tool("reduce", "--diff-compiler", comp_a, comp_b, same)
+        self.assertEqual(code2, 2)
+        self.assertIn("identical results", err2)
+
+        # --diff-compiler --run mode comparing runtime output via wtime-aot.
+        run_entry = self.write(
+            "diff_run.goose",
+            "fn dead() -> i64 { return 1; }\n"
+            "fn main() {\n"
+            "    let x = 1;\n"
+            "    let runtime_diff_bug = 2;\n"
+            "    print(x, runtime_diff_bug);\n"
+            "}\n",
+        )
+        env = dict(os.environ, WTIME_AOT=str(fake_wtime))
+        code3, out3, err3 = run_tool(
+            "reduce",
+            "--diff-compiler",
+            comp_a,
+            comp_b,
+            "--run",
+            "--json",
+            run_entry,
+            env=env,
+        )
+        self.assertEqual((code3, err3), (0, ""))
+        rep3 = json.loads(out3)
+        self.assertIn("runtime_diff_bug", rep3["reduced_source"])
+        self.assertNotIn("dead", rep3["reduced_source"])
+
+    def test_timeout_handles_hanging_oracle(self):
+        entry = self.write("hang.goose", "fn main() {}\n")
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            "test -f {file} && sleep 30",
+            "--timeout",
+            "0.2",
+            entry,
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("timed out", err)
+
+    def test_max_steps_in_place_no_format_and_non_interesting(self):
+        src = (
+            "fn a(){let x=1;let y=2;}\n"
+            "fn b(){let x=1;let y=2;}\n"
+            "fn c(){let x=1;let y=2;}\n"
+            "fn keep(){print(777);}\n"
+        )
+        entry = self.write("steps.goose", src)
+
+        # --max-steps caps oracle invocations and reports stopped_early.
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q 777 {file}",
+            "--max-steps",
+            "3",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        rep = json.loads(out)
+        self.assertEqual(rep["oracle_calls"], 3)
+        self.assertTrue(rep["stopped_early"])
+        self.assertEqual(entry.read_text(encoding="utf-8"), src)
+
+        # --no-format skips formatting.
+        code2, out2, err2 = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q 777 {file}",
+            "--no-format",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code2, err2), (0, ""))
+        rep2 = json.loads(out2)
+        self.assertFalse(rep2["formatted"])
+        self.assertIn("777", rep2["reduced_source"])
+
+        # --in-place updates the file itself.
+        in_place = self.write("inplace.goose", src)
+        code3, out3, err3 = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q 777 {file}",
+            "--in-place",
+            in_place,
+        )
+        self.assertEqual((code3, out3, err3), (0, "", ""))
+        self.assertIn("777", in_place.read_text(encoding="utf-8"))
+        self.assertLess(len(in_place.read_text(encoding="utf-8")), len(src))
+
+        # Non-interesting initial file exits 2 and never touches --output or --in-place.
+        untouched = self.write("untouched.goose", src)
+        out_missing = self.root / "never_created.goose"
+        code4, out4, err4 = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q NEVER_PRESENT {file}",
+            "--output",
+            out_missing,
+            untouched,
+        )
+        self.assertEqual((code4, out4), (2, ""))
+        self.assertIn("initial file does not satisfy oracle", err4)
+        self.assertFalse(out_missing.exists())
+        self.assertEqual(untouched.read_text(encoding="utf-8"), src)
+
+    def test_help_documents_execution_warning(self):
+        code, out, err = run_tool("reduce", "--help")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("WARNING", out)
+        self.assertIn("--diff-opt", out)
+        self.assertIn("--cmd", out)
+        self.assertIn("execute", out.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

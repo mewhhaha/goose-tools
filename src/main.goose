@@ -1,5 +1,6 @@
 import os;
 import fmt;
+import reduce_syntax;
 import version;
 import lsp.main;
 
@@ -7,6 +8,8 @@ const USAGE: const u8[:] = """
     usage: goose-tools fmt [--check | --diff | --verify] [path...]
            goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--explain-skipped] [--performance-only] [--stdlib dir] entry.goose
            goose-tools lint [--json] (--list-rules | --explain RULE)
+           goose-tools reduce (--cmd SHELL | --crash [--match REGEX] | --diff-opt | --diff-compiler GOOSEW_A GOOSEW_B) [options] entry.goose
+           goose-tools syntax-spans [file | -]
            goose-tools verify-gain [--json | --diff] [--rounds N] [--input FILE]... TRUSTED.goose
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
@@ -25,6 +28,9 @@ fn tools_main() -> i64 {
     let command = a[1];
     if command == "fmt" || command == "format" {
         return fmt_main(a[2..]);
+    }
+    if command == "syntax-spans" {
+        return reduce_syntax_main(a[2..]);
     }
     if command == "lsp" || command == "lint" {
         return checker_main(a[2..], command == "lint");

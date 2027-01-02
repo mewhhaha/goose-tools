@@ -25,6 +25,7 @@ jobs:
           GOOSE_TEST_PERFORMANCE: ${{ matrix.opt == '-O2' && '1' || '0' }}
       - run: python3 tests/test_opinionated.py
       - run: python3 tests/test_format.py
+      - run: python3 tests/test_reduce.py
       - run: python3 tests/test_lsp.py
       - run: python3 tests/test_lint.py
       - run: python3 tests/test_performance.py
