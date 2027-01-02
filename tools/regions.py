@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -27,10 +28,13 @@ WTIME = os.environ.get("WTIME_AOT", "wtime-aot")
 
 PAGE_SIZE = 65536
 DEFAULT_FIXED_MAX_PAGES = 256
-EXPANDED_FIXED_MAX_PAGES = 4096
+FIXED_MAX_PAGES_LADDER = (4096, 8192, 16384, 32768, 65536)
+DEFAULT_SPARSE_RESERVE = "64M"
+SPARSE_RESERVE_LADDER = ("256M", "1G", "4G", "16G")
 SPARSE_GUARD_BYTES = 65536
 MIN_SPARSE_RESERVE_BYTES = 128 * 1024
 EXEC_TIMEOUT_SEC = 180
+CLASSIC_COMPILER_FLAGS = ("--compiler", "classic")
 
 # Thresholds for region health diagnostics.
 NEAR_EXHAUSTION_PCT = 80.0
@@ -554,7 +558,7 @@ def ir_type_name(types, nodes, tokens, tid, depth=0):
         if ak == A_VAR:
             return f"{elem}[]"
         if ak == A_LIMITED:
-            return f"{elem}[..{t['count']}]" if t["count"] else f"{elem}[..]"
+            return f"{elem}[..]" if t["count"] < 0 else f"{elem}[..{t['count']}]"
         if ak == A_GROW:
             return f"{elem}[>..]"
         if ak == A_GROWSHRINK:
@@ -586,7 +590,7 @@ def ir_owned_regions(types, nodes, tokens, tid, prefix="", depth=0):
     if k == TY_ARRAY:
         if t["array_kind"] in (A_VAR, A_GROW, A_GROWSHRINK):
             return [(prefix, ir_type_name(types, nodes, tokens, tid))]
-        if t["array_kind"] == A_LIMITED and t["count"] == 0:
+        if t["array_kind"] == A_LIMITED and t["count"] < 0:
             return [(prefix, ir_type_name(types, nodes, tokens, tid))]
         return []
     if k == TY_STRUCT:
@@ -803,20 +807,52 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path):
             }
 
     # Propagate dynamic call-stack depths from _start / main to map scoped slots.
+    # Pre-resolve each function's acquisitions 1-to-1 to individual IR owners in acquisition
+    # order so multi-field local owners on one line (e.g., a local `root struct`) map to
+    # distinct slots instead of duplicating every field onto every slot.
     stack_count = max(0, rcount - gcount)
     slot_holders = {gcount + d: [] for d in range(stack_count)}
     slot_seen = {gcount + d: set() for d in range(stack_count)}
 
-    def resolve_local(fn_name, line):
-        if line is None:
-            return None
-        cands = ir_locals_by_fn_line.get((fn_name, line))
-        if cands:
-            return cands
-        cands = ir_locals_by_line.get(line)
-        if cands:
-            return cands
-        return None
+    resolved_fn_acqs = {}
+    for fidx, acqs in fn_dynamic_acqs.items():
+        fn_name = fnames.get(fidx, f"fn#{fidx}")
+        used_per_key = {}
+        resolved = []
+        for rel_off, line in acqs:
+            holder = None
+            if line is not None:
+                fn_cands = ir_locals_by_fn_line.get((fn_name, line))
+                if fn_cands:
+                    key = ("fn", fn_name, line)
+                    idx = used_per_key.get(key, 0)
+                    used_per_key[key] = idx + 1
+                    c = fn_cands[idx % len(fn_cands)]
+                    holder = {
+                        "label": c["label"],
+                        "type": c["type"],
+                        "location": f"{c['source']}:{c['line']}",
+                    }
+                else:
+                    line_cands = ir_locals_by_line.get(line)
+                    if line_cands:
+                        key = ("line", line)
+                        idx = used_per_key.get(key, 0)
+                        used_per_key[key] = idx + 1
+                        c = line_cands[idx % len(line_cands)]
+                        holder = {
+                            "label": c["label"],
+                            "type": c["type"],
+                            "location": f"{c['source']}:{c['line']}",
+                        }
+            if holder is None:
+                holder = {
+                    "label": f"{fn_name}::<temp>",
+                    "type": "nonfixed",
+                    "location": f"line {line}" if line is not None else "",
+                }
+            resolved.append((rel_off, holder))
+        resolved_fn_acqs[fidx] = resolved
 
     roots = []
     if start_fidx in parsed_ops:
@@ -835,32 +871,14 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path):
         if base_depth >= stack_count or (fidx, base_depth) in visited:
             continue
         visited.add((fidx, base_depth))
-        fn_name = fnames.get(fidx, f"fn#{fidx}")
-        for rel_off, line in fn_dynamic_acqs.get(fidx, ()):
+        for rel_off, holder in resolved_fn_acqs.get(fidx, ()):
             slot_id = gcount + base_depth + rel_off
             if slot_id >= rcount:
                 continue
-            cands = resolve_local(fn_name, line)
-            if cands:
-                for c in cands:
-                    key = (c["label"], c["type"], c["source"], c["line"])
-                    if key not in slot_seen[slot_id]:
-                        slot_seen[slot_id].add(key)
-                        slot_holders[slot_id].append({
-                            "label": c["label"],
-                            "type": c["type"],
-                            "location": f"{c['source']}:{c['line']}",
-                        })
-            else:
-                loc = f"line {line}" if line is not None else ""
-                key = (f"{fn_name}::<temp>", "nonfixed", "", line)
-                if key not in slot_seen[slot_id]:
-                    slot_seen[slot_id].add(key)
-                    slot_holders[slot_id].append({
-                        "label": f"{fn_name}::<temp>",
-                        "type": "nonfixed",
-                        "location": loc,
-                    })
+            key = (holder["label"], holder["type"], holder["location"])
+            if key not in slot_seen[slot_id]:
+                slot_seen[slot_id].add(key)
+                slot_holders[slot_id].append(holder)
         for rel_off, callee in fn_calls.get(fidx, ()):
             nxt = base_depth + rel_off
             if nxt < stack_count and (callee, nxt) not in visited:
@@ -1448,6 +1466,35 @@ def extract_stats_from_stdout(stdout_bytes, nonce):
 
 # ---- Compiler & execution helpers ------------------------------------------
 
+# ---- Path safety & guest execution helpers ---------------------------------
+
+def paths_alias(path_a, path_b):
+    """Return True if two paths refer to the same file (via symlinks, hard links, or relative paths)."""
+    a = Path(path_a)
+    b = Path(path_b)
+    if os.path.realpath(str(a)) == os.path.realpath(str(b)):
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def validate_write_profile_target(write_profile, protected_paths):
+    """Reject --write-profile targets that point to a directory or alias any protected file."""
+    if write_profile is None:
+        return
+    if write_profile.exists() and write_profile.is_dir():
+        raise ValueError(f"--write-profile path is a directory: {write_profile}")
+    for kind, target in protected_paths:
+        if paths_alias(write_profile, target):
+            raise ValueError(
+                f"refusing to overwrite {kind} ({target}) with --write-profile {write_profile}"
+            )
+
+
 def resolve_binary(name):
     found = shutil.which(name) or name
     return str(Path(found).resolve())
@@ -1468,75 +1515,286 @@ def run_compiler(cmd, cwd):
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def run_elf(elf_path, guest_args, stdin_bytes, cwd, *, argv0=None, timeout=EXEC_TIMEOUT_SEC):
-    """Execute a wtime-aot ELF and measure exact wall time, CPU time, and peak RSS."""
-    cmd = [argv0 if argv0 is not None else str(elf_path)]
-    if guest_args:
-        cmd.append("--")
-        cmd.extend(guest_args)
+_RSS_RUNNER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
-    with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
-        if stdin_bytes:
-            fin.write(stdin_bytes)
-            fin.flush()
-            fin.seek(0)
-        t0 = time.perf_counter_ns()
-        proc = subprocess.Popen(
-            cmd,
-            executable=str(elf_path),
-            cwd=cwd,
-            env=dict(ENV, PWD=str(cwd)),
-            stdin=fin,
-            stdout=fout,
-            stderr=ferr,
-        )
-        timed_out = False
+int main(int argc, char **argv) {
+    if (argc < 4) return 126;
+    const char *meta_path = argv[1];
+    const char *exec_path = argv[2];
+    char **child_argv = argv + 3;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pid_t pid = fork();
+    if (pid < 0) return 126;
+    if (pid == 0) {
+        execv(exec_path, child_argv);
+        _exit(127);
+    }
+    int status = 0;
+    struct rusage ru;
+    pid_t w;
+    do {
+        w = wait4(pid, &status, 0, &ru);
+    } while (w < 0 && errno == EINTR);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (w < 0) return 126;
+    long long elapsed_ns = (long long)(t1.tv_sec - t0.tv_sec) * 1000000000LL
+                         + (long long)(t1.tv_nsec - t0.tv_nsec);
+    if (elapsed_ns < 0) elapsed_ns = 0;
+    long long utime_us = (long long)ru.ru_utime.tv_sec * 1000000LL + (long long)ru.ru_utime.tv_usec;
+    long long stime_us = (long long)ru.ru_stime.tv_sec * 1000000LL + (long long)ru.ru_stime.tv_usec;
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? -WTERMSIG(status) : 125);
+    FILE *mf = fopen(meta_path, "w");
+    if (!mf) return 126;
+    fprintf(mf, "%d %lld %lld %lld %ld\n", rc, elapsed_ns, utime_us, stime_us, (long)ru.ru_maxrss);
+    if (fclose(mf) != 0) return 126;
+    return 0;
+}
+""".lstrip()
 
-        def kill_on_timeout():
-            nonlocal timed_out
-            timed_out = True
+
+class GuestRunner:
+    """Execute wtime-aot ELFs while isolating post-exec guest RSS from Python's own RSS."""
+
+    def __init__(self, tmpdir):
+        self.tmpdir = Path(tmpdir)
+        self.helper_bin = None
+        self.time_bin = None
+        self._meta_seq = 0
+        self._init_backend()
+
+    def _init_backend(self):
+        # Preferred: compile a tiny native wait4 wrapper once (~512 KiB RSS floor, zero Python RSS).
+        for compiler in ("cc", "gcc", "clang"):
+            cc_path = shutil.which(compiler)
+            if cc_path:
+                c_path = self.tmpdir / "rss_runner.c"
+                bin_path = self.tmpdir / "rss_runner"
+                c_path.write_text(_RSS_RUNNER_C, encoding="utf-8")
+                rc, _, _ = run_compiler([cc_path, "-O2", str(c_path), "-o", str(bin_path)], self.tmpdir)
+                if rc == 0 and bin_path.is_file():
+                    self.helper_bin = str(bin_path)
+                    return
+        time_path = Path("/usr/bin/time")
+        if time_path.is_file() and os.access(time_path, os.X_OK):
+            self.time_bin = str(time_path)
+
+    def _next_meta_path(self):
+        self._meta_seq += 1
+        return self.tmpdir / f"run_meta_{self._meta_seq}.txt"
+
+    def run(self, elf_path, guest_args, stdin_bytes, cwd, *, argv0=None, timeout=EXEC_TIMEOUT_SEC):
+        child_argv = [argv0 if argv0 is not None else str(elf_path)]
+        if guest_args:
+            child_argv.append("--")
+            child_argv.extend(guest_args)
+
+        if self.helper_bin is not None:
+            return self._run_with_c_helper(elf_path, child_argv, stdin_bytes, cwd, timeout)
+        if self.time_bin is not None:
+            return self._run_with_usr_bin_time(elf_path, child_argv, stdin_bytes, cwd, timeout)
+        return self._run_with_fresh_python(elf_path, child_argv, stdin_bytes, cwd, timeout)
+
+    def _run_with_c_helper(self, elf_path, child_argv, stdin_bytes, cwd, timeout):
+        meta_path = self._next_meta_path()
+        cmd = [self.helper_bin, str(meta_path), str(elf_path), *child_argv]
+        with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+            if stdin_bytes:
+                fin.write(stdin_bytes)
+                fin.flush()
+                fin.seek(0)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=dict(ENV, PWD=str(cwd)),
+                stdin=fin,
+                stdout=fout,
+                stderr=ferr,
+                start_new_session=True,
+            )
+            timed_out = [False]
+
+            def kill_group():
+                timed_out[0] = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            timer = threading.Timer(timeout, kill_group)
+            timer.start()
             try:
-                proc.kill()
-            except OSError:
-                pass
+                wrapper_rc = proc.wait()
+            finally:
+                timer.cancel()
+            if timed_out[0]:
+                raise TimeoutError(f"execution timed out after {timeout}s")
+            if wrapper_rc != 0 or not meta_path.is_file():
+                raise RuntimeError(f"guest runner helper failed with code {wrapper_rc}")
+            parts = meta_path.read_text(encoding="ascii").strip().split()
+            meta_path.unlink(missing_ok=True)
+            if len(parts) != 5:
+                raise RuntimeError(f"malformed guest runner metrics: {parts!r}")
+            rc, elapsed_ns, utime_us, stime_us, maxrss_kib = (int(x) for x in parts)
+            fout.seek(0)
+            ferr.seek(0)
+            return {
+                "returncode": rc,
+                "stdout": fout.read(),
+                "stderr": ferr.read(),
+                "elapsed_ms": round(elapsed_ns / 1e6, 3),
+                "cpu_ms": round((utime_us + stime_us) / 1000.0, 3),
+                "peak_rss_bytes": maxrss_kib * 1024,
+            }
 
-        timer = threading.Timer(timeout, kill_on_timeout)
-        timer.start()
-        try:
-            _, status, rusage = os.wait4(proc.pid, 0)
-        finally:
-            timer.cancel()
-        elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
-        rc = os.waitstatus_to_exitcode(status)
-        proc.returncode = rc
-        if timed_out:
-            raise TimeoutError(f"execution timed out after {timeout}s")
-        fout.seek(0)
-        ferr.seek(0)
-        stdout = fout.read()
-        stderr = ferr.read()
-        cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
-        peak_rss_bytes = int(rusage.ru_maxrss) * 1024
-        return {
-            "returncode": rc,
-            "stdout": stdout,
-            "stderr": stderr,
-            "elapsed_ms": round(elapsed_ms, 3),
-            "cpu_ms": round(cpu_ms, 3),
-            "peak_rss_bytes": peak_rss_bytes,
-        }
+    def _run_with_usr_bin_time(self, elf_path, child_argv, stdin_bytes, cwd, timeout):
+        meta_path = self._next_meta_path()
+        # Note: /usr/bin/time cannot override argv[0] separately from executable path, so
+        # invoke via `exec -a` only if argv0 differs.
+        if child_argv[0] != str(elf_path):
+            inner = ["bash", "-c", 'exec -a "$1" "$2" "${@:3}"', "_", child_argv[0], str(elf_path), *child_argv[1:]]
+        else:
+            inner = [str(elf_path), *child_argv[1:]]
+        cmd = [self.time_bin, "-o", str(meta_path), "-f", "%M %U %S", "--", *inner]
+        with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+            if stdin_bytes:
+                fin.write(stdin_bytes)
+                fin.flush()
+                fin.seek(0)
+            t0 = time.perf_counter_ns()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=dict(ENV, PWD=str(cwd)),
+                stdin=fin,
+                stdout=fout,
+                stderr=ferr,
+                start_new_session=True,
+            )
+            timed_out = [False]
+
+            def kill_group():
+                timed_out[0] = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            timer = threading.Timer(timeout, kill_group)
+            timer.start()
+            try:
+                rc = proc.wait()
+            finally:
+                timer.cancel()
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+            if timed_out[0]:
+                raise TimeoutError(f"execution timed out after {timeout}s")
+            lines = [ln.strip() for ln in meta_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            meta_path.unlink(missing_ok=True)
+            maxrss_kib, utime_s, stime_s = lines[-1].split()
+            fout.seek(0)
+            ferr.seek(0)
+            return {
+                "returncode": rc,
+                "stdout": fout.read(),
+                "stderr": ferr.read(),
+                "elapsed_ms": round(elapsed_ms, 3),
+                "cpu_ms": round((float(utime_s) + float(stime_s)) * 1000.0, 3),
+                "peak_rss_bytes": int(maxrss_kib) * 1024,
+            }
+
+    def _run_with_fresh_python(self, elf_path, child_argv, stdin_bytes, cwd, timeout):
+        meta_path = self._next_meta_path()
+        helper = (
+            "import json, os, subprocess, sys, threading, time\n"
+            "cfg = json.loads(sys.argv[1])\n"
+            "t0 = time.perf_counter_ns()\n"
+            "p = subprocess.Popen(cfg['argv'], executable=cfg['exe'], cwd=cfg['cwd'], "
+            "env=dict(os.environ, GOOSEW_DAEMON='0', PWD=cfg['cwd']))\n"
+            "timed = [False]\n"
+            "def kill_c():\n"
+            "    timed[0] = True\n"
+            "    try: p.kill()\n"
+            "    except OSError: pass\n"
+            "tm = threading.Timer(cfg['timeout'], kill_c)\n"
+            "tm.start()\n"
+            "try: _, st, ru = os.wait4(p.pid, 0)\n"
+            "finally: tm.cancel()\n"
+            "el = time.perf_counter_ns() - t0\n"
+            "rc = os.waitstatus_to_exitcode(st)\n"
+            "p.returncode = rc\n"
+            "with open(cfg['meta'], 'w') as mf:\n"
+            "    mf.write(json.dumps([timed[0], rc, el, (ru.ru_utime + ru.ru_stime) * 1000.0, int(ru.ru_maxrss) * 1024]))\n"
+        )
+        cfg = json.dumps({
+            "argv": child_argv,
+            "exe": str(elf_path),
+            "cwd": str(cwd),
+            "timeout": timeout,
+            "meta": str(meta_path),
+        })
+        with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+            if stdin_bytes:
+                fin.write(stdin_bytes)
+                fin.flush()
+                fin.seek(0)
+            proc = subprocess.run(
+                [sys.executable, "-S", "-I", "-c", helper, cfg],
+                stdin=fin,
+                stdout=fout,
+                stderr=ferr,
+                timeout=timeout + 30,
+                env=ENV,
+            )
+            if proc.returncode != 0 or not meta_path.is_file():
+                raise RuntimeError(f"python fallback runner failed ({proc.returncode})")
+            timed_out, rc, elapsed_ns, cpu_ms, peak_rss = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta_path.unlink(missing_ok=True)
+            if timed_out:
+                raise TimeoutError(f"execution timed out after {timeout}s")
+            fout.seek(0)
+            ferr.seek(0)
+            return {
+                "returncode": rc,
+                "stdout": fout.read(),
+                "stderr": ferr.read(),
+                "elapsed_ms": round(elapsed_ns / 1e6, 3),
+                "cpu_ms": round(cpu_ms, 3),
+                "peak_rss_bytes": peak_rss,
+            }
 
 
-def compile_wasm(goosew, src, opt, extra_flags, out_wasm, stats_path=None):
+def run_elf(elf_path, guest_args, stdin_bytes, cwd, *, argv0=None, runner=None, timeout=EXEC_TIMEOUT_SEC):
+    """Execute a wtime-aot ELF and measure exact wall time, CPU time, and isolated peak RSS."""
+    if runner is not None:
+        return runner.run(elf_path, guest_args, stdin_bytes, cwd, argv0=argv0, timeout=timeout)
+    with tempfile.TemporaryDirectory(prefix="goose-run-") as tmp:
+        return GuestRunner(tmp).run(elf_path, guest_args, stdin_bytes, cwd, argv0=argv0, timeout=timeout)
+
+
+def compile_wasm(goosew, src, opt, extra_flags, out_wasm, *, stats_path=None, classic=True):
     cmd = [
         goosew,
         str(src),
         "--target", "wasm-direct",
         "--wasm-bundled-host",
         opt,
-        *extra_flags,
-        "-o", str(out_wasm),
     ]
+    if classic and "--compiler" not in extra_flags:
+        cmd.extend(CLASSIC_COMPILER_FLAGS)
+    cmd.extend(extra_flags)
+    cmd.extend(["-o", str(out_wasm)])
     if stats_path is not None:
         cmd.extend(["--wasm-stats", str(stats_path)])
     rc, out, err = run_compiler(cmd, src.parent)
@@ -1581,6 +1839,8 @@ def format_size_flag(num_bytes):
 
 
 def format_bytes_human(n):
+    if n is None:
+        return "-"
     if n < 1024:
         return f"{n} B"
     if n < 1024 * 1024:
@@ -1606,7 +1866,7 @@ def compute_profile_weights(regions, headroom_pct):
     targets = []
     for r in regions:
         peak = r["peak_bytes"]
-        if peak > 0:
+        if peak is not None and peak > 0:
             tgt = math.ceil(peak * (1.0 + headroom_pct / 100.0))
         elif r["touched"]:
             tgt = 64
@@ -1643,6 +1903,10 @@ def classify_region(region, overflowed):
     flags = []
     cap = region["capacity_bytes"]
     peak = region["peak_bytes"]
+    if peak is None:
+        if overflowed:
+            return None, "overflowed", ["overflowed"]
+        return None, "unknown", []
     util = (100.0 * peak / cap) if cap > 0 else 0.0
     if overflowed:
         status = "overflowed"
@@ -1666,8 +1930,8 @@ def classify_region(region, overflowed):
 
 # ---- Core profiler & mode comparison workflow ------------------------------
 
-def measure_instrumented(goosew, wtime, src, opt, extra_flags, cases, guest_args, tmpdir, tag):
-    """Compile with --wasm-region-stats, instrument, run on every input, return stats + outputs."""
+def measure_instrumented(goosew, wtime, src, opt, extra_flags, cases, guest_args, tmpdir, tag, runner):
+    """Compile with --compiler classic --wasm-region-stats, instrument, run on every input."""
     wasm_path = tmpdir / f"{tag}.wasm"
     inst_path = tmpdir / f"{tag}_inst.wasm"
     elf_path = tmpdir / f"{tag}_inst.elf"
@@ -1677,13 +1941,14 @@ def measure_instrumented(goosew, wtime, src, opt, extra_flags, cases, guest_args
         opt,
         [*extra_flags, "--wasm-region-stats", "--wasm-names"],
         wasm_path,
+        classic=True,
     )
     info = parse_region_table_from_wasm(wasm_bytes)
     if not info["has_regions"]:
         compile_aot(wtime, wasm_path, elf_path)
         runs = []
         for payload in cases:
-            r = run_elf(elf_path, guest_args, payload, src.parent, argv0=src.stem)
+            r = run_elf(elf_path, guest_args, payload, src.parent, argv0=src.stem, runner=runner)
             runs.append({"run": r, "clean_stdout": r["stdout"], "stats": None})
         return wasm_bytes, info, runs
 
@@ -1694,7 +1959,7 @@ def measure_instrumented(goosew, wtime, src, opt, extra_flags, cases, guest_args
 
     runs = []
     for payload in cases:
-        r = run_elf(elf_path, guest_args, payload, src.parent, argv0=src.stem)
+        r = run_elf(elf_path, guest_args, payload, src.parent, argv0=src.stem, runner=runner)
         clean_out, stats = extract_stats_from_stdout(r["stdout"], nonce)
         runs.append({"run": r, "clean_stdout": clean_out, "stats": stats})
     return wasm_bytes, info, runs
@@ -1702,92 +1967,38 @@ def measure_instrumented(goosew, wtime, src, opt, extra_flags, cases, guest_args
 
 def is_region_overflow_error(stderr_bytes):
     text = stderr_bytes.decode("utf-8", "replace").lower()
-    return (
-        "data region exhausted" in text
-        or "data stack overflow" in text
-        or "linear memory exhausted" in text
+    return any(
+        needle in text
+        for needle in (
+            "data region exhausted",
+            "data stack overflow",
+            "linear memory exhausted",
+            "activation stack exhausted",
+            "activation/scratch arena exhausted",
+            "memory allocation failed",
+            "memory limit",
+            "memory too large",
+        )
     )
 
 
-def _run_elf_in_fresh_python(elf_path, guest_args, stdin_path, cwd, reps, *, argv0=None, timeout=EXEC_TIMEOUT_SEC):
-    """Run an ELF inside a clean `python3 -S -I` child so ru_maxrss is not floored by parent IR memory."""
-    helper = (
-        "import json, os, subprocess, sys, tempfile, threading, time\n"
-        "cfg = json.loads(sys.argv[1])\n"
-        "cmd = cfg['cmd']\n"
-        "executable = cfg['executable']\n"
-        "cwd = cfg['cwd']\n"
-        "stdin_path = cfg['stdin_path']\n"
-        "reps = cfg['reps']\n"
-        "timeout = cfg['timeout']\n"
-        "env = dict(os.environ, GOOSEW_DAEMON='0', PWD=cwd)\n"
-        "results = []\n"
-        "for rep in range(reps):\n"
-        "    with open(stdin_path, 'rb') as fin, tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:\n"
-        "        t0 = time.perf_counter_ns()\n"
-        "        p = subprocess.Popen(cmd, executable=executable, cwd=cwd, env=env, stdin=fin, stdout=fout, stderr=ferr)\n"
-        "        timed_out = [False]\n"
-        "        def kill_child():\n"
-        "            timed_out[0] = True\n"
-        "            try:\n"
-        "                p.kill()\n"
-        "            except OSError:\n"
-        "                pass\n"
-        "        tm = threading.Timer(timeout, kill_child)\n"
-        "        tm.start()\n"
-        "        try:\n"
-        "            _, status, rusage = os.wait4(p.pid, 0)\n"
-        "        finally:\n"
-        "            tm.cancel()\n"
-        "        elapsed_ms = (time.perf_counter_ns() - t0) / 1e6\n"
-        "        rc = os.waitstatus_to_exitcode(status)\n"
-        "        p.returncode = rc\n"
-        "        fout.seek(0); ferr.seek(0)\n"
-        "        out_b = fout.read(); err_b = ferr.read()\n"
-        "        import hashlib\n"
-        "        results.append({\n"
-        "            'timed_out': timed_out[0],\n"
-        "            'returncode': rc,\n"
-        "            'stdout_sha256': hashlib.sha256(out_b).hexdigest(),\n"
-        "            'stderr': err_b.decode('utf-8', 'replace'),\n"
-        "            'elapsed_ms': round(elapsed_ms, 3),\n"
-        "            'cpu_ms': round((rusage.ru_utime + rusage.ru_stime) * 1000.0, 3),\n"
-        "            'peak_rss_bytes': int(rusage.ru_maxrss) * 1024,\n"
-        "        })\n"
-        "        if timed_out[0] or rc != 0:\n"
-        "            break\n"
-        "sys.stdout.write(json.dumps(results))\n"
-    )
-    cmd = [argv0 if argv0 is not None else str(elf_path)]
-    if guest_args:
-        cmd.append("--")
-        cmd.extend(guest_args)
-    payload = json.dumps({
-        "cmd": cmd,
-        "executable": str(elf_path),
-        "cwd": str(cwd),
-        "stdin_path": str(stdin_path),
-        "reps": reps,
-        "timeout": timeout,
-    })
-    proc = subprocess.run(
-        [sys.executable, "-S", "-I", "-c", helper, payload],
-        capture_output=True,
-        text=True,
-        timeout=timeout * reps + 30,
-        env=ENV,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"benchmark runner failed ({proc.returncode}): {proc.stderr.strip()}")
-    rows = json.loads(proc.stdout)
-    for row in rows:
-        if row["timed_out"]:
-            raise TimeoutError(f"execution timed out after {timeout}s")
-    return rows
+def _check_run_failures(runs):
+    """Return ('ok', None), ('overflow', err_str), or ('error', err_str)."""
+    for idx, item in enumerate(runs):
+        rc = item["run"]["returncode"]
+        if rc != 0:
+            err_b = item["run"]["stderr"]
+            err_txt = err_b.decode("utf-8", "replace").strip() or f"exited {rc}"
+            if is_region_overflow_error(err_b):
+                return "overflow", err_txt
+            return "error", f"program exited {rc} on input {idx}: {err_txt}"
+    return "ok", None
 
 
-def benchmark_mode(goosew, wtime, src, opt, mode_name, extra_flags, cases, guest_args, expected_hashes, tmpdir):
-    """Compile an uninstrumented production build for one mode, verify outputs, and measure metrics."""
+def benchmark_mode(
+    goosew, wtime, src, opt, mode_name, extra_flags, cases, guest_args, expected_outputs, tmpdir, runner
+):
+    """Compile an uninstrumented production build for one mode, verify stdout+stderr on every run."""
     wasm_path = tmpdir / f"cmp_{mode_name}.wasm"
     stats_path = tmpdir / f"cmp_{mode_name}.stats.json"
     elf_path = tmpdir / f"cmp_{mode_name}.elf"
@@ -1804,10 +2015,11 @@ def benchmark_mode(goosew, wtime, src, opt, mode_name, extra_flags, cases, guest
         "cpu_ms": None,
         "peak_rss_bytes": None,
         "stdout_sha256": [],
+        "stderr_sha256": [],
         "error": None,
     }
     try:
-        wasm_bytes = compile_wasm(goosew, src, opt, extra_flags, wasm_path, stats_path=stats_path)
+        wasm_bytes = compile_wasm(goosew, src, opt, extra_flags, wasm_path, stats_path=stats_path, classic=True)
     except RuntimeError as err:
         entry["status"] = "compile-error"
         entry["error"] = str(err)
@@ -1832,45 +2044,54 @@ def benchmark_mode(goosew, wtime, src, opt, mode_name, extra_flags, cases, guest
         return entry
     entry["elf_bytes"] = elf_path.stat().st_size
 
-    # Run 1 warmup + 3 timed passes per input in a clean child process so RSS is uncontaminated.
+    # Run 1 warmup + 3 timed passes per input; validate stdout AND stderr on EVERY repetition.
     total_wall = 0.0
     total_cpu = 0.0
     max_rss = 0
-    hashes = []
+    out_hashes = []
+    err_hashes = []
     for idx, payload in enumerate(cases):
-        stdin_file = tmpdir / f"cmp_in_{idx}.bin"
-        if not stdin_file.exists():
-            stdin_file.write_bytes(payload)
-        rows = _run_elf_in_fresh_python(elf_path, guest_args, stdin_file, src.parent, reps=4, argv0=src.stem)
         wall_samples = []
         cpu_samples = []
-        for rep, res in enumerate(rows):
+        exp_out, exp_err = expected_outputs[idx]
+        for rep in range(4):
+            res = run_elf(elf_path, guest_args, payload, src.parent, argv0=src.stem, runner=runner)
             if res["returncode"] != 0:
-                err_b = res["stderr"].encode("utf-8", "replace")
-                if is_region_overflow_error(err_b):
+                if is_region_overflow_error(res["stderr"]):
                     entry["status"] = "overflowed"
                 else:
                     entry["status"] = "runtime-error"
-                entry["error"] = res["stderr"].strip() or f"exited {res['returncode']}"
+                entry["error"] = res["stderr"].decode("utf-8", "replace").strip() or f"exited {res['returncode']}"
                 return entry
-            h = res["stdout_sha256"]
+            h_out = sha256_hex(res["stdout"])
+            h_err = sha256_hex(res["stderr"])
+            if exp_out is not None and h_out != exp_out:
+                entry["status"] = "output-mismatch"
+                entry["error"] = f"stdout mismatch on input {idx} (rep {rep})"
+                return entry
+            if exp_err is not None and h_err != exp_err:
+                entry["status"] = "output-mismatch"
+                entry["error"] = f"stderr mismatch on input {idx} (rep {rep})"
+                return entry
             if rep == 0:
-                hashes.append(h)
-                if expected_hashes[idx] is not None and h != expected_hashes[idx]:
-                    entry["status"] = "output-mismatch"
-                    entry["stdout_sha256"] = hashes
-                    entry["error"] = f"stdout mismatch on input {idx}"
-                    return entry
+                out_hashes.append(h_out)
+                err_hashes.append(h_err)
             else:
+                if h_out != out_hashes[idx] or h_err != err_hashes[idx]:
+                    entry["status"] = "output-mismatch"
+                    entry["error"] = f"nondeterministic output on input {idx} (rep {rep})"
+                    return entry
                 wall_samples.append(res["elapsed_ms"])
                 cpu_samples.append(res["cpu_ms"])
                 max_rss = max(max_rss, res["peak_rss_bytes"])
         total_wall += statistics.median(wall_samples)
         total_cpu += statistics.median(cpu_samples)
 
-    entry["stdout_sha256"] = hashes
+    entry["stdout_sha256"] = out_hashes
+    entry["stderr_sha256"] = err_hashes
     entry["output_matched"] = all(
-        expected_hashes[i] is None or hashes[i] == expected_hashes[i]
+        (expected_outputs[i][0] is None or out_hashes[i] == expected_outputs[i][0])
+        and (expected_outputs[i][1] is None or err_hashes[i] == expected_outputs[i][1])
         for i in range(len(cases))
     )
     entry["elapsed_ms"] = round(total_wall, 3)
@@ -1895,6 +2116,11 @@ def analyze_program(
     for inp in inputs:
         if not inp.is_file():
             raise ValueError(f"--input is not a regular file: {inp}")
+
+    # Guard against overwriting the entry source or any input file upfront before running anything.
+    protected_paths = [("source program", src)] + [("input file", p) for p in inputs]
+    validate_write_profile_target(write_profile, protected_paths)
+
     cases = [p.read_bytes() for p in inputs] or [b""]
 
     goosew = resolve_binary(GOOSEW)
@@ -1903,101 +2129,144 @@ def analyze_program(
 
     with tempfile.TemporaryDirectory(prefix="goose-regions-") as tmp:
         tmpdir = Path(tmp).resolve()
+        runner = GuestRunner(tmpdir)
 
-        # 1. Extract static IR and compile + execute instrumented default fixed-regions build.
+        # 1. Extract static IR and verify --write-profile does not alias any imported .goose source.
         ir_data = dump_ir(goosew, src, opt)
+        if write_profile is not None and ir_data and ir_data.get("sources"):
+            dep_paths = [("imported source", Path(s)) for s in ir_data["sources"]]
+            validate_write_profile_target(write_profile, dep_paths)
+
+        # 2. Measure Wasm32 fixed regions (starting at default 256 pages, stepping up on exhaustion).
         fixed_wasm, fixed_info, fixed_runs = measure_instrumented(
-            goosew, wtime, src, opt, ["--wasm-fixed-regions"], cases, guest_args, tmpdir, "fixed_default"
+            goosew, wtime, src, opt, ["--wasm-fixed-regions"], cases, guest_args, tmpdir, "fixed_default", runner
         )
 
-        # Check for failures / default fixed-region overflow.
         default_fixed_overflowed = False
-        overflowed_region_ids = set()
+        fixed_measurement_ok = False
+        fixed_measurement_pages = DEFAULT_FIXED_MAX_PAGES
+        fixed_active_runs = None
         measurement_mode = "fixed-regions"
-        active_runs = fixed_runs
-        active_info = fixed_info
 
         if not fixed_info["has_regions"]:
             measurement_mode = "none"
-            for i, item in enumerate(fixed_runs):
-                if item["run"]["returncode"] != 0:
-                    err_txt = item["run"]["stderr"].decode("utf-8", "replace").strip()
-                    raise RuntimeError(
-                        f"program exited {item['run']['returncode']} on input {i}: {err_txt}"
-                    )
+            fixed_measurement_ok = True
+            fixed_active_runs = fixed_runs
+            st, msg = _check_run_failures(fixed_runs)
+            if st != "ok":
+                raise RuntimeError(msg)
         else:
-            for i, item in enumerate(fixed_runs):
-                rc = item["run"]["returncode"]
-                if rc != 0:
-                    if is_region_overflow_error(item["run"]["stderr"]):
-                        default_fixed_overflowed = True
-                        if item["stats"]:
-                            for reg in item["stats"]["regions"]:
-                                cap = fixed_info["regions"][reg["id"]]["capacity_bytes"]
-                                if reg["touched"] and cap > 0 and reg["peak_bytes"] >= cap - 1024:
-                                    overflowed_region_ids.add(reg["id"])
-                    else:
-                        err_txt = item["run"]["stderr"].decode("utf-8", "replace").strip()
-                        raise RuntimeError(
-                            f"program exited {rc} on input {i}: {err_txt}"
+            st, msg = _check_run_failures(fixed_runs)
+            if st == "error":
+                raise RuntimeError(msg)
+            if st == "ok":
+                fixed_measurement_ok = True
+                fixed_active_runs = fixed_runs
+            else:
+                default_fixed_overflowed = True
+                for max_pages in FIXED_MAX_PAGES_LADDER:
+                    try:
+                        _, _, exp_runs = measure_instrumented(
+                            goosew,
+                            wtime,
+                            src,
+                            opt,
+                            ["--wasm-fixed-regions", "--wasm-max-pages", str(max_pages)],
+                            cases,
+                            guest_args,
+                            tmpdir,
+                            f"fixed_p{max_pages}",
+                            runner,
                         )
+                    except RuntimeError as err:
+                        if is_region_overflow_error(str(err).encode("utf-8", "replace")):
+                            continue
+                        raise
+                    est, emsg = _check_run_failures(exp_runs)
+                    if est == "error":
+                        raise RuntimeError(emsg)
+                    if est == "ok" and all(item["stats"] is not None for item in exp_runs):
+                        fixed_measurement_ok = True
+                        fixed_measurement_pages = max_pages
+                        fixed_active_runs = exp_runs
+                        measurement_mode = "fixed-regions-expanded"
+                        break
+                if not fixed_measurement_ok:
+                    fixed_measurement_pages = None
+                    measurement_mode = "exceeds-wasm32"
 
-            if default_fixed_overflowed:
-                # Re-run with expanded 32-bit fixed regions first to preserve exact 32-bit element sizes;
-                # if even 256 MiB fixed regions overflow, fall back to sparse-stacks (64 MiB/region).
-                exp_wasm, exp_info, exp_runs = measure_instrumented(
-                    goosew,
-                    wtime,
-                    src,
-                    opt,
-                    ["--wasm-fixed-regions", "--wasm-max-pages", str(EXPANDED_FIXED_MAX_PAGES)],
-                    cases,
-                    guest_args,
-                    tmpdir,
-                    "fixed_expanded",
-                )
-                if all(item["run"]["returncode"] == 0 and item["stats"] is not None for item in exp_runs):
-                    measurement_mode = "fixed-regions-expanded"
-                    active_runs = exp_runs
-                    active_info = exp_info
-                else:
-                    sp_wasm, sp_info, sp_runs = measure_instrumented(
+        # 3. Independently measure Wasm64 sparse stacks (stepping reserve up on exhaustion) so
+        #    --wasm-stack-reserve is sized from true Wasm64 high-water peaks (where pointers/slices double).
+        sparse_active_runs = None
+        sparse_measurement_reserve = None
+        if fixed_info["has_regions"]:
+            sparse_attempts = [(DEFAULT_SPARSE_RESERVE, ["--wasm-sparse-stacks"])] + [
+                (rsv, ["--wasm-sparse-stacks", "--wasm-stack-reserve", rsv])
+                for rsv in SPARSE_RESERVE_LADDER
+            ]
+            last_sparse_err = None
+            for rsv_label, sp_flags in sparse_attempts:
+                try:
+                    _, _, sp_runs = measure_instrumented(
                         goosew,
                         wtime,
                         src,
                         opt,
-                        ["--wasm-sparse-stacks"],
+                        sp_flags,
                         cases,
                         guest_args,
                         tmpdir,
-                        "sparse_fallback",
+                        f"sparse_{rsv_label}",
+                        runner,
                     )
-                    for i, item in enumerate(sp_runs):
-                        if item["run"]["returncode"] != 0:
-                            err_txt = item["run"]["stderr"].decode("utf-8", "replace").strip()
-                            raise RuntimeError(
-                                f"program failed even under sparse-stacks on input {i} ({item['run']['returncode']}): {err_txt}"
-                            )
-                    measurement_mode = "sparse-stacks"
-                    active_runs = sp_runs
-                    active_info = sp_info
+                except RuntimeError as err:
+                    if is_region_overflow_error(str(err).encode("utf-8", "replace")):
+                        last_sparse_err = str(err)
+                        continue
+                    raise
+                sst, smsg = _check_run_failures(sp_runs)
+                if sst == "error":
+                    raise RuntimeError(smsg)
+                if sst == "ok" and all(item["stats"] is not None for item in sp_runs):
+                    sparse_active_runs = sp_runs
+                    sparse_measurement_reserve = rsv_label
+                    break
+                last_sparse_err = smsg
+            if sparse_active_runs is None:
+                raise RuntimeError(
+                    f"program failed sparse-stack measurement even at max reserve: {last_sparse_err}"
+                )
 
-        # Record baseline stdout hashes and exit codes across all inputs.
-        baseline_hashes = [sha256_hex(item["clean_stdout"]) for item in active_runs]
+        # Baseline outputs: use Wasm32 fixed runs when available, else Wasm64 sparse runs;
+        # when both succeeded, require identical stdout AND stderr between Wasm32 and Wasm64!
+        baseline_runs = fixed_active_runs if fixed_active_runs is not None else sparse_active_runs
+        baseline_outputs = [
+            (sha256_hex(item["clean_stdout"]), sha256_hex(item["run"]["stderr"]))
+            for item in baseline_runs
+        ]
+        if fixed_active_runs is not None and sparse_active_runs is not None:
+            for idx, sp_item in enumerate(sparse_active_runs):
+                sp_pair = (sha256_hex(sp_item["clean_stdout"]), sha256_hex(sp_item["run"]["stderr"]))
+                if sp_pair != baseline_outputs[idx]:
+                    raise RuntimeError(
+                        f"Wasm64 sparse-stacks output differed from Wasm32 fixed-regions on input {idx}"
+                    )
+
         input_reports = []
-        for idx, (payload, item, digest) in enumerate(zip(cases, active_runs, baseline_hashes)):
+        for idx, (payload, item, (out_h, err_h)) in enumerate(zip(cases, baseline_runs, baseline_outputs)):
             input_reports.append({
                 "index": idx,
                 "path": str(inputs[idx]) if idx < len(inputs) else None,
                 "bytes": len(payload),
                 "exit_code": item["run"]["returncode"],
-                "stdout_sha256": digest,
+                "stdout_sha256": out_h,
+                "stderr_sha256": err_h,
                 "elapsed_ms": item["run"]["elapsed_ms"],
                 "cpu_ms": item["run"]["cpu_ms"],
                 "peak_rss_bytes": item["run"]["peak_rss_bytes"],
             })
 
-        # 2. Build static region map + aggregate dynamic high-water marks across all inputs.
+        # 4. Build static region map + aggregate dynamic Wasm32 and Wasm64 high-water marks.
         attribution = map_regions_to_ir(fixed_wasm, fixed_info, ir_data, src)
         rcount = fixed_info["region_count"]
         gcount = fixed_info["global_region_count"]
@@ -2013,25 +2282,44 @@ def analyze_program(
                 "location": "",
                 "holders": [],
             })
-            peak = 0
-            live = 0
-            touched = False
-            for item in active_runs:
-                st = item["stats"]
-                if st is None:
-                    continue
-                max_sp_exit = max(max_sp_exit, st["activation_sp_at_exit"])
-                if rid < len(st["regions"]):
-                    rstat = st["regions"][rid]
-                    if rstat["touched"]:
-                        touched = True
-                    peak = max(peak, rstat["peak_bytes"])
-                    live = max(live, rstat["live_bytes_at_exit"])
 
-            is_ovf = (
-                rid in overflowed_region_ids
-                or (default_fixed_overflowed and peak > base_static["capacity_bytes"])
-            )
+            fixed_peak = 0 if fixed_measurement_ok else None
+            fixed_live = 0 if fixed_measurement_ok else None
+            touched = False
+            if fixed_active_runs is not None:
+                for item in fixed_active_runs:
+                    st = item["stats"]
+                    if st is None:
+                        continue
+                    max_sp_exit = max(max_sp_exit, st["activation_sp_at_exit"])
+                    if rid < len(st["regions"]):
+                        rstat = st["regions"][rid]
+                        if rstat["touched"]:
+                            touched = True
+                        fixed_peak = max(fixed_peak, rstat["peak_bytes"])
+                        fixed_live = max(fixed_live, rstat["live_bytes_at_exit"])
+
+            sparse_peak = 0
+            sparse_live = 0
+            if sparse_active_runs is not None:
+                for item in sparse_active_runs:
+                    st = item["stats"]
+                    if st is None:
+                        continue
+                    if rid < len(st["regions"]):
+                        rstat = st["regions"][rid]
+                        if rstat["touched"]:
+                            touched = True
+                        sparse_peak = max(sparse_peak, rstat["peak_bytes"])
+                        sparse_live = max(sparse_live, rstat["live_bytes_at_exit"])
+
+            # Determine overflow strictly from complete measured peak vs default fixed capacity
+            # (never via an aborted-run near-cap heuristic that falsely marks unrelated regions).
+            if fixed_peak is not None:
+                is_ovf = default_fixed_overflowed and fixed_peak > base_static["capacity_bytes"]
+            else:
+                is_ovf = default_fixed_overflowed and sparse_peak > base_static["capacity_bytes"]
+
             row = {
                 "id": rid,
                 "kind": attr["kind"],
@@ -2043,8 +2331,9 @@ def analyze_program(
                 "end": base_static["end"],
                 "reserved_bytes": base_static["reserved_bytes"],
                 "capacity_bytes": base_static["capacity_bytes"],
-                "peak_bytes": peak,
-                "live_bytes_at_exit": live,
+                "peak_bytes": fixed_peak,
+                "sparse_peak_bytes": sparse_peak,
+                "live_bytes_at_exit": fixed_live if fixed_live is not None else sparse_live,
                 "touched": touched,
             }
             util, status, flags = classify_region(row, is_ovf)
@@ -2053,19 +2342,24 @@ def analyze_program(
             row["flags"] = flags
             regions_out.append(row)
 
-        # 3. Compute profile weights, sparse reserve, and validate both tuned configurations.
-        max_peak = max((r["peak_bytes"] for r in regions_out), default=0)
-        sparse_reserve_bytes, sparse_reserve_str = recommend_sparse_reserve(max_peak, headroom_pct)
+        # 5. Compute sparse reserve from Wasm64 peaks and fixed profile from Wasm32 peaks.
+        max_fixed_peak = (
+            max((r["peak_bytes"] for r in regions_out), default=0)
+            if fixed_measurement_ok
+            else None
+        )
+        max_sparse_peak = max((r["sparse_peak_bytes"] for r in regions_out), default=0)
+        sparse_reserve_bytes, sparse_reserve_str = recommend_sparse_reserve(max_sparse_peak, headroom_pct)
 
         profile_text = ""
         fixed_max_pages = DEFAULT_FIXED_MAX_PAGES
-        fixed_flags = ["--wasm-fixed-regions"]
+        fixed_flags = [*CLASSIC_COMPILER_FLAGS, "--wasm-fixed-regions"]
         fixed_validated = False
-        sparse_flags = ["--wasm-sparse-stacks", "--wasm-stack-reserve", sparse_reserve_str]
+        sparse_flags = [*CLASSIC_COMPILER_FLAGS, "--wasm-sparse-stacks", "--wasm-stack-reserve", sparse_reserve_str]
         sparse_validated = False
         profile_tmp = tmpdir / "tuned.region-profile"
 
-        if rcount > 0:
+        if rcount > 0 and fixed_measurement_ok:
             targets, weights = compute_profile_weights(regions_out, headroom_pct)
             for r, tgt, w in zip(regions_out, targets, weights):
                 r["target_bytes"] = tgt
@@ -2075,62 +2369,59 @@ def analyze_program(
             profile_tmp.write_text(profile_text, encoding="utf-8")
 
             # Compile stats build with profile to read exact goosew-assigned tuned capacities,
-            # increasing --wasm-max-pages only if default 256 pages cannot satisfy all targets.
+            # growing --wasm-max-pages iteratively until every target fits (up to wasm32 65536 pages).
             def probe_tuned_capacities(max_pages):
                 fl = ["--wasm-fixed-regions", "--wasm-region-profile", str(profile_tmp)]
                 if max_pages != DEFAULT_FIXED_MAX_PAGES:
                     fl.extend(["--wasm-max-pages", str(max_pages)])
                 wbytes = compile_wasm(
-                    goosew, src, opt, [*fl, "--wasm-region-stats"], tmpdir / f"tuned_p{max_pages}.wasm"
+                    goosew,
+                    src,
+                    opt,
+                    [*fl, "--wasm-region-stats"],
+                    tmpdir / f"tuned_p{max_pages}.wasm",
+                    classic=True,
                 )
                 return parse_region_table_from_wasm(wbytes)
 
             tuned_info = probe_tuned_capacities(DEFAULT_FIXED_MAX_PAGES)
-            deficits = [
-                (r["target_bytes"], tuned_info["regions"][r["id"]]["capacity_bytes"])
-                for r in regions_out
-                if r["target_bytes"] > tuned_info["regions"][r["id"]]["capacity_bytes"]
-            ]
-            if deficits:
-                ratio = max(t / max(1, c) for t, c in deficits)
-                needed_pages = math.ceil(DEFAULT_FIXED_MAX_PAGES * ratio * 1.08)
-                # Round up to a clean multiple of 64 pages, capped at wasm32 max (65536).
-                fixed_max_pages = min(65536, max(DEFAULT_FIXED_MAX_PAGES, ((needed_pages + 63) // 64) * 64))
-                tuned_info = probe_tuned_capacities(fixed_max_pages)
-                # One extra step if alignment/floor still leaves a tiny deficit.
-                deficits2 = [
+            for _ in range(6):
+                deficits = [
                     (r["target_bytes"], tuned_info["regions"][r["id"]]["capacity_bytes"])
                     for r in regions_out
                     if r["target_bytes"] > tuned_info["regions"][r["id"]]["capacity_bytes"]
                 ]
-                if deficits2 and fixed_max_pages < 65536:
-                    ratio2 = max(t / max(1, c) for t, c in deficits2)
-                    needed2 = math.ceil(fixed_max_pages * ratio2 * 1.1)
-                    fixed_max_pages = min(65536, ((needed2 + 63) // 64) * 64)
-                    tuned_info = probe_tuned_capacities(fixed_max_pages)
+                if not deficits or fixed_max_pages >= 65536:
+                    break
+                ratio = max(t / max(1, c) for t, c in deficits)
+                needed_pages = math.ceil(fixed_max_pages * ratio * 1.08)
+                next_pages = min(65536, max(fixed_max_pages + 64, ((needed_pages + 63) // 64) * 64))
+                fixed_max_pages = next_pages
+                tuned_info = probe_tuned_capacities(fixed_max_pages)
 
             for r in regions_out:
                 tcap = tuned_info["regions"][r["id"]]["capacity_bytes"]
                 r["tuned_capacity_bytes"] = tcap
                 r["tuned_utilization_pct"] = round(100.0 * r["peak_bytes"] / tcap, 2) if tcap > 0 else 0.0
 
-            # Validate real uninstrumented production build with --wasm-fixed-regions --wasm-region-profile!
+            # Validate real uninstrumented production build with --compiler classic --wasm-fixed-regions --wasm-region-profile!
             val_fixed_flags = ["--wasm-fixed-regions", "--wasm-region-profile", str(profile_tmp)]
             if fixed_max_pages != DEFAULT_FIXED_MAX_PAGES:
                 val_fixed_flags.extend(["--wasm-max-pages", str(fixed_max_pages)])
             val_fixed_wasm = tmpdir / "validate_fixed_tuned.wasm"
             val_fixed_elf = tmpdir / "validate_fixed_tuned.elf"
-            compile_wasm(goosew, src, opt, val_fixed_flags, val_fixed_wasm)
+            compile_wasm(goosew, src, opt, val_fixed_flags, val_fixed_wasm, classic=True)
             compile_aot(wtime, val_fixed_wasm, val_fixed_elf)
             fixed_validated = True
             for idx, payload in enumerate(cases):
-                res = run_elf(val_fixed_elf, guest_args, payload, src.parent, argv0=src.stem)
-                if res["returncode"] != 0 or sha256_hex(res["stdout"]) != baseline_hashes[idx]:
+                res = run_elf(val_fixed_elf, guest_args, payload, src.parent, argv0=src.stem, runner=runner)
+                got_pair = (sha256_hex(res["stdout"]), sha256_hex(res["stderr"]))
+                if res["returncode"] != 0 or got_pair != baseline_outputs[idx]:
                     fixed_validated = False
                     break
 
             display_prof = str(write_profile) if write_profile is not None else "<profile-file>"
-            fixed_flags = ["--wasm-fixed-regions", "--wasm-region-profile", display_prof]
+            fixed_flags = [*CLASSIC_COMPILER_FLAGS, "--wasm-fixed-regions", "--wasm-region-profile", display_prof]
             if fixed_max_pages != DEFAULT_FIXED_MAX_PAGES:
                 fixed_flags.extend(["--wasm-max-pages", str(fixed_max_pages)])
 
@@ -2139,31 +2430,48 @@ def analyze_program(
                     raise RuntimeError("refusing to write profile: validated tuned build output mismatch")
                 write_profile.parent.mkdir(parents=True, exist_ok=True)
                 write_profile.write_text(profile_text, encoding="utf-8")
+        elif rcount > 0:
+            # Workload exceeded Wasm32 4 GiB fixed-region limits; leave tuned capacities unset.
+            fixed_max_pages = None
+            fixed_flags = []
+            for r in regions_out:
+                r["target_bytes"] = None
+                r["profile_weight"] = None
+                r["tuned_capacity_bytes"] = None
+                r["tuned_utilization_pct"] = None
+            if write_profile is not None:
+                raise RuntimeError(
+                    "refusing to write fixed-region profile: workload exceeds Wasm32 4 GiB fixed-region limit; "
+                    "use --wasm-sparse-stacks instead"
+                )
         else:
             if write_profile is not None:
                 profile_text = ""
                 write_profile.parent.mkdir(parents=True, exist_ok=True)
                 write_profile.write_text(profile_text, encoding="utf-8")
 
-        # Validate recommended --wasm-sparse-stacks --wasm-stack-reserve <SIZE>.
+        # Validate recommended --compiler classic --wasm-sparse-stacks --wasm-stack-reserve <SIZE>
+        # checking BOTH stdout and stderr equivalence!
         val_sparse_wasm = tmpdir / "validate_sparse.wasm"
         val_sparse_elf = tmpdir / "validate_sparse.elf"
-        compile_wasm(goosew, src, opt, sparse_flags, val_sparse_wasm)
+        compile_wasm(goosew, src, opt, sparse_flags, val_sparse_wasm, classic=True)
         compile_aot(wtime, val_sparse_wasm, val_sparse_elf)
         sparse_validated = True
         for idx, payload in enumerate(cases):
-            res = run_elf(val_sparse_elf, guest_args, payload, src.parent, argv0=src.stem)
-            if res["returncode"] != 0 or sha256_hex(res["stdout"]) != baseline_hashes[idx]:
+            res = run_elf(val_sparse_elf, guest_args, payload, src.parent, argv0=src.stem, runner=runner)
+            got_pair = (sha256_hex(res["stdout"]), sha256_hex(res["stderr"]))
+            if res["returncode"] != 0 or got_pair != baseline_outputs[idx]:
                 sparse_validated = False
                 break
 
-        # 4. Build diagnostic warnings list.
+        # 6. Build diagnostic warnings list.
         warnings = []
         for r in regions_out:
+            peak_shown = r["peak_bytes"] if r["peak_bytes"] is not None else r["sparse_peak_bytes"]
             if "overflowed" in r["flags"]:
                 warnings.append(
                     f"region {r['id']} ({r['label']}): overflowed default fixed capacity "
-                    f"({format_bytes_human(r['peak_bytes'])} needed vs {format_bytes_human(r['capacity_bytes'])} default)"
+                    f"({format_bytes_human(peak_shown)} needed vs {format_bytes_human(r['capacity_bytes'])} default)"
                 )
             elif "near-exhaustion" in r["flags"]:
                 warnings.append(
@@ -2181,28 +2489,48 @@ def analyze_program(
                     f"{format_bytes_human(r['capacity_bytes'])} reserved"
                 )
 
-        # 5. Optional --compare-modes across fixed, fixed-tuned, sparse-stacks, multi-memory.
+        # 7. Optional --compare-modes across classic fixed, fixed-tuned, sparse-stacks, multi-memory.
         modes_report = None
         if compare_modes:
-            mode_specs = [("fixed-regions", ["--wasm-fixed-regions"])]
-            if rcount > 0:
-                tuned_cmp_flags = ["--wasm-fixed-regions", "--wasm-region-profile", str(profile_tmp)]
+            mode_specs = [("fixed-regions", [*CLASSIC_COMPILER_FLAGS, "--wasm-fixed-regions"])]
+            if rcount > 0 and fixed_measurement_ok:
+                tuned_cmp_flags = [
+                    *CLASSIC_COMPILER_FLAGS,
+                    "--wasm-fixed-regions",
+                    "--wasm-region-profile",
+                    str(profile_tmp),
+                ]
                 if fixed_max_pages != DEFAULT_FIXED_MAX_PAGES:
                     tuned_cmp_flags.extend(["--wasm-max-pages", str(fixed_max_pages)])
                 mode_specs.append(("fixed-regions-tuned", tuned_cmp_flags))
             mode_specs.append(("sparse-stacks", list(sparse_flags)))
-            mode_specs.append(("multi-memory", ["--wasm-multi-memory"]))
+            mode_specs.append(("multi-memory", [*CLASSIC_COMPILER_FLAGS, "--wasm-multi-memory"]))
 
             modes_report = []
             for mname, mflags in mode_specs:
                 res = benchmark_mode(
-                    goosew, wtime, src, opt, mname, mflags, cases, guest_args, baseline_hashes, tmpdir
+                    goosew,
+                    wtime,
+                    src,
+                    opt,
+                    mname,
+                    mflags,
+                    cases,
+                    guest_args,
+                    baseline_outputs,
+                    tmpdir,
+                    runner,
                 )
                 if mname == "fixed-regions-tuned":
                     res["flags"] = list(fixed_flags)
                 modes_report.append(res)
 
-        total_peak = sum(r["peak_bytes"] for r in regions_out)
+        total_peak = (
+            sum(r["peak_bytes"] for r in regions_out)
+            if fixed_measurement_ok
+            else None
+        )
+        total_sparse_peak = sum(r["sparse_peak_bytes"] for r in regions_out)
         total_cap = sum(r["capacity_bytes"] for r in regions_out)
         touched_count = sum(1 for r in regions_out if r["touched"])
 
@@ -2213,6 +2541,7 @@ def analyze_program(
             "headroom_pct": headroom_pct,
             "compiler": {
                 "goosew": goosew_version,
+                "implementation": "classic",
             },
             "args": list(guest_args),
             "inputs": input_reports,
@@ -2222,12 +2551,16 @@ def analyze_program(
                 "stack_regions": max(0, rcount - gcount),
                 "touched_regions": touched_count,
                 "total_peak_bytes": total_peak,
+                "total_sparse_peak_bytes": total_sparse_peak,
                 "total_capacity_bytes": total_cap,
-                "max_region_peak_bytes": max_peak,
+                "max_region_peak_bytes": max_fixed_peak,
+                "max_sparse_peak_bytes": max_sparse_peak,
                 "activation_stack_base": fixed_info["activation_stack_base"],
                 "activation_stack_limit": fixed_info["activation_stack_limit"],
                 "activation_stack_exit_bytes": max(0, max_sp_exit - fixed_info["activation_stack_base"]),
                 "default_fixed_overflowed": default_fixed_overflowed,
+                "fixed_measurement_pages": fixed_measurement_pages,
+                "sparse_measurement_reserve": sparse_measurement_reserve,
                 "measurement_mode": measurement_mode,
             },
             "regions": regions_out,
@@ -2259,7 +2592,8 @@ def render_text_report(report):
     )
     lines.append(
         f"Summary: {s['region_count']} regions ({s['global_regions']} global, {s['stack_regions']} stack), "
-        f"{s['touched_regions']} touched, total peak {format_bytes_human(s['total_peak_bytes'])} "
+        f"{s['touched_regions']} touched, Wasm32 peak {format_bytes_human(s['total_peak_bytes'])} "
+        f"(Wasm64 sparse peak {format_bytes_human(s['total_sparse_peak_bytes'])}) "
         f"/ {format_bytes_human(s['total_capacity_bytes'])} default fixed capacity"
     )
     if s["default_fixed_overflowed"]:
@@ -2274,7 +2608,7 @@ def render_text_report(report):
         lines.append("")
         hdr = (
             f"{'ID':>3}  {'KIND':<6}  {'LABEL':<28}  {'TYPE':<16}  "
-            f"{'PEAK':>10}  {'CAP':>10}  {'UTIL':>7}  {'TUNED_CAP':>10}  STATUS"
+            f"{'PEAK_32':>10}  {'PEAK_64':>10}  {'CAP':>10}  {'UTIL':>7}  {'TUNED_CAP':>10}  STATUS"
         )
         lines.append(hdr)
         lines.append("-" * len(hdr))
@@ -2285,11 +2619,13 @@ def render_text_report(report):
             tstr = r["type"]
             if len(tstr) > 16:
                 tstr = tstr[:13] + "..."
+            util_s = f"{r['utilization_pct']:>6.2f}%" if r["utilization_pct"] is not None else f"{'-':>7}"
             lines.append(
                 f"{r['id']:>3}  {r['kind']:<6}  {label:<28}  {tstr:<16}  "
                 f"{format_bytes_human(r['peak_bytes']):>10}  "
+                f"{format_bytes_human(r['sparse_peak_bytes']):>10}  "
                 f"{format_bytes_human(r['capacity_bytes']):>10}  "
-                f"{r['utilization_pct']:>6.2f}%  "
+                f"{util_s}  "
                 f"{format_bytes_human(r['tuned_capacity_bytes']):>10}  "
                 f"{r['status']}"
             )
@@ -2303,13 +2639,16 @@ def render_text_report(report):
     lines.append("")
     lines.append("Recommendations:")
     if s["region_count"] > 0:
-        v_fixed = "validated" if rec["fixed_regions_validated"] else "validation failed"
-        lines.append(f"  Fixed regions ({v_fixed}): {' '.join(rec['fixed_regions_flags'])}")
-        if rec["region_profile_path"]:
-            lines.append(f"  Wrote region profile: {rec['region_profile_path']}")
+        if rec["fixed_regions_flags"]:
+            v_fixed = "validated" if rec["fixed_regions_validated"] else "validation failed"
+            lines.append(f"  Fixed regions ({v_fixed}): {' '.join(rec['fixed_regions_flags'])}")
+            if rec["region_profile_path"]:
+                lines.append(f"  Wrote region profile: {rec['region_profile_path']}")
+            else:
+                compact = ", ".join(f"{r['id']}:{r['profile_weight']}" for r in report["regions"])
+                lines.append(f"  Region weights (use --write-profile FILE to save): {compact}")
         else:
-            compact = ", ".join(f"{r['id']}:{r['profile_weight']}" for r in report["regions"])
-            lines.append(f"  Region weights (use --write-profile FILE to save): {compact}")
+            lines.append("  Fixed regions: workload exceeds Wasm32 4 GiB limit; use sparse stacks.")
     v_sparse = "validated" if rec["sparse_stacks_validated"] else "validation failed"
     lines.append(f"  Sparse stacks ({v_sparse}): {' '.join(rec['sparse_stacks_flags'])}")
 
@@ -2425,6 +2764,14 @@ def main():
     for inp in args.input:
         if not inp.is_file():
             parser.error(f"--input must be an existing regular file: {inp}")
+    try:
+        validate_write_profile_target(
+            args.write_profile,
+            [("source program", args.program)] + [("input file", inp) for inp in args.input],
+        )
+    except ValueError as err:
+        print(f"goose-tools regions: error: {err}", file=sys.stderr)
+        return 2
 
     try:
         report = analyze_program(

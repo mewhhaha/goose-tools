@@ -192,17 +192,21 @@ This separate command compiles and **executes** the trusted program using the ca
 - **Static region map:** Reads `goose.region_table` / `goose.region_meta` and `--dump-ir` to list
   every persistent global region and scoped stack-region slot with its Goose symbol, type and
   source location.
-- **Dynamic high-water measurement:** Runs the workload (aggregating the per-region maximum across
-  repeated `--input FILE` cases and `--args "..."`), captures exact peak bytes vs reserved capacity,
-  and flags unused, underutilized/oversized, near-exhaustion and overflowed regions.
-- **Profile & reserve recommendations:** Computes tuned `--wasm-region-profile` weights (and
-  `--wasm-max-pages` when default 16 MiB is insufficient) plus `--wasm-stack-reserve` for sparse
-  stacks with configurable `--headroom PCT` (default 25%), writes the profile via
-  `--write-profile FILE`, and validates that both tuned builds compile and produce identical output.
-- **Mode comparison (`--compare-modes`):** Compares Wasm size, ELF size, memory bank count, peak
-  RSS and wall/CPU time across `--wasm-fixed-regions`, tuned
-  `--wasm-fixed-regions --wasm-region-profile ...`, `--wasm-sparse-stacks` and
-  `--wasm-multi-memory`, checking identical program output across modes.
+- **Dynamic high-water measurement:** Runs the workload with `--compiler classic` under both
+  Wasm32 fixed regions and Wasm64 sparse stacks (growing capacity automatically on exhaustion and
+  aggregating per-region maxima across repeated `--input FILE` cases and `--args "..."`), captures
+  exact peak bytes vs reserved capacity, and flags unused, underutilized/oversized, near-exhaustion
+  and overflowed regions.
+- **Profile & reserve recommendations:** Computes tuned `--wasm-region-profile` weights from Wasm32
+  peaks (and `--wasm-max-pages` when default 16 MiB is insufficient) plus `--wasm-stack-reserve`
+  from Wasm64 sparse-stack peaks with configurable `--headroom PCT` (default 25%), writes the
+  profile via `--write-profile FILE` (refusing to overwrite sources or inputs), and validates that
+  both tuned builds compile and produce identical stdout and stderr.
+- **Mode comparison (`--compare-modes`):** Compares Wasm size, ELF size, memory bank count,
+  isolated guest peak RSS and wall/CPU time across `--compiler classic` builds of
+  `--wasm-fixed-regions`, tuned `--wasm-fixed-regions --wasm-region-profile ...`,
+  `--wasm-sparse-stacks` and `--wasm-multi-memory`, checking identical stdout and stderr on every
+  warmup and timed execution.
 - **Structured output (`--json`):** Emits the full static map, high-water measurements,
   recommendations and mode comparison as JSON.
 
