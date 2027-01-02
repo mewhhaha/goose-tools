@@ -210,9 +210,11 @@ Reduction runs in a fixpoint loop over five hierarchical passes — top-level de
 function body stubbing (`bodies`), block statements and control-flow unwrapping (`stmts`),
 comma-separated fields/variants/parameters/arguments/elements (`items`), and a line-level `ddmin`
 fallback (`lines`) — followed by `bin/goose-tools fmt` (kept only if still interesting, or skipped
-with `--no-format`). The original file is never modified unless `--in-place` is given. Use
-`--output FILE`, `--timeout SEC`, `--max-steps N`, and `--json` for automation. Exits **0** on
-reduction and **2** on usage errors or when the initial file does not satisfy the oracle.
+with `--no-format`). When the initial input parses cleanly, syntax validity is preserved across
+reductions unless `--allow-invalid-syntax` is passed. The original file is never modified unless
+`--in-place` is given (and `--output` refuses to alias the input). Use `--output FILE`, `--timeout
+SEC`, `--max-steps N`, and `--json` for automation. Exits **0** on reduction and **2** on usage
+errors or when the initial file does not satisfy the oracle.
 
 ## Language server
 

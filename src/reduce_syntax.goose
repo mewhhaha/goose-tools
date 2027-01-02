@@ -170,13 +170,150 @@ fn collect_list_tok_spans(
     }
 }
 
-fn find_body_curly(
+const CONTROL_DEPTH_LIMIT: i64 = 512;
+
+recursive fn skip_nested_control(
+    l: const syn::Lexed&,
+    match_tok: const i64[:],
+    p: i64,
+    ntoks: i64,
+    depth: i64
+) -> i64 {
+    if depth >= CONTROL_DEPTH_LIMIT || p < 0 || p >= ntoks { return -1; }
+    let k = l.toks[p].kind;
+    if k == syn::T_IF {
+        let open = find_body_curly_d(
+            l,
+            match_tok,
+            p + 1,
+            ntoks,
+            syn::R_CONTROL,
+            depth + 1
+        );
+        if open < 0 || match_tok[open] <= open { return -1; }
+        var close = match_tok[open];
+        loop {
+            if close + 1 < ntoks && l.toks[close + 1].kind == syn::T_ELSE {
+                if close + 2 < ntoks && l.toks[close + 2].kind == syn::T_IF {
+                    let nopen = find_body_curly_d(
+                        l,
+                        match_tok,
+                        close + 3,
+                        ntoks,
+                        syn::R_CONTROL,
+                        depth + 1
+                    );
+                    if nopen < 0 || match_tok[nopen] <= nopen { return -1; }
+                    close = match_tok[nopen];
+                    continue;
+                }
+                if close + 2 < ntoks &&
+                    l.toks[close + 2].kind == syn::T_LCURLY &&
+                    (l.toks[close + 2].roles & syn::R_CONTROL) != 0 &&
+                    match_tok[close + 2] > close + 2 {
+                    close = match_tok[close + 2];
+                }
+            }
+            break;
+        }
+        return close + 1;
+    }
+    if k == syn::T_MATCH {
+        let open = find_body_curly_d(
+            l,
+            match_tok,
+            p + 1,
+            ntoks,
+            syn::R_ARMS,
+            depth + 1
+        );
+        if open < 0 || match_tok[open] <= open { return -1; }
+        return match_tok[open] + 1;
+    }
+    if k == syn::T_WHILE || k == syn::T_FOR {
+        let open = find_body_curly_d(
+            l,
+            match_tok,
+            p + 1,
+            ntoks,
+            syn::R_CONTROL,
+            depth + 1
+        );
+        if open < 0 || match_tok[open] <= open { return -1; }
+        return match_tok[open] + 1;
+    }
+    if k == syn::T_LOOP || k == syn::T_BLOCK {
+        if p + 1 < ntoks &&
+            l.toks[p + 1].kind == syn::T_LCURLY &&
+            match_tok[p + 1] > p + 1 {
+            return match_tok[p + 1] + 1;
+        }
+        return -1;
+    }
+    if k == syn::T_CONST && p + 1 < ntoks {
+        if l.toks[p + 1].kind == syn::T_IF {
+            let open = find_body_curly_d(
+                l,
+                match_tok,
+                p + 2,
+                ntoks,
+                0,
+                depth + 1
+            );
+            if open < 0 || match_tok[open] <= open { return -1; }
+            var close = match_tok[open];
+            loop {
+                if close + 1 < ntoks && l.toks[close + 1].kind == syn::T_ELSE {
+                    if close + 3 < ntoks &&
+                        l.toks[close + 2].kind == syn::T_CONST &&
+                        l.toks[close + 3].kind == syn::T_IF {
+                        let nopen = find_body_curly_d(
+                            l,
+                            match_tok,
+                            close + 4,
+                            ntoks,
+                            0,
+                            depth + 1
+                        );
+                        if nopen < 0 || match_tok[nopen] <= nopen { return -1; }
+                        close = match_tok[nopen];
+                        continue;
+                    }
+                    if close + 2 < ntoks &&
+                        l.toks[close + 2].kind == syn::T_LCURLY &&
+                        match_tok[close + 2] > close + 2 {
+                        close = match_tok[close + 2];
+                    }
+                }
+                break;
+            }
+            return close + 1;
+        }
+        if l.toks[p + 1].kind == syn::T_FOR {
+            let open = find_body_curly_d(
+                l,
+                match_tok,
+                p + 2,
+                ntoks,
+                0,
+                depth + 1
+            );
+            if open < 0 || match_tok[open] <= open { return -1; }
+            return match_tok[open] + 1;
+        }
+    }
+    return -1;
+}
+
+recursive fn find_body_curly_d(
     l: const syn::Lexed&,
     match_tok: const i64[:],
     from: i64,
     ntoks: i64,
-    required_role: u16
+    required_role: u16,
+    depth: i64
 ) -> i64 {
+    if depth >= CONTROL_DEPTH_LIMIT { return -1; }
     var p = from;
     var angle_depth = 0;
     while p < ntoks {
@@ -188,6 +325,28 @@ fn find_body_curly(
         }
         if angle_depth == 0 && (t.kind == syn::T_SEMI || t.kind == syn::T_RCURLY) {
             return -1;
+        }
+        if angle_depth == 0 &&
+            (t.kind == syn::T_IF ||
+                t.kind == syn::T_MATCH ||
+                t.kind == syn::T_WHILE ||
+                t.kind == syn::T_FOR ||
+                t.kind == syn::T_LOOP ||
+                t.kind == syn::T_BLOCK ||
+                (t.kind == syn::T_CONST &&
+                    p + 1 < ntoks &&
+                    (l.toks[p + 1].kind == syn::T_IF ||
+                        l.toks[p + 1].kind == syn::T_FOR))) {
+            let next_p = skip_nested_control(
+                l,
+                match_tok,
+                p,
+                ntoks,
+                depth
+            );
+            if next_p <= p { return -1; }
+            p = next_p;
+            continue;
         }
         if (t.roles & syn::R_ANGLE_OPEN) != 0 {
             angle_depth++;
@@ -205,6 +364,23 @@ fn find_body_curly(
         p++;
     }
     return -1;
+}
+
+fn find_body_curly(
+    l: const syn::Lexed&,
+    match_tok: const i64[:],
+    from: i64,
+    ntoks: i64,
+    required_role: u16
+) -> i64 {
+    return find_body_curly_d(
+        l,
+        match_tok,
+        from,
+        ntoks,
+        required_role,
+        0
+    );
 }
 
 fn find_fatarrow(

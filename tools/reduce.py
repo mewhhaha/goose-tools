@@ -30,6 +30,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TOOL = ROOT / "bin/goose-tools"
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.goose$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:]*(?:<.*>)?$")
+EMBED_FILE_RE = re.compile(rb'\bembed_file\s*\(\s*"([^"\\\r\n]+)"\s*\)')
+SKIP_STAGE_NAMES = frozenset({".git", "build", "target", "node_modules", "__pycache__"})
+SINGLE_VALUE_OPTS = frozenset({
+    "--cmd", "--match", "--stdlib", "--timeout", "--max-steps", "--output",
+})
 INT_PRIMS = frozenset({
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "varint",
 })
@@ -44,6 +49,7 @@ def run_proc(
     cmd: list[str] | str,
     *,
     shell: bool = False,
+    executable: str | None = None,
     cwd: Path | str | None = None,
     env: dict[str, str] | None = None,
     timeout: float = 10.0,
@@ -53,6 +59,7 @@ def run_proc(
     proc = subprocess.Popen(
         cmd,
         shell=shell,
+        executable=executable,
         cwd=cwd,
         env=env,
         stdin=subprocess.PIPE if stdin_bytes else subprocess.DEVNULL,
@@ -106,6 +113,128 @@ class Oracle:
         raise NotImplementedError
 
 
+def expand_file_placeholder(shell_cmd: str, candidate: Path) -> str:
+    """Replace `{file}` in a POSIX shell command, preserving quoting for paths with spaces."""
+    path_str = str(candidate)
+    unquoted = shlex.quote(path_str)
+    dquoted = (
+        path_str.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    squoted = path_str.replace("'", "'\\''")
+
+    out: list[str] = []
+    state: str | None = None  # None, "'", or '"'
+    i = 0
+    n = len(shell_cmd)
+    while i < n:
+        ch = shell_cmd[i]
+        if shell_cmd.startswith("{file}", i):
+            if state is None:
+                out.append(unquoted)
+            elif state == '"':
+                out.append(dquoted)
+            else:
+                out.append(squoted)
+            i += 6
+            continue
+        if state is None:
+            if ch == "\\" and i + 1 < n:
+                out.append(shell_cmd[i:i + 2])
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                state = ch
+            out.append(ch)
+            i += 1
+        elif state == "'":
+            if ch == "'":
+                state = None
+            out.append(ch)
+            i += 1
+        else:  # state == '"'
+            if ch == "\\" and i + 1 < n and shell_cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
+                out.append(shell_cmd[i:i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                state = None
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def write_candidate_safe(candidate_path: Path, data: bytes) -> None:
+    """Atomically write candidate bytes without ever following a symlink."""
+    parent = candidate_path.parent
+    fd, tmp_name = tempfile.mkstemp(prefix=".cand-", dir=parent)
+    try:
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_name, candidate_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def paths_alias(entry: Path, output: Path) -> bool:
+    """Return True if `output` resolves to the same file as `entry`."""
+    entry_real = os.path.realpath(entry)
+    output_real = os.path.realpath(output)
+    if entry_real == output_real:
+        return True
+    try:
+        if output.exists() and os.path.samefile(entry, output):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def normalize_argv(argv: list[str]) -> list[str]:
+    """Normalize `--opt -O0|-O1|-O2` to `--opt=-O0|-O1|-O2` before argparse."""
+    out: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg == "--":
+            out.extend(argv[i:])
+            break
+        if arg in SINGLE_VALUE_OPTS:
+            out.append(arg)
+            if i + 1 < n:
+                out.append(argv[i + 1])
+            i += 2
+            continue
+        if arg == "--diff-compiler":
+            out.append(arg)
+            for k in (1, 2):
+                if i + k < n:
+                    out.append(argv[i + k])
+            i += 3
+            continue
+        if arg == "--opt" and i + 1 < n and argv[i + 1] in ("-O0", "-O1", "-O2"):
+            out.append(f"--opt={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
 class CmdOracle(Oracle):
     name = "cmd"
 
@@ -119,7 +248,7 @@ class CmdOracle(Oracle):
     def check(self, candidate: Path) -> bool:
         env = dict(self.base_env, GOOSE_REDUCE_FILE=str(candidate))
         if "{file}" in self.shell_cmd:
-            cmd = self.shell_cmd.replace("{file}", str(candidate))
+            cmd = expand_file_placeholder(self.shell_cmd, candidate)
         elif "GOOSE_REDUCE_FILE" in self.shell_cmd:
             cmd = self.shell_cmd
         else:
@@ -203,7 +332,8 @@ def _aot_and_run(
         msg = (aerr or aout).decode("utf-8", "replace").strip()
         return False, None, b"", b"", False, f"wtime-aot exited {arc}: {msg[:200]}"
     rrc, rout, rerr, rto = run_proc(
-        [str(elf)],
+        ["candidate"],
+        executable=str(elf),
         cwd=wasm.parent,
         env=env,
         timeout=timeout,
@@ -285,8 +415,7 @@ class DiffOptOracle(Oracle):
         self.timeout = timeout
         self.wasm_o0 = work_dir / "opt_o0.wasm"
         self.wasm_o2 = work_dir / "opt_o2.wasm"
-        self.elf_o0 = work_dir / "opt_o0.elf"
-        self.elf_o2 = work_dir / "opt_o2.elf"
+        self.run_elf = work_dir / "run.elf"
         self.env = dict(os.environ, GOOSEW_DAEMON="0")
 
     def check(self, candidate: Path) -> bool:
@@ -327,10 +456,10 @@ class DiffOptOracle(Oracle):
             return False
 
         aok0, rrc0, rout0, rerr0, rto0, msg0 = _aot_and_run(
-            self.wtime, self.wasm_o0, self.elf_o0, self.timeout, self.env
+            self.wtime, self.wasm_o0, self.run_elf, self.timeout, self.env
         )
         aok2, rrc2, rout2, rerr2, rto2, msg2 = _aot_and_run(
-            self.wtime, self.wasm_o2, self.elf_o2, self.timeout, self.env
+            self.wtime, self.wasm_o2, self.run_elf, self.timeout, self.env
         )
         if rto0 or rto2:
             self.last_reason = msg0 if rto0 else msg2
@@ -379,8 +508,7 @@ class DiffCompilerOracle(Oracle):
         self.timeout = timeout
         self.wasm_a = work_dir / "comp_a.wasm"
         self.wasm_b = work_dir / "comp_b.wasm"
-        self.elf_a = work_dir / "comp_a.elf"
-        self.elf_b = work_dir / "comp_b.elf"
+        self.run_elf = work_dir / "run.elf"
         self.env = dict(os.environ, GOOSEW_DAEMON="0")
 
     def check(self, candidate: Path) -> bool:
@@ -429,10 +557,10 @@ class DiffCompilerOracle(Oracle):
 
         assert self.wtime is not None
         aok_a, rrc_a, rout_a, rerr_a, rto_a, msg_a = _aot_and_run(
-            self.wtime, self.wasm_a, self.elf_a, self.timeout, self.env
+            self.wtime, self.wasm_a, self.run_elf, self.timeout, self.env
         )
         aok_b, rrc_b, rout_b, rerr_b, rto_b, msg_b = _aot_and_run(
-            self.wtime, self.wasm_b, self.elf_b, self.timeout, self.env
+            self.wtime, self.wasm_b, self.run_elf, self.timeout, self.env
         )
         if rto_a or rto_b:
             self.last_reason = msg_a if rto_a else msg_b
@@ -625,6 +753,7 @@ class Reducer:
         *,
         max_steps: int = 0,
         no_format: bool = False,
+        allow_invalid_syntax: bool = False,
     ) -> None:
         self.initial = initial
         self.best = initial
@@ -633,10 +762,14 @@ class Reducer:
         self.tool_bin = tool_bin
         self.max_steps = max_steps
         self.no_format = no_format
+        self.allow_invalid_syntax = allow_invalid_syntax
+        self.require_valid_syntax = False
 
         self.cache: dict[bytes, bool] = {}
+        self._syntax_ok_cache: dict[bytes, bool] = {}
         self.oracle_calls = 0
         self.cache_hits = 0
+        self.syntax_rejected = 0
         self.accepted = 0
         self.stopped_early = False
         self.formatted = False
@@ -680,7 +813,18 @@ class Reducer:
         parsed = json.loads(out)
         self._span_cache_digest = digest
         self._span_cache_data = parsed
+        self._syntax_ok_cache[digest] = bool(parsed.get("ok", False))
         return parsed
+
+    def is_valid_syntax(self, candidate: bytes) -> bool:
+        digest = hashlib.sha256(candidate).digest()
+        cached = self._syntax_ok_cache.get(digest)
+        if cached is not None:
+            return cached
+        spans = self.query_spans(candidate)
+        ok = bool(spans.get("ok", False))
+        self._syntax_ok_cache[digest] = ok
+        return ok
 
     def test(self, candidate: bytes) -> bool:
         key = hashlib.sha256(candidate).digest()
@@ -693,7 +837,7 @@ class Reducer:
         if self.max_steps > 0 and self.oracle_calls >= self.max_steps:
             self.stopped_early = True
             raise _StopReduction()
-        self.candidate_path.write_bytes(candidate)
+        write_candidate_safe(self.candidate_path, candidate)
         self.oracle_calls += 1
         if self._current_pass is not None:
             self._current_pass.oracle_calls += 1
@@ -705,6 +849,9 @@ class Reducer:
         if candidate == self.best:
             return False
         if not allow_same_or_larger and len(candidate) >= len(self.best):
+            return False
+        if self.require_valid_syntax and not self.is_valid_syntax(candidate):
+            self.syntax_rejected += 1
             return False
         if self.test(candidate):
             self.best = candidate
@@ -829,7 +976,7 @@ class Reducer:
                     changed = changed or ch
 
             # Also prune individual members inside any surviving `extern { ... }` blocks.
-            tried_extern: set[bytes] = set()
+            tried_extern: set[tuple[int, int, bytes]] = set()
             while True:
                 spans = self.query_spans()
                 progressed = False
@@ -837,8 +984,8 @@ class Reducer:
                     members = d.get("members")
                     if not members:
                         continue
-                    sig = self.best[d["start"]:d["end"]]
-                    if sig in tried_extern:
+                    key = (d["start"], d["end"], self.best[d["start"]:d["end"]])
+                    if key in tried_extern:
                         continue
                     base = self.best
                     m_spans = [(m["start"], m["end"]) for m in members]
@@ -853,7 +1000,7 @@ class Reducer:
                         changed = True
                         progressed = True
                         break
-                    tried_extern.add(sig)
+                    tried_extern.add(key)
                 if not progressed:
                     break
             return changed
@@ -864,7 +1011,7 @@ class Reducer:
     def pass_bodies(self) -> bool:
         self._begin_pass("bodies")
         changed = False
-        tried: set[bytes] = set()
+        tried: set[tuple[int, int, bytes]] = set()
         try:
             while True:
                 spans = self.query_spans()
@@ -877,7 +1024,8 @@ class Reducer:
                 for blk in fn_blocks:
                     s, e = blk["start"], blk["end"]
                     body_bytes = self.best[s:e]
-                    if body_bytes in tried or len(body_bytes) <= 2:
+                    key = (s, e, body_bytes)
+                    if key in tried or len(body_bytes) <= 2:
                         continue
                     rt_span = blk.get("return_type")
                     rt_bytes = (
@@ -895,7 +1043,7 @@ class Reducer:
                             break
                     if accepted_here:
                         break
-                    tried.add(body_bytes)
+                    tried.add(key)
                 if not progressed:
                     break
             return changed
@@ -906,8 +1054,8 @@ class Reducer:
     def pass_stmts(self) -> bool:
         self._begin_pass("stmts")
         changed = False
-        tried_blocks: set[bytes] = set()
-        tried_cf: set[bytes] = set()
+        tried_blocks: set[tuple[int, int, bytes]] = set()
+        tried_cf: set[tuple[str, int, int, bytes]] = set()
         try:
             while True:
                 round_progress = False
@@ -919,8 +1067,8 @@ class Reducer:
                     blocks.sort(key=lambda b: (b["start"], -(b["end"] - b["start"])))
                     blk_progress = False
                     for blk in blocks:
-                        sig = self.best[blk["start"]:blk["end"]]
-                        if sig in tried_blocks:
+                        key = (blk["start"], blk["end"], self.best[blk["start"]:blk["end"]])
+                        if key in tried_blocks:
                             continue
                         stmts = blk["stmts"]
                         base = self.best
@@ -937,7 +1085,7 @@ class Reducer:
                             round_progress = True
                             blk_progress = True
                             break
-                        tried_blocks.add(sig)
+                        tried_blocks.add(key)
                     if not blk_progress:
                         break
 
@@ -957,10 +1105,10 @@ class Reducer:
                     cf_progress = False
                     for cf in cf_items:
                         s, e = cf["start"], cf["end"]
-                        sig = self.best[s:e]
-                        if sig in tried_cf:
-                            continue
                         kind = cf["kind"]
+                        key = (kind, s, e, self.best[s:e])
+                        if key in tried_cf:
+                            continue
                         replacements: list[bytes] = []
 
                         if kind in ("if", "const_if"):
@@ -1050,7 +1198,7 @@ class Reducer:
                                     cf_progress = True
                                     break
 
-                        tried_cf.add(sig)
+                        tried_cf.add(key)
                     if not cf_progress:
                         break
 
@@ -1064,7 +1212,7 @@ class Reducer:
     def pass_items(self) -> bool:
         self._begin_pass("items")
         changed = False
-        tried_lists: set[bytes] = set()
+        tried_lists: set[tuple[str, int, int, bytes]] = set()
         try:
             # 4A. Coordinated dead parameter + call argument removal.
             tried_param_keys: set[tuple[str, int, int]] = set()
@@ -1132,7 +1280,7 @@ class Reducer:
                     break
 
             # 4B. Coordinated struct field + named initializer removal.
-            tried_field_keys: set[tuple[str, str, int]] = set()
+            tried_field_keys: set[tuple[int, str, str, int]] = set()
             while True:
                 spans = self.query_spans()
                 decls = spans.get("decls", [])
@@ -1152,7 +1300,7 @@ class Reducer:
                         fname = fld.get("name", "")
                         if not fname:
                             continue
-                        key = (sname, fname, len(fields))
+                        key = (d["start"], sname, fname, len(fields))
                         if key in tried_field_keys:
                             continue
                         pat = re.compile(rb"^\s*" + re.escape(fname.encode("utf-8")) + rb"\s*:")
@@ -1230,8 +1378,8 @@ class Reducer:
                 lists.sort(key=lambda l: (l["start"], -(l["end"] - l["start"])))
                 progressed = False
                 for lst in lists:
-                    sig = self.best[lst["start"]:lst["end"]]
-                    if sig in tried_lists:
+                    key = (lst["kind"], lst["start"], lst["end"], self.best[lst["start"]:lst["end"]])
+                    if key in tried_lists:
                         continue
                     ins, ine = lst["inner"]
                     base = self.best
@@ -1252,7 +1400,7 @@ class Reducer:
                         changed = True
                         progressed = True
                         break
-                    tried_lists.add(sig)
+                    tried_lists.add(key)
                 if not progressed:
                     break
             return changed
@@ -1314,6 +1462,10 @@ class Reducer:
         """
         if not self.test(self.initial):
             return False
+        initial_spans = self.query_spans(self.initial)
+        self.require_valid_syntax = (
+            (not self.allow_invalid_syntax) and bool(initial_spans.get("ok", False))
+        )
         try:
             while True:
                 self.iterations += 1
@@ -1352,6 +1504,8 @@ class Reducer:
             "final_lines": final_lines,
             "oracle_calls": self.oracle_calls,
             "cache_hits": self.cache_hits,
+            "syntax_rejected": self.syntax_rejected,
+            "require_valid_syntax": self.require_valid_syntax,
             "candidates_tested": self.oracle_calls + self.cache_hits,
             "accepted_reductions": self.accepted,
             "formatted": self.formatted,
@@ -1362,39 +1516,255 @@ class Reducer:
         }
 
 
-def link_sibling_imports(entry: Path, work_dir: Path, tool_bin: str, source: bytes) -> None:
-    """Symlink any local sibling modules imported by `entry` into `work_dir`."""
-    rc, out, _, timed_out = run_proc(
-        [tool_bin, "syntax-spans", "-"],
-        stdin_bytes=source,
-        timeout=30.0,
-    )
-    if timed_out or rc != 0:
-        return
+def choose_candidate_name(entry: Path) -> str:
+    """Choose a safe, collision-free candidate filename in `entry.parent`."""
     try:
-        spans = json.loads(out)
-    except json.JSONDecodeError:
-        return
-    parent = entry.parent
-    for d in spans.get("decls", []):
-        if d.get("kind") != "import":
+        existing = {p.name for p in entry.parent.iterdir()}
+    except OSError:
+        existing = {entry.name}
+    if SAFE_FILENAME_RE.match(entry.name):
+        return entry.name
+    if "candidate.goose" not in existing:
+        return "candidate.goose"
+    idx = 0
+    while True:
+        name = f"__goose_reduce_candidate_{idx}.goose"
+        if name not in existing:
+            return name
+        idx += 1
+
+
+def _discover_wasm_deps(
+    entry: Path,
+    goosew: str | None,
+    stdlib: str | None,
+    work_dir: Path,
+) -> list[Path]:
+    """Ask `goosew --check --wasm-deps` for transitive imports and embedded files."""
+    if not goosew:
+        return []
+    deps_file = work_dir / ".wasm-deps.json"
+    cmd = [goosew, "--check", "--wasm-deps", str(deps_file)]
+    if stdlib:
+        cmd.extend(["--stdlib", stdlib])
+    cmd.append(str(entry))
+    env = dict(os.environ, GOOSEW_DAEMON="0")
+    try:
+        run_proc(cmd, cwd=entry.parent, env=env, timeout=5.0)
+        if not deps_file.is_file():
+            return []
+        rows = json.loads(deps_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, subprocess.SubprocessError):
+        return []
+    finally:
+        try:
+            deps_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    stdlib_real = Path(stdlib).resolve() if stdlib else None
+    goosew_stdlib = (Path(goosew).resolve().parent.parent / "stdlib").resolve()
+    entry_real = entry.resolve()
+    found: list[Path] = []
+    for row in rows if isinstance(rows, list) else []:
+        raw_p = row.get("path") if isinstance(row, dict) else None
+        if not raw_p:
             continue
-        mod = d.get("name", "")
-        if not mod:
+        p = Path(raw_p)
+        if not p.is_absolute():
+            p = (entry.parent / p)
+        try:
+            rp = p.resolve(strict=True)
+        except OSError:
             continue
-        top = mod.split(".")[0]
-        if not top or top in (".", ".."):
+        if rp == entry_real:
             continue
-        for candidate_name in (top + ".goose", top):
-            if candidate_name == entry.name:
+        if stdlib_real and stdlib_real in rp.parents:
+            continue
+        if goosew_stdlib in rp.parents:
+            continue
+        found.append(rp)
+    return found
+
+
+def _collect_local_deps_bfs(entry: Path, tool_bin: str, source: bytes) -> list[Path]:
+    """Recursively discover transitive imports and embed_file() targets from Goose sources."""
+    entry_real = entry.resolve()
+    visited_goose: set[Path] = {entry_real}
+    queue: list[tuple[Path, bytes]] = [(entry_real, source)]
+    found: list[Path] = []
+    found_set: set[Path] = set()
+
+    while queue:
+        cur_path, cur_bytes = queue.pop(0)
+        cur_dir = cur_path.parent
+        # Scan literal embed_file("...") paths.
+        for m in EMBED_FILE_RE.finditer(cur_bytes):
+            rel = m.group(1).decode("utf-8", "replace")
+            if not rel:
                 continue
-            src_item = parent / candidate_name
-            dst_item = work_dir / candidate_name
-            if src_item.exists() and not dst_item.exists():
-                try:
-                    dst_item.symlink_to(src_item)
-                except OSError:
-                    pass
+            target = Path(rel) if Path(rel).is_absolute() else (cur_dir / rel)
+            try:
+                rt = target.resolve(strict=True)
+            except OSError:
+                continue
+            if rt != entry_real and rt not in found_set:
+                found_set.add(rt)
+                found.append(rt)
+
+        # Parse imports with syntax-spans.
+        rc, out, _, timed_out = run_proc(
+            [tool_bin, "syntax-spans", "-"],
+            stdin_bytes=cur_bytes,
+            timeout=15.0,
+        )
+        if timed_out or rc != 0:
+            continue
+        try:
+            spans = json.loads(out)
+        except json.JSONDecodeError:
+            continue
+        for d in spans.get("decls", []):
+            if d.get("kind") != "import":
+                continue
+            mod = d.get("name", "")
+            if not mod:
+                continue
+            rel_parts = [p for p in mod.split(".") if p and p not in (".", "..")]
+            if not rel_parts:
+                continue
+            # Goose resolves `import a.b;` relative to the entry dir (and current dir).
+            for base_dir in (entry_real.parent, cur_dir):
+                mod_file = base_dir.joinpath(*rel_parts).with_suffix(".goose")
+                if mod_file.is_file():
+                    try:
+                        rm = mod_file.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if rm != entry_real and rm not in found_set:
+                        found_set.add(rm)
+                        found.append(rm)
+                    if rm not in visited_goose:
+                        visited_goose.add(rm)
+                        try:
+                            queue.append((rm, rm.read_bytes()))
+                        except OSError:
+                            pass
+                    break
+    return found
+
+
+def _safe_symlink(src: Path, dst: Path, reserved: Path) -> None:
+    """Create symlink `dst -> src`, never clobbering `reserved` or existing entries."""
+    if dst == reserved:
+        return
+    if dst.exists() or dst.is_symlink():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dst.symlink_to(src)
+    except OSError:
+        pass
+
+
+def stage_workspace_dependencies(
+    entry: Path,
+    work_dir: Path,
+    cand_name: str,
+    tool_bin: str,
+    source: bytes,
+    *,
+    goosew: str | None = None,
+    stdlib: str | None = None,
+    artifacts_dir: Path | None = None,
+) -> Path:
+    """Stage transitive imports and embedded files in `work_dir` and return `candidate_path`.
+
+    Never creates a symlink at `candidate_path` and never exposes the original
+    entry file through a writable candidate symlink.
+    """
+    entry_real = entry.resolve()
+    entry_parent = entry_real.parent
+
+    deps = _discover_wasm_deps(entry_real, goosew, stdlib, artifacts_dir or work_dir)
+    deps_set = set(deps)
+    for p in _collect_local_deps_bfs(entry_real, tool_bin, source):
+        if p not in deps_set:
+            deps.append(p)
+            deps_set.add(p)
+
+    # Check whether any discovered dependency sits outside `entry_parent`.
+    external_deps = [
+        p for p in deps if entry_parent != p.parent and entry_parent not in p.parents
+    ]
+    stage_root = entry_parent
+    if external_deps:
+        try:
+            common = Path(os.path.commonpath([str(entry_parent), *(str(p.parent) for p in external_deps)]))
+            rel_entry = entry_parent.relative_to(common)
+            if common != Path("/") and len(rel_entry.parts) <= 6:
+                stage_root = common
+        except ValueError:
+            stage_root = entry_parent
+
+    if stage_root == entry_parent:
+        stage_dir = work_dir
+    else:
+        stage_dir = work_dir / entry_parent.relative_to(stage_root)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+    candidate_path = stage_dir / cand_name
+
+    # Decide whether `entry_parent` is a dedicated project/temp directory we can
+    # mirror directly (preserving all sibling files, subdirectories, transitive
+    # imports, and embedded assets) or a shared system dir (/tmp, $HOME, /).
+    shared_dirs = {Path("/"), Path("/tmp").resolve(), Path("/var/tmp").resolve()}
+    home = os.environ.get("HOME")
+    if home:
+        try:
+            shared_dirs.add(Path(home).resolve())
+        except OSError:
+            pass
+
+    mirror_siblings = entry_parent not in shared_dirs
+    sibling_entries: list[Path] = []
+    if mirror_siblings:
+        try:
+            with os.scandir(entry_parent) as it:
+                for de in it:
+                    if len(sibling_entries) > 500:
+                        mirror_siblings = False
+                        break
+                    sibling_entries.append(Path(de.path))
+        except OSError:
+            mirror_siblings = False
+
+    if mirror_siblings:
+        for item in sibling_entries:
+            name = item.name
+            if name in SKIP_STAGE_NAMES or name == cand_name or name == entry_real.name:
+                continue
+            try:
+                if item.resolve() == entry_real:
+                    continue
+            except OSError:
+                pass
+            _safe_symlink(item, stage_dir / name, candidate_path)
+
+    # Ensure every explicitly discovered dependency (including external/parent-relative
+    # deps or transitive deps when `entry_parent` is a shared dir) is linked.
+    for dep in deps:
+        try:
+            rel = dep.relative_to(stage_root)
+        except ValueError:
+            continue
+        _safe_symlink(dep, work_dir / rel, candidate_path)
+
+    # Companion .build file when candidate filename differs from entry filename.
+    companion = entry_real.with_suffix(".build")
+    if cand_name != entry_real.name and companion.is_file():
+        _safe_symlink(companion, candidate_path.with_suffix(".build"), candidate_path)
+
+    return candidate_path
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1511,6 +1881,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip final `goose-tools fmt` pass.",
     )
     parser.add_argument(
+        "--allow-invalid-syntax",
+        action="store_true",
+        help=(
+            "Allow reduced candidates with Goose syntax errors even when the "
+            "initial file parses cleanly."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print a JSON summary (bytes, lines, oracle calls, cache hits, per-pass stats).",
@@ -1526,7 +1904,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    args = parser.parse_args(normalize_argv(raw_argv))
     caller_cwd = Path.cwd()
 
     # Validate option combinations.
@@ -1556,6 +1935,13 @@ def main(argv: list[str] | None = None) -> int:
     if not entry.is_file():
         print(f"goose-tools reduce: cannot read input file: {entry}", file=sys.stderr)
         return 2
+    if args.output is not None and paths_alias(entry, args.output):
+        print(
+            "goose-tools reduce: --output resolves to the same file as the input; "
+            "pass --in-place to overwrite it",
+            file=sys.stderr,
+        )
+        return 2
     try:
         initial_bytes = entry.read_bytes()
     except OSError as err:
@@ -1566,20 +1952,29 @@ def main(argv: list[str] | None = None) -> int:
     stdlib = str((caller_cwd / args.stdlib).resolve()) if args.stdlib else None
 
     work_dir = Path(tempfile.mkdtemp(prefix="goose-reduce-"))
+    stage_base = work_dir / "stage"
+    artifacts_dir = work_dir / "artifacts"
+    stage_base.mkdir()
+    artifacts_dir.mkdir()
     try:
-        cand_name = entry.name if SAFE_FILENAME_RE.match(entry.name) else "candidate.goose"
-        candidate_path = work_dir / cand_name
-        link_sibling_imports(entry.resolve(), work_dir, tool_bin, initial_bytes)
-
+        # Resolve oracle executables first so staging can query `goosew --wasm-deps` when available.
+        deps_goosew: str | None = None
         try:
             oracle: Oracle
             if args.cmd is not None:
                 oracle = CmdOracle(args.cmd, args.timeout, caller_cwd)
+                goosew_env = os.environ.get("GOOSEW", "")
+                if goosew_env:
+                    try:
+                        deps_goosew = resolve_executable(goosew_env, caller_cwd)
+                    except ValueError:
+                        deps_goosew = None
             elif args.crash:
                 goosew_env = os.environ.get("GOOSEW", "")
                 if not goosew_env:
                     raise ValueError("GOOSEW not set; run ./build.sh or set GOOSEW")
                 goosew = resolve_executable(goosew_env, caller_cwd)
+                deps_goosew = goosew
                 oracle = CrashOracle(
                     goosew,
                     args.match,
@@ -1587,7 +1982,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.opt,
                     stdlib,
                     args.timeout,
-                    work_dir,
+                    artifacts_dir,
                 )
             elif args.diff_opt:
                 goosew_env = os.environ.get("GOOSEW", "")
@@ -1598,18 +1993,20 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 goosew = resolve_executable(goosew_env, caller_cwd)
                 wtime = resolve_executable(wtime_env, caller_cwd)
+                deps_goosew = goosew
                 oracle = DiffOptOracle(
                     goosew,
                     wtime,
                     args.include_compile_diff,
                     stdlib,
                     args.timeout,
-                    work_dir,
+                    artifacts_dir,
                 )
             else:
                 assert args.diff_compiler is not None
                 goosew_a = resolve_executable(args.diff_compiler[0], caller_cwd)
                 goosew_b = resolve_executable(args.diff_compiler[1], caller_cwd)
+                deps_goosew = goosew_a
                 wtime = None
                 if args.run:
                     wtime_env = os.environ.get("WTIME_AOT", "")
@@ -1626,11 +2023,23 @@ def main(argv: list[str] | None = None) -> int:
                     args.include_compile_diff,
                     stdlib,
                     args.timeout,
-                    work_dir,
+                    artifacts_dir,
                 )
         except ValueError as err:
             print(f"goose-tools reduce: {err}", file=sys.stderr)
             return 2
+
+        cand_name = choose_candidate_name(entry.resolve())
+        candidate_path = stage_workspace_dependencies(
+            entry,
+            stage_base,
+            cand_name,
+            tool_bin,
+            initial_bytes,
+            goosew=deps_goosew,
+            stdlib=stdlib,
+            artifacts_dir=artifacts_dir,
+        )
 
         reducer = Reducer(
             initial_bytes,
@@ -1639,6 +2048,7 @@ def main(argv: list[str] | None = None) -> int:
             tool_bin,
             max_steps=args.max_steps,
             no_format=args.no_format,
+            allow_invalid_syntax=args.allow_invalid_syntax,
         )
         if not reducer.run():
             reason = oracle.last_reason or "oracle returned not interesting"

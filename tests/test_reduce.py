@@ -241,6 +241,73 @@ class SyntaxSpans(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (2, b""))
         self.assertIn(b"$PWD", r.stderr)
 
+    def test_nested_control_expressions_in_conditions(self):
+        src = (
+            "fn main() {\n"
+            "    let x = 1;\n"
+            "    let flag = true;\n"
+            "    let a = [1, 2];\n"
+            "    let b = [3, 4];\n"
+            "    if if true { true } else { false } {\n"
+            "        print(2);\n"
+            "    }\n"
+            "    if match x { 1 => true, _ => false } {\n"
+            "        print(3);\n"
+            "    } else {\n"
+            "        print(4);\n"
+            "    }\n"
+            "    let m = match match x { 1 => 2, _ => 3 } {\n"
+            "        2 => 10,\n"
+            "        _ => 20,\n"
+            "    };\n"
+            "    while if flag { true } else { false } {\n"
+            "        break;\n"
+            "    }\n"
+            "    for v in if flag { a } else { b } {\n"
+            "        print(v);\n"
+            "    }\n"
+            "}\n"
+        )
+        raw = src.encode("utf-8")
+        code, out, err = run_tool("syntax-spans", "-", stdin=raw)
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+
+        cfs = data["control_flow"]
+        # Outer `if if true { true } else { false } { print(2); }`
+        outer_if1 = cfs[0]
+        self.assertEqual(outer_if1["kind"], "if")
+        self.assertEqual(slice_span(raw, outer_if1["cond"]), "if true { true } else { false }")
+        self.assertEqual(slice_span(raw, outer_if1["branches"][0]["inner"]).strip(), "print(2);")
+        # Inner `if true { true } else { false }`
+        inner_if1 = cfs[1]
+        self.assertEqual(inner_if1["kind"], "if")
+        self.assertEqual(slice_span(raw, inner_if1["cond"]), "true")
+        self.assertEqual([b["kind"] for b in inner_if1["branches"]], ["if", "else"])
+
+        # Outer `if match x { ... } { print(3); } else { print(4); }`
+        outer_if2 = cfs[2]
+        self.assertEqual(outer_if2["kind"], "if")
+        self.assertEqual(slice_span(raw, outer_if2["cond"]), "match x { 1 => true, _ => false }")
+        self.assertEqual(slice_span(raw, outer_if2["branches"][0]["inner"]).strip(), "print(3);")
+        self.assertEqual(slice_span(raw, outer_if2["branches"][1]["inner"]).strip(), "print(4);")
+
+        # Outer `match match x { 1 => 2, _ => 3 } { 2 => 10, _ => 20, }`
+        outer_match = [c for c in cfs if c["kind"] == "match" and slice_span(raw, c["scrutinee"]).startswith("match")][0]
+        self.assertEqual(slice_span(raw, outer_match["scrutinee"]), "match x { 1 => 2, _ => 3 }")
+        self.assertEqual(len(outer_match["arms"]), 2)
+        self.assertEqual(slice_span(raw, outer_match["arms"][0]["expr"]), "10")
+
+        # Outer `while if flag { true } else { false } { break; }`
+        outer_while = [c for c in cfs if c["kind"] == "while"][0]
+        self.assertEqual(slice_span(raw, outer_while["cond"]), "if flag { true } else { false }")
+        self.assertEqual(slice_span(raw, outer_while["inner"]).strip(), "break;")
+
+        # Outer `for v in if flag { a } else { b } { print(v); }`
+        outer_for = [c for c in cfs if c["kind"] == "for"][0]
+        self.assertEqual(slice_span(raw, outer_for["inner"]).strip(), "print(v);")
+
 
 class ReduceDriver(unittest.TestCase):
     def setUp(self):
@@ -786,6 +853,327 @@ chmod 755 "$out"
         self.assertIn("--diff-opt", out)
         self.assertIn("--cmd", out)
         self.assertIn("execute", out.lower())
+
+    def test_candidate_never_overwrites_imported_sibling_named_candidate(self):
+        # Regression for P1 #1: entry filename with spaces falls back to a
+        # collision-free candidate name instead of overwriting `candidate.goose`.
+        sibling_src = "fn helper() -> i64 {\n    return 42;\n}\n"
+        sibling = self.write("proj/candidate.goose", sibling_src)
+        entry_src = (
+            "import candidate;\n"
+            "fn dead() -> i64 { return 1; }\n"
+            "fn main() {\n"
+            "    let v = helper();\n"
+            "    print(v + unknown_var);\n"
+            "}\n"
+        )
+        entry = self.write("proj/my bug.goose", entry_src)
+        code, out, err = run_tool(
+            "reduce",
+            "--crash",
+            "--check-only",
+            "--match",
+            "unknown name",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("unknown_var", out)
+        self.assertNotIn("dead", out)
+        # Sibling `candidate.goose` and original entry MUST remain completely untouched.
+        self.assertEqual(sibling.read_text(encoding="utf-8"), sibling_src)
+        self.assertEqual(entry.read_text(encoding="utf-8"), entry_src)
+
+    def test_rejects_output_aliasing_input(self):
+        # Regression for P1 #2: --output resolving to the input via direct path,
+        # relative path, symlink, or hardlink must be rejected with exit 2.
+        src = "fn main() {\n    let x = 1;\n    print(x);\n}\n"
+        entry = self.write("alias/entry.goose", src)
+        sym = entry.parent / "sym.goose"
+        sym.symlink_to(entry.name)
+        hard = entry.parent / "hard.goose"
+        os.link(entry, hard)
+        marker = self.root / "oracle_ran"
+
+        for out_target in (entry, Path("./entry.goose"), sym, hard):
+            with self.subTest(out_target=str(out_target)):
+                code, out, err = run_tool(
+                    "reduce",
+                    "--cmd",
+                    f"touch {marker} && grep -q main {{file}}",
+                    "--output",
+                    out_target,
+                    entry,
+                    cwd=entry.parent,
+                )
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("--in-place", err)
+                self.assertFalse(marker.exists())
+                self.assertEqual(entry.read_text(encoding="utf-8"), src)
+
+    def test_preserves_valid_syntax_by_default_and_allows_opt_in(self):
+        # Regression for P1 #3: parse-clean input must remain valid Goose unless
+        # --allow-invalid-syntax is passed; malformed inputs reduce automatically.
+        src = (
+            "fn dead() {\n"
+            "    print(0);\n"
+            "}\n"
+            "fn main() {\n"
+            "    let a = 1;\n"
+            "    print(target_val);\n"
+            "    let b = 2;\n"
+            "}\n"
+        )
+        entry = self.write("syntax_keep.goose", src)
+
+        # Default: preserves valid Goose syntax even though oracle is raw grep.
+        # (`print(target_val);` is only valid inside a function body, so `fn main()`
+        # MUST be kept rather than line-stripped into broken top-level syntax.)
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q target_val {file}",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        rep = json.loads(out)
+        self.assertTrue(rep["require_valid_syntax"])
+        self.assertGreater(rep["syntax_rejected"], 0)
+        self.assertTrue(rep["formatted"])
+        # Verify reduced output parses cleanly!
+        sc, sout, serr = run_tool("syntax-spans", "-", stdin=rep["reduced_source"])
+        self.assertEqual((sc, serr), (0, ""))
+        self.assertTrue(json.loads(sout)["ok"])
+        self.assertIn("print(target_val);", rep["reduced_source"])
+        self.assertIn("fn main()", rep["reduced_source"])
+
+        # Opt-in --allow-invalid-syntax allows breaking syntax down to the single line.
+        code2, out2, err2 = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q target_val {file}",
+            "--allow-invalid-syntax",
+            "--no-format",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code2, err2), (0, ""))
+        rep2 = json.loads(out2)
+        self.assertFalse(rep2["require_valid_syntax"])
+        self.assertEqual(rep2["final_lines"], 1)
+
+        # Intentionally malformed input automatically allows invalid syntax.
+        bad = self.write(
+            "malformed.goose",
+            "fn broken( {\n"
+            "    let noise = 1;\n"
+            "    let keep_bad = 2;\n"
+            "    let more = 3;\n",
+        )
+        code3, out3, err3 = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q keep_bad {file}",
+            "--no-format",
+            "--json",
+            bad,
+        )
+        self.assertEqual((code3, err3), (0, ""))
+        rep3 = json.loads(out3)
+        self.assertFalse(rep3["require_valid_syntax"])
+        self.assertIn("keep_bad", rep3["reduced_source"])
+        self.assertLess(rep3["final_lines"], 4)
+
+    def test_preserves_transitive_imports_and_embed_file(self):
+        # Regression for P1 #4: transitive imports (entry -> foo -> bar) and
+        # sibling/parent-relative embed_file() assets must stay resolvable.
+        self.write("tree/shared/msg.txt", "hello-embed")
+        self.write("tree/app/data.txt", "local-data")
+        self.write(
+            "tree/app/bar.goose",
+            "struct BarStruct { x: i64 }\n"
+            "fn bar_val() -> BarStruct {\n"
+            "    return BarStruct { x: 7 };\n"
+            "}\n",
+        )
+        self.write(
+            "tree/app/foo.goose",
+            "import bar;\n"
+            "fn foo_val() -> BarStruct {\n"
+            '    let a = embed_file("data.txt");\n'
+            '    let b = embed_file("../shared/msg.txt");\n'
+            "    let r = bar_val();\n"
+            "    return BarStruct { x: r.x + a.len + b.len };\n"
+            "}\n",
+        )
+        entry = self.write(
+            "tree/app/entry.goose",
+            "import foo;\n"
+            "fn dead_helper() -> i64 {\n"
+            "    return 123;\n"
+            "}\n"
+            "fn main() {\n"
+            "    let bad: bool = foo_val();\n"
+            "    print(bad);\n"
+            "}\n",
+        )
+        # Oracle verifies transitive `BarStruct` type error AND zero missing-embed errors.
+        check_oracle = self.write(
+            "check_deps.sh",
+            """#!/bin/sh
+out=$("$GOOSEW" --check "$1" 2>&1)
+[ "$?" -ne 0 ] || exit 1
+printf "%s" "$out" | grep -q "cannot open embedded file" && exit 1
+printf "%s" "$out" | grep -q "BarStruct"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            f"{check_oracle} {{file}} # $GOOSEW",
+            "--json",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        rep = json.loads(out)
+        self.assertIn("foo_val", rep["reduced_source"])
+        self.assertIn("import foo;", rep["reduced_source"])
+        self.assertNotIn("dead_helper", rep["reduced_source"])
+
+    def test_diff_opt_and_diff_compiler_run_give_identical_argv0(self):
+        # Regression for P2 #5: a program printing args()[0] must NOT trigger a
+        # false differential between -O0 and -O2 or identical compilers.
+        prog = self.write(
+            "argv0.goose",
+            "import os;\nfn main() {\n    print(args()[0]);\n}\n",
+        )
+        code, out, err = run_tool("reduce", "--diff-opt", prog)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("identical output", err)
+
+        # Also check `--diff-compiler A B --run` with two copies of a mock wrapper
+        # whose compiled binary prints `$0` (executable path / argv[0]).
+        mock_comp = self.write(
+            "argv0_comp.sh",
+            """#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+    esac
+    shift
+done
+[ -n "$out" ] && printf "echo_argv0\\n" > "$out"
+exit 0
+""",
+            executable=True,
+        )
+        mock_wtime = self.write(
+            "argv0_wtime.sh",
+            """#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+    esac
+    shift
+done
+printf '#!/bin/sh\\necho "$0"\\n' > "$out"
+chmod 755 "$out"
+""",
+            executable=True,
+        )
+        env = dict(os.environ, WTIME_AOT=str(mock_wtime))
+        code2, out2, err2 = run_tool(
+            "reduce", "--diff-compiler", mock_comp, mock_comp, "--run", prog, env=env
+        )
+        self.assertEqual((code2, out2), (2, ""))
+        self.assertIn("identical output", err2)
+
+    def test_distinguishes_identical_fragments_at_different_locations(self):
+        # Regression for P2 #6: failing to shrink `foo(1, 2)` or `f1`'s body
+        # must NOT prevent shrinking identical `bar(1, 2)` or `f2`'s body.
+        src = (
+            "fn f1() {\n"
+            "    let keep_me = 1;\n"
+            "}\n"
+            "fn f2() {\n"
+            "    let keep_me = 1;\n"
+            "}\n"
+            "fn main() {\n"
+            "    foo(1, 2);\n"
+            "    bar(1, 2);\n"
+            "}\n"
+        )
+        entry = self.write("dup_frags.goose", src)
+        oracle = self.write(
+            "dup_oracle.sh",
+            """#!/bin/sh
+f="$1"
+grep -q "foo(1, 2)" "$f" || exit 1
+grep -q "bar(" "$f" || exit 1
+grep -q "fn f1()" "$f" || exit 1
+grep -q "fn f2()" "$f" || exit 1
+grep -q "let keep_me = 1;" "$f" || exit 1
+""",
+            executable=True,
+        )
+        code, out, err = run_tool("reduce", "--cmd", f"{oracle} {{file}}", entry)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("foo(1, 2);", out)
+        # `bar(1, 2)` MUST have shrunk to `bar()`.
+        self.assertIn("bar();", out)
+        # One of the two identical bodies (`f1`/`f2`) must have shrunk to `{}`!
+        self.assertEqual(out.count("let keep_me = 1;"), 1)
+
+    def test_cmd_placeholder_with_spaces_in_tmpdir(self):
+        # Regression for P2 #8: `{file}`, `"{file}"`, and `'{file}'` must all
+        # work when TMPDIR contains spaces.
+        spaced_tmp = self.root / "tmp dir with spaces"
+        spaced_tmp.mkdir()
+        src = (
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let keep_space = 1;\n"
+            "}\n"
+        )
+        entry = self.write("spaced.goose", src)
+        env = dict(os.environ, TMPDIR=str(spaced_tmp))
+        for cmd in (
+            "test -f {file} && grep -q keep_space {file}",
+            'test -f "{file}" && grep -q keep_space "{file}"',
+            "test -f '{file}' && grep -q keep_space '{file}'",
+        ):
+            with self.subTest(cmd=cmd):
+                code, out, err = run_tool("reduce", "--cmd", cmd, entry, env=env)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("keep_space", out)
+                self.assertNotIn("dead", out)
+
+    def test_opt_flag_accepts_space_separated_dash_o(self):
+        # Regression for P3 #9: `--opt -O2` and `--opt -O0` must work cleanly
+        # alongside `--opt=-O2`.
+        entry = self.write(
+            "opt_flag.goose",
+            "fn dead() -> i64 { return 1; }\n"
+            "fn main() {\n"
+            "    print(missing_symbol);\n"
+            "}\n",
+        )
+        for opt_args in (["--opt", "-O2"], ["--opt", "-O0"], ["--opt=-O2"]):
+            with self.subTest(opt_args=opt_args):
+                code, out, err = run_tool(
+                    "reduce",
+                    "--crash",
+                    *opt_args,
+                    "--match",
+                    "unknown name",
+                    entry,
+                )
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("missing_symbol", out)
+                self.assertNotIn("dead", out)
 
 
 if __name__ == "__main__":
