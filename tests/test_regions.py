@@ -8,16 +8,22 @@ import sys
 import tempfile
 import unittest
 
+from unittest import mock
+
 from client import ROOT, TOOL
 
 sys.path.insert(0, str(ROOT / "tools"))
 import regions as regions_mod  # noqa: E402
 
 
-def run_regions(*args, cwd=ROOT, timeout=180):
+def run_regions(*args, cwd=ROOT, env=None, timeout=180):
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
     proc = subprocess.run(
         [str(TOOL), "regions", *[str(a) for a in args]],
         cwd=cwd,
+        env=run_env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -366,6 +372,24 @@ fn main() {
         self.assertIn("refusing to overwrite", err_i)
         self.assertEqual(inp.read_bytes(), b"keep-me")
 
+        # GOOSEW_COMPILER=gosling-only must not break --dump-ir dependency protection.
+        code_g, _, err_g = run_regions(
+            "--write-profile", dep, entry, env={"GOOSEW_COMPILER": "gosling-only"}
+        )
+        self.assertEqual(code_g, 2)
+        self.assertIn("refusing to overwrite", err_g)
+        self.assertEqual(dep.read_bytes(), dep_orig)
+
+        # Fail closed when dependency discovery fails or returns unverifiable paths and target exists.
+        existing_prof = self.root / "existing.prof"
+        existing_prof.write_text("keep-existing\n", encoding="utf-8")
+        for bad_ir in (None, {"sources": []}, {"sources": [str(self.root / "no_such_dep.goose")]}):
+            with mock.patch.object(regions_mod, "dump_ir", return_value=bad_ir):
+                with self.assertRaises(RuntimeError) as ctx:
+                    regions_mod.analyze_program(entry, write_profile=existing_prof)
+            self.assertIn("cannot verify imported source dependencies", str(ctx.exception))
+            self.assertEqual(existing_prof.read_text(encoding="utf-8"), "keep-existing\n")
+
     def test_sparse_stacks_sized_from_wasm64_pointer_bearing_elements(self):
         # 5,000 slices: 40,000 B in Wasm32 fixed (< 64 KiB -> would pick 128K if mis-sized),
         # but 80,000 B in Wasm64 sparse (> 64 KiB usable in 128K -> MUST pick 256K!).
@@ -400,25 +424,192 @@ fn main() {
         code, out, err = run_regions("--compare-modes", "--json", src)
         self.assertEqual(code, 0, err)
         report = json.loads(out)
-        # Native C wait4 helper (or /usr/bin/time) must keep tiny scalar guest RSS well below 5 MiB.
-        for m in report["modes"]:
-            self.assertEqual(m["status"], "ok")
-            self.assertLess(
-                m["peak_rss_bytes"],
-                5 * 1024 * 1024,
-                f"mode {m['mode']} reported polluted RSS: {m['peak_rss_bytes']}",
-            )
-        self.assertLess(report["inputs"][0]["peak_rss_bytes"], 5 * 1024 * 1024)
+        rss_meta = report["rss_measurement"]
+        self.assertIn(rss_meta["backend"], ("c-wait4", "usr-bin-time", "python-fallback"))
+        if rss_meta["isolated"]:
+            # Native C wait4 helper (or /usr/bin/time) must keep tiny scalar guest RSS well below 5 MiB.
+            for m in report["modes"]:
+                self.assertEqual(m["status"], "ok")
+                self.assertLess(
+                    m["peak_rss_bytes"],
+                    5 * 1024 * 1024,
+                    f"mode {m['mode']} reported polluted RSS: {m['peak_rss_bytes']}",
+                )
+            self.assertLess(report["inputs"][0]["peak_rss_bytes"], 5 * 1024 * 1024)
+        else:
+            for m in report["modes"]:
+                self.assertEqual(m["status"], "ok")
+                self.assertGreater(m["peak_rss_bytes"], 0)
 
-        # Also directly verify GuestRunner isolation while this Python process touches a 64 MiB buffer.
+        # Directly verify GuestRunner native isolation (when available) while parent holds 64 MiB.
         bloat = bytearray(64 * 1024 * 1024)
         bloat[::4096] = b"x" * len(bloat[::4096])
-        runner = regions_mod.GuestRunner(self.root)
-        self.assertIsNotNone(runner.helper_bin or runner.time_bin)
-        res = runner.run(Path("/bin/true"), [], b"", self.root)
-        self.assertEqual(res["returncode"], 0)
-        self.assertLess(res["peak_rss_bytes"], 10 * 1024 * 1024)
+        native_runner = regions_mod.GuestRunner(self.root)
+        if native_runner.rss_isolated:
+            res = native_runner.run(Path("/bin/true"), [], b"", self.root)
+            self.assertEqual(res["returncode"], 0)
+            self.assertLess(res["peak_rss_bytes"], 10 * 1024 * 1024)
+
+        # Explicitly exercise the Python fallback backend without requiring native host tools.
+        py_runner = regions_mod.GuestRunner(self.root, allow_c=False, allow_time=False)
+        self.assertEqual(py_runner.backend, "python-fallback")
+        self.assertFalse(py_runner.rss_isolated)
+        py_res = py_runner.run(Path("/bin/true"), [], b"", self.root)
+        self.assertEqual(py_res["returncode"], 0)
+        self.assertGreater(py_res["peak_rss_bytes"], 0)
         del bloat
+
+    def test_fixed_page_cap_and_weighted_wasm32_retry_on_skewed_127_regions(self):
+        # Verify Wasm32 page upper bound matches goosew's 65535-page limit (never 65536).
+        self.assertEqual(regions_mod.MAX_WASM32_PAGES, 65535)
+        self.assertEqual(max(regions_mod.FIXED_MAX_PAGES_LADDER), 65535)
+
+        # 127 global regions: region 0 pushes 4,600,000 i64s (36.8 MB > 4 GiB / 128 = 32 MiB!),
+        # so equal-partition fixed regions overflow even at 65535 pages, while weighted Wasm32
+        # retry seeded from Wasm64 sparse peaks succeeds and produces a validated Wasm32 profile!
+        decls = ["var hot: i64[>..] = [];"] + [f"var t{i}: u8[>..] = [];" for i in range(126)]
+        pushes = [f"    t{i}.push(1);" for i in range(126)]
+        lens = " + ".join(["hot.len"] + [f"t{i}.len" for i in range(126)])
+        body = (
+            "\n".join(decls)
+            + "\nfn main() {\n"
+            + "    for i in 0..4600000 { hot.push(i); }\n"
+            + "\n".join(pushes)
+            + f"\n    print({lens});\n}}\n"
+        )
+        src = self.write_src("skewed_127.goose", body)
+        prof = self.root / "skewed_127.prof"
+        code, out, err = run_regions("--write-profile", prof, "--json", src)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        s = report["summary"]
+        self.assertEqual(s["region_count"], 127)
+        self.assertTrue(s["default_fixed_overflowed"])
+        self.assertEqual(s["measurement_mode"], "fixed-regions-weighted")
+        self.assertEqual(report["regions"][0]["label"], "hot")
+        self.assertEqual(report["regions"][0]["peak_bytes"], 4600000 * 8)
+        self.assertEqual(report["regions"][0]["sparse_peak_bytes"], 4600000 * 8)
+        rec = report["recommendations"]
+        self.assertTrue(rec["fixed_regions_validated"])
+        self.assertTrue(rec["sparse_stacks_validated"])
+        self.assertLessEqual(rec["fixed_regions_max_pages"], 65535)
+        self.assertTrue(prof.is_file())
+
+    def test_same_named_functions_disambiguation_and_ambiguity_preservation(self):
+        # Part A: Same function name AND same source line across two modules -> preserve BOTH holders.
+        self.write_src(
+            "mod_a.goose",
+            """
+fn mod_a::work(n: i64) -> i64 {
+    var alpha: i64[>..] = [];
+    for i in 0..n { alpha.push(i); }
+    return alpha.len;
+}
+""".lstrip(),
+        )
+        self.write_src(
+            "mod_b.goose",
+            """
+fn mod_b::work(n: i64) -> i64 {
+    var beta: u8[>..] = [];
+    for i in 0..n { beta.push(1); }
+    return beta.len;
+}
+""".lstrip(),
+        )
+        entry_same = self.write_src(
+            "same_line_main.goose",
+            """
+import mod_a;
+import mod_b;
+fn main() {
+    print(mod_a::work(10) + mod_b::work(20));
+}
+""".lstrip(),
+        )
+        code, out, err = run_regions("--opt", "-O0", "--json", entry_same)
+        self.assertEqual(code, 0, err)
+        rep = json.loads(out)
+        all_holders = [h for r in rep["regions"] for h in r["holders"]]
+        holder_keys = {(h["label"], h["location"]) for h in all_holders}
+        self.assertIn(("work::alpha", "mod_a.goose:2"), holder_keys)
+        self.assertIn(("work::beta", "mod_b.goose:2"), holder_keys)
+
+        # Part B: Same function name on DISTINCT lines -> disambiguate cleanly to individual owners.
+        self.write_src(
+            "mod_c.goose",
+            """
+fn mod_c::work(n: i64) -> i64 {
+    var gamma: i64[>..] = [];
+    for i in 0..n { gamma.push(i); }
+    return gamma.len;
+}
+""".lstrip(),
+        )
+        self.write_src(
+            "mod_d.goose",
+            """
+// padding line 1
+// padding line 2
+// padding line 3
+fn mod_d::work(n: i64) -> i64 {
+    var delta: u8[>..] = [];
+    for i in 0..n { delta.push(1); }
+    return delta.len;
+}
+""".lstrip(),
+        )
+        entry_diff = self.write_src(
+            "diff_line_main.goose",
+            """
+import mod_c;
+import mod_d;
+fn wrap_d(n: i64) -> i64 {
+    var outer: i64[>..] = [];
+    outer.push(n);
+    return outer.len + mod_d::work(n);
+}
+fn main() {
+    print(mod_c::work(10) + wrap_d(20));
+}
+""".lstrip(),
+        )
+        code2, out2, err2 = run_regions("--opt", "-O0", "--json", entry_diff)
+        self.assertEqual(code2, 0, err2)
+        rep2 = json.loads(out2)
+        # Slot 1 is ONLY reachable via wrap_d -> mod_d::work (line 5), so it must map ONLY to delta!
+        slot1 = rep2["regions"][1]
+        self.assertEqual(slot1["label"], "work::delta")
+        self.assertEqual(slot1["location"], "mod_d.goose:5")
+        self.assertEqual(len(slot1["holders"]), 1)
+
+    def test_app_stderr_memory_limit_not_misclassified_as_capacity_overflow(self):
+        # Unit checks on is_region_overflow_error.
+        self.assertTrue(regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted (line 6)\n", 1))
+        self.assertTrue(regions_mod.is_region_overflow_error(b"goose runtime error: data stack overflow (line 3)\n", 1))
+        self.assertTrue(regions_mod.is_region_overflow_error(b"ResourceLimit: memory limit\n", 1))
+        self.assertFalse(regions_mod.is_region_overflow_error(b"memory limit argument invalid\n", 7))
+        self.assertFalse(regions_mod.is_region_overflow_error(b"memory limit argument invalid\n", 1))
+        self.assertFalse(regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted\n", 7))
+        self.assertFalse(regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted\n", 0))
+
+        # End-to-end: app printing "memory limit ..." and exiting 7 must fail immediately (no retry).
+        src = self.write_src(
+            "app_mem_err.goose",
+            """
+import os;
+var xs: i64[>..] = [];
+fn main() {
+    xs.push(1);
+    write_stderr("memory limit argument invalid\\n");
+    exit(7);
+}
+""".lstrip(),
+        )
+        code, _, err = run_regions(src)
+        self.assertEqual(code, 2)
+        self.assertIn("exited 7", err)
+        self.assertIn("memory limit argument invalid", err)
 
     def test_progressive_capacity_growth_beyond_64m_and_4096_pages(self):
         # 9,000,000 i64s = 72,000,000 B: overflows default 64M sparse stacks AND 4096-page fixed regions.
