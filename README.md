@@ -10,6 +10,8 @@ bin/goose-tools fmt src             # rewrite files in the project layout
 bin/goose-tools fmt --check src     # list files that need formatting
 bin/goose-tools fmt --diff src      # preview the formatting patch
 bin/goose-tools lint src/main.goose # check a program and its imports
+bin/goose-tools inspect src/main.goose # inspect IR, Wasm and AOT x64
+bin/goose-tools bloat src/main.goose   # attribute Wasm and x64 binary size
 bin/goose-tools lsp                 # for an editor to start
 ```
 
@@ -420,6 +422,26 @@ For local compiler or runtime development, point `GOOSE_TO_WASM` at a
 compatible compiler checkout and `WTIME_SRC` at the runtime's `src` directory
 when running `./build.sh --debug`. `GOOSE_OPT` controls the debugger host.
 Debug guests always use checked `-O0`.
+
+## Compiler inspection and binary bloat
+
+`inspect` and `bloat` use the cached `goosew` and `wtime-aot` compilers from `./build.sh` (without downloading) to inspect Goose IR (`--dump-ir`), Wasm bytecode (`--wasm-names --wasm-stats`), and AOT x64 machine code (`wtime-aot --backend x64 --function-map`).
+
+```sh
+bin/goose-tools inspect main.goose
+bin/goose-tools inspect --ir --wasm --asm --fn scale_sum main.goose
+bin/goose-tools inspect --diff-opt --fn work main.goose
+bin/goose-tools inspect --diff after.goose --wasm --asm before.goose
+bin/goose-tools bloat --group-by fn --top 20 main.goose
+bin/goose-tools bloat --group-by file main.goose
+bin/goose-tools bloat --group-by origin main.goose
+bin/goose-tools bloat --group-by section main.goose
+bin/goose-tools bloat --wasm-only --json main.goose
+```
+
+`inspect` accepts `--ir`, `--wasm`, `--asm`, repeatable `--fn NAME`, `--opt -O0|-O2`, `--diff-opt`, `--diff OTHER.goose`, repeatable `--goosew-flag FLAG`, and `--json`. Omitting the view flags prints a summary and per-function Wasm/x64 breakdown (plus Wasm and x64 disassembly when `--fn` is given).
+
+`bloat` accepts `--opt -O0|-O2`, `--top N` (`0` for all), `--group-by fn|file|origin|section`, `--wasm-only`, repeatable `--goosew-flag FLAG`, and `--json`. `--group-by origin` attributes generic specializations back to their generic declarations using `--dump-ir` `origin` chains and reports `const for` and `inline` expansions. `--group-by section` breaks down Wasm sections, ELF segments, and `embed_file` / `embed_shader` payloads inside Wasm data segments.
 
 ## Tests
 

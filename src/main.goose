@@ -8,6 +8,8 @@ const USAGE: const u8[:] = """
            goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--explain-skipped] [--performance-only] [--stdlib dir] entry.goose
            goose-tools lint [--json] (--list-rules | --explain RULE)
            goose-tools verify-gain [--json | --diff] [--rounds N] [--input FILE]... TRUSTED.goose
+           goose-tools inspect [--ir] [--wasm] [--asm] [--fn NAME] [--opt -O0|-O2] [--diff-opt | --diff OTHER.goose] [--goosew-flag FLAG]... [--json] entry.goose
+           goose-tools bloat [--opt -O0|-O2] [--top N] [--group-by fn|file|origin|section] [--wasm-only] [--goosew-flag FLAG]... [--json] entry.goose
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version
