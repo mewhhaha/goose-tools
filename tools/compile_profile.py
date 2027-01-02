@@ -1,0 +1,2862 @@
+"""Compile-time, AST/generic/lifetime complexity, and cache profiler for goosew.
+
+Safety: compile-profile ONLY invokes goosew in compilation/check/IR-dump modes
+(`--target wasm-direct`, `--check`, `--dump-ir`). It NEVER executes the target
+program, making it safe to run on untrusted compilation inputs.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+SCHEMA_VERSION = "goose-compile-profile/v1"
+DEFAULT_EXPANSION_LIMIT = 100_000
+MASK64 = 0xFFFFFFFFFFFFFFFF
+
+# Node kinds from src/frontend/model.goose
+N_MODULE = 0
+N_IMPORT = 1
+N_NAMESPACE = 2
+N_FUNCTION = 3
+N_PARAM = 4
+N_STRUCT = 5
+N_FIELD = 6
+N_ENUM = 7
+N_VARIANT = 8
+N_ALIAS = 9
+N_VARIABLE = 10
+N_BLOCK = 11
+N_CALL = 20
+N_FUNCTION_VALUE = 43
+N_EXTERN = 50
+N_CONST_FOR = 53
+N_DEFER = 59
+N_CONST_IF = 60
+N_CONST_ASSERT = 61
+N_YIELD = 62
+
+# Node flags from src/frontend/model.goose
+F_EXPORT = 4
+F_EXTERN = 8
+F_RECURSIVE = 16
+F_REFERENCE = 32
+F_GENERIC = 128
+F_CHECKED = 256
+F_CAPTURE = 4096
+F_REACHABLE = 8192
+F_THREAD = 65536
+F_CHECKFREE = 1048576
+F_INLINE = 2097152
+F_NONLOCAL = 4194304
+F_ROOT = 8796093022208
+F_CORO = 18014398509481984
+F_CORO_RESUME_FN = 72057594037927936
+
+# Type kinds / flags / array kinds from src/frontend/model.goose
+TY_VOID = 1
+TY_BOOL = 2
+TY_INT = 3
+TY_FLOAT = 4
+TY_ARRAY = 5
+TY_SLICE = 6
+TY_REF = 7
+TY_STRUCT = 8
+TY_ENUM = 9
+TY_FN = 10
+TY_GENERIC = 11
+TY_NAME = 12
+TY_TUPLE = 13
+TY_EXTENT = 14
+
+TF_UNSIGNED = 1
+TF_OPTIONAL = 2
+TF_CONST = 4
+TF_LINEAR = 8
+
+A_GROW = 3
+A_GROWSHRINK = 4
+A_SLICE = 5
+
+# Symbol flags from src/frontend/model.goose
+S_FUNCTION = 1
+S_GLOBAL = 2
+S_PARAMETER = 4
+S_MUTABLE = 8
+S_TYPE = 16
+S_EXTERN = 32
+S_BUILTIN = 64
+S_CAPTURE = 128
+
+# Token kinds from src/frontend/model.goose
+T_CONST = 69
+T_IF = 72
+T_FOR = 75
+T_IDENT = 1
+
+PHASES = (
+    ("parse", "parse_ns"),
+    ("typecheck", "typecheck_ns"),
+    ("lifetime", "lifetime_ns"),
+    ("optimize", "optimize_ns"),
+    ("backend", "backend_ns"),
+)
+
+
+class ProfileError(Exception):
+    """Expected user or compiler failure that exits cleanly with status 2."""
+
+
+# ---------------------------------------------------------------------------
+# Exact SipHash-1-4 ARX sponge matching src/frontend/cache.goose
+# ---------------------------------------------------------------------------
+
+
+def _rotl64(x, n):
+    return ((x << n) | (x >> (64 - n))) & MASK64
+
+
+def _sip_round(v0, v1, v2, v3):
+    v0 = (v0 + v1) & MASK64
+    v1 = _rotl64(v1, 13) ^ v0
+    v0 = _rotl64(v0, 32)
+    v2 = (v2 + v3) & MASK64
+    v3 = _rotl64(v3, 16) ^ v2
+    v0 = (v0 + v3) & MASK64
+    v3 = _rotl64(v3, 21) ^ v0
+    v2 = (v2 + v1) & MASK64
+    v1 = _rotl64(v1, 17) ^ v2
+    v2 = _rotl64(v2, 32)
+    return v0, v1, v2, v3
+
+
+def cache_sponge_hex(data):
+    """Compute goosew's exact 64-hex file digest (cache_sponge_hex)."""
+    v0 = 0x736F6D6570736575
+    v1 = 0x646F72616E646F6D
+    v2 = 0x6C7967656E657261
+    v3 = 0x7465646279746573
+    words = 0
+
+    def sp_i64(val):
+        nonlocal v0, v1, v2, v3, words
+        m = val & MASK64
+        v3 ^= m
+        v0, v1, v2, v3 = _sip_round(v0, v1, v2, v3)
+        v0 ^= m
+        words += 1
+
+    n = len(data)
+    sp_i64(n)
+    pos = 0
+    limit = n - 8
+    while pos <= limit:
+        sp_i64(int.from_bytes(data[pos:pos + 8], "little"))
+        pos += 8
+    if pos < n:
+        sp_i64(int.from_bytes(data[pos:], "little"))
+    sp_i64(words)
+    v2 ^= 0xFF
+    for _ in range(4):
+        v0, v1, v2, v3 = _sip_round(v0, v1, v2, v3)
+    raw = struct.pack("<4Q", v0, v1, v2, v3)
+    return hashlib.sha256(raw).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Cache directory inspection (m_*.manifest, l_*.life, is_*.isl/.isld, b_*.bin)
+# ---------------------------------------------------------------------------
+
+
+def _verify_footer(raw):
+    if len(raw) < 70 or raw[-1:] != b"\n":
+        return None, None
+    footer_start = len(raw) - 69
+    if raw[footer_start:footer_start + 4] != b"END ":
+        return None, None
+    footer_hex = raw[footer_start + 4:footer_start + 68].decode("ascii", "replace")
+    if len(footer_hex) != 64 or any(c not in "0123456789abcdef" for c in footer_hex):
+        return None, None
+    actual = hashlib.sha256(raw[:footer_start]).hexdigest()
+    if actual != footer_hex:
+        return None, None
+    return raw[:footer_start], footer_hex
+
+
+def parse_manifest_file(path):
+    """Parse a goosew m_<key>.manifest file (GOOSEW_CACHE_V3)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    body, footer_hex = _verify_footer(raw)
+    if body is None:
+        return {"file": path.name, "bytes": len(raw), "valid": False}
+    text = body.decode("utf-8", "replace")
+    pos = 0
+    end = len(text)
+
+    def read_line():
+        nonlocal pos
+        nl = text.find("\n", pos)
+        if nl < 0:
+            line = text[pos:]
+            pos = end
+            return line
+        line = text[pos:nl]
+        pos = nl + 1
+        return line
+
+    if read_line() != "GOOSEW_CACHE_V3":
+        return {"file": path.name, "bytes": len(raw), "valid": False}
+    key_line = read_line()
+    mode_line = read_line()
+    blob_line = read_line()
+    stats_line = read_line()
+    entries_line = read_line()
+    try:
+        key_hex = key_line.split(" ", 1)[1]
+        mode = int(mode_line.split(" ", 1)[1])
+        blob_parts = blob_line.split(" ")
+        blob_hex, blob_len = blob_parts[1], int(blob_parts[2])
+        st = [int(x) for x in stats_line.split(" ")[1:]]
+        entry_count = int(entries_line.split(" ", 1)[1])
+    except (IndexError, ValueError):
+        return {"file": path.name, "bytes": len(raw), "valid": False}
+
+    entries = []
+    body_bytes = body
+    bpos = len("\n".join([
+        "GOOSEW_CACHE_V3", key_line, mode_line, blob_line, stats_line, entries_line
+    ]).encode("utf-8")) + 1
+    for _ in range(entry_count):
+        nl = body_bytes.find(b"\n", bpos)
+        if nl < 0:
+            break
+        hdr = body_bytes[bpos:nl].decode("utf-8", "replace")
+        bpos = nl + 1
+        parts = hdr.split(" ")
+        kind = parts[0]
+        if kind == "F" and len(parts) == 4:
+            flen = int(parts[1])
+            fhex = parts[2]
+            plen = int(parts[3])
+            epath = body_bytes[bpos:bpos + plen].decode("utf-8", "replace")
+            bpos += plen + 1
+            entries.append({"kind": "F", "length": flen, "digest": fhex, "path": epath})
+        elif kind in ("A", "D") and len(parts) == 2:
+            plen = int(parts[1])
+            epath = body_bytes[bpos:bpos + plen].decode("utf-8", "replace")
+            bpos += plen + 1
+            entries.append({"kind": kind, "path": epath})
+        else:
+            break
+
+    return {
+        "file": path.name,
+        "bytes": len(raw),
+        "valid": True,
+        "key": key_hex,
+        "mode": mode,
+        "blob_hex": blob_hex,
+        "blob_bytes": blob_len,
+        "stats": {
+            "functions": st[0] if len(st) > 0 else 0,
+            "module_bytes": st[1] if len(st) > 1 else 0,
+            "source_files": st[2] if len(st) > 2 else 0,
+            "nodes": st[3] if len(st) > 3 else 0,
+            "types": st[4] if len(st) > 4 else 0,
+        },
+        "entries": entries,
+        "footer_sha256": footer_hex,
+    }
+
+
+def check_manifest_against_disk(manifest, cache_dir):
+    """Verify every F/A/D entry and blob of a manifest against current disk state."""
+    mismatches = []
+    for ent in manifest.get("entries", []):
+        kind = ent["kind"]
+        epath = Path(ent["path"])
+        if kind == "F":
+            if not epath.is_file():
+                mismatches.append({"kind": "missing_file", "path": ent["path"]})
+                continue
+            try:
+                data = epath.read_bytes()
+            except OSError:
+                mismatches.append({"kind": "unreadable_file", "path": ent["path"]})
+                continue
+            if len(data) != ent["length"]:
+                mismatches.append({
+                    "kind": "modified_file",
+                    "path": ent["path"],
+                    "detail": f"size changed ({ent['length']} -> {len(data)} bytes)",
+                })
+            else:
+                digest = cache_sponge_hex(data)
+                if digest != ent["digest"]:
+                    mismatches.append({
+                        "kind": "modified_file",
+                        "path": ent["path"],
+                        "detail": "content digest changed (same byte length)",
+                    })
+        elif kind == "A":
+            if epath.exists():
+                mismatches.append({
+                    "kind": "absent_probe_appeared",
+                    "path": ent["path"],
+                    "detail": "previously absent probed path now exists",
+                })
+        elif kind == "D":
+            if not epath.is_dir():
+                mismatches.append({
+                    "kind": "missing_dir",
+                    "path": ent["path"],
+                    "detail": "tracked directory no longer exists",
+                })
+    if manifest.get("mode") != 2 and manifest.get("blob_hex"):
+        blob_path = Path(cache_dir) / f"b_{manifest['blob_hex']}.bin"
+        if not blob_path.is_file():
+            mismatches.append({
+                "kind": "missing_blob",
+                "path": str(blob_path),
+                "detail": "cached output blob missing",
+            })
+    return mismatches
+
+
+def parse_life_cert_file(path):
+    """Parse header metadata of l_<fp>.life."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    body, footer_hex = _verify_footer(raw)
+    if body is None:
+        return {"file": path.name, "bytes": len(raw), "valid": False}
+    lines = body.split(b"\n", 4)
+    if len(lines) < 3 or lines[0] != b"GOOSEW_LIFE_V1":
+        return {"file": path.name, "bytes": len(raw), "valid": False}
+    fp = lines[1].decode("ascii", "replace").split(" ", 1)[-1]
+    try:
+        syms = int(lines[2].decode("ascii", "replace").split(" ", 1)[-1])
+    except ValueError:
+        syms = 0
+    return {
+        "file": path.name,
+        "bytes": len(raw),
+        "valid": True,
+        "fp": fp,
+        "symbols": syms,
+        "footer_sha256": footer_hex,
+    }
+
+
+def parse_island_file(path):
+    """Parse header metadata of is_<ctx>.isl or is_<ctx>.isld."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if path.suffix == ".isl":
+        if len(raw) < 9 + 64 + 69 or raw[:9] != b"GOOSEISL1":
+            return {"file": path.name, "bytes": len(raw), "valid": False}
+        body, footer_hex = _verify_footer(raw)
+        ctx = raw[9:73].decode("ascii", "replace")
+        return {
+            "file": path.name,
+            "bytes": len(raw),
+            "valid": body is not None,
+            "ctx_hex": ctx,
+            "base_sha256": footer_hex,
+        }
+    if path.suffix == ".isld":
+        if len(raw) < 141 or raw[:9] != b"GOOSEISD1":
+            return {"file": path.name, "bytes": len(raw), "valid": False}
+        ctx = raw[9:73].decode("ascii", "replace")
+        base_sha = raw[73:137].decode("ascii", "replace")
+        chunks = raw.count(b"GOOSEISD1")
+        return {
+            "file": path.name,
+            "bytes": len(raw),
+            "valid": True,
+            "ctx_hex": ctx,
+            "base_sha256": base_sha,
+            "chunks": chunks,
+        }
+    return None
+
+
+def snapshot_cache_dir(cache_dir):
+    """Capture complete metadata of a goosew --cache-dir directory."""
+    cdir = Path(cache_dir)
+    manifests = {}
+    life_certs = {}
+    islands = {}
+    island_deltas = {}
+    blobs = {}
+    total_bytes = 0
+    if cdir.is_dir():
+        for item in sorted(cdir.iterdir(), key=lambda p: p.name):
+            if not item.is_file():
+                continue
+            try:
+                sz = item.stat().st_size
+            except OSError:
+                continue
+            total_bytes += sz
+            name = item.name
+            if name.startswith("m_") and name.endswith(".manifest"):
+                parsed = parse_manifest_file(item)
+                if parsed:
+                    manifests[parsed.get("key", name)] = parsed
+            elif name.startswith("l_") and name.endswith(".life"):
+                parsed = parse_life_cert_file(item)
+                if parsed:
+                    life_certs[parsed.get("fp", name)] = parsed
+            elif name.startswith("is_") and name.endswith(".isl"):
+                parsed = parse_island_file(item)
+                if parsed:
+                    islands[parsed.get("ctx_hex", name)] = parsed
+            elif name.startswith("is_") and name.endswith(".isld"):
+                parsed = parse_island_file(item)
+                if parsed:
+                    island_deltas[parsed.get("ctx_hex", name)] = parsed
+            elif name.startswith("b_") and name.endswith(".bin"):
+                bhex = name[2:-4]
+                blobs[bhex] = {"file": name, "bytes": sz}
+    return {
+        "dir": str(cdir),
+        "exists": cdir.is_dir(),
+        "total_bytes": total_bytes,
+        "manifests": manifests,
+        "life_certs": life_certs,
+        "islands": islands,
+        "island_deltas": island_deltas,
+        "blobs": blobs,
+    }
+
+
+def summarize_cache_snapshot(snap):
+    """Compact JSON-safe summary of a cache directory snapshot."""
+    return {
+        "dir": snap["dir"],
+        "exists": snap["exists"],
+        "total_bytes": snap["total_bytes"],
+        "manifest_keys": sorted(snap["manifests"].keys()),
+        "life_cert_fps": sorted(snap["life_certs"].keys()),
+        "island_ctx_hexes": sorted(snap["islands"].keys()),
+        "island_delta_ctx_hexes": sorted(snap["island_deltas"].keys()),
+        "blob_count": len(snap["blobs"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wasm binary parser for exact per-function body sizes (--wasm-names)
+# ---------------------------------------------------------------------------
+
+
+def _read_uleb(buf, pos):
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    raise ValueError("truncated LEB128")
+
+
+def _skip_limits(buf, pos):
+    flags = buf[pos]
+    pos += 1
+    _, pos = _read_uleb(buf, pos)
+    if flags & 1:
+        _, pos = _read_uleb(buf, pos)
+    if flags & 8:
+        # Custom page size proposal adds a page size exponent
+        _, pos = _read_uleb(buf, pos)
+    return pos
+
+
+def parse_wasm_function_sizes(wasm_path):
+    """Decode code section body sizes and custom name section function names."""
+    try:
+        data = Path(wasm_path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 8 or data[:4] != b"\x00asm":
+        return None
+    pos = 8
+    imported_funcs = 0
+    code_sizes = []
+    func_names = {}
+    section_bytes = {}
+    try:
+        while pos < len(data):
+            sec_id = data[pos]
+            pos += 1
+            sec_len, pos = _read_uleb(data, pos)
+            end = pos + sec_len
+            if end > len(data):
+                break
+            section_bytes[sec_id] = section_bytes.get(sec_id, 0) + sec_len
+            if sec_id == 2:  # Import section
+                cnt, p = _read_uleb(data, pos)
+                for _ in range(cnt):
+                    mlen, p = _read_uleb(data, p)
+                    p += mlen
+                    nlen, p = _read_uleb(data, p)
+                    p += nlen
+                    kind = data[p]
+                    p += 1
+                    if kind == 0:  # func
+                        _, p = _read_uleb(data, p)
+                        imported_funcs += 1
+                    elif kind == 1:  # table
+                        p += 1
+                        p = _skip_limits(data, p)
+                    elif kind == 2:  # memory
+                        p = _skip_limits(data, p)
+                    elif kind == 3:  # global
+                        p += 2
+                    elif kind == 4:  # tag
+                        p += 1
+                        _, p = _read_uleb(data, p)
+                    else:
+                        break
+            elif sec_id == 10:  # Code section
+                cnt, p = _read_uleb(data, pos)
+                for _ in range(cnt):
+                    body_size, p = _read_uleb(data, p)
+                    code_sizes.append(body_size)
+                    p += body_size
+            elif sec_id == 0:  # Custom section
+                nlen, p = _read_uleb(data, pos)
+                cname = data[p:p + nlen].decode("utf-8", "replace")
+                p += nlen
+                if cname == "name":
+                    while p < end:
+                        sub_id = data[p]
+                        p += 1
+                        sub_len, p = _read_uleb(data, p)
+                        sub_end = p + sub_len
+                        if sub_id == 1:  # Function names subsection
+                            cnt, q = _read_uleb(data, p)
+                            for _ in range(cnt):
+                                fidx, q = _read_uleb(data, q)
+                                flen, q = _read_uleb(data, q)
+                                func_names[fidx] = data[q:q + flen].decode("utf-8", "replace")
+                                q += flen
+                        p = sub_end
+            pos = end
+    except (IndexError, ValueError):
+        return None
+
+    functions = []
+    by_name = {}
+    for i, sz in enumerate(code_sizes):
+        fidx = imported_funcs + i
+        name = func_names.get(fidx, "")
+        functions.append({"wasm_index": fidx, "name": name, "wasm_bytes": sz})
+        if name:
+            by_name.setdefault(name, []).append(sz)
+
+    return {
+        "module_bytes": len(data),
+        "code_section_bytes": section_bytes.get(10, 0),
+        "imported_functions": imported_funcs,
+        "defined_functions": len(code_sizes),
+        "named_defined_functions": sum(1 for f in functions if f["name"]),
+        "functions": functions,
+        "by_name": by_name,
+    }
+
+
+# ---------------------------------------------------------------------------
+# goosew subprocess helpers (compile-only, never executes target code)
+# ---------------------------------------------------------------------------
+
+
+def find_goosew():
+    env_bin = os.environ.get("GOOSEW")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    found = shutil.which("goosew")
+    if found:
+        return found
+    raise ProfileError("Cannot find goosew. Run through bin/goose-tools or set GOOSEW.")
+
+
+def goosew_stdlib_dir(goosew_bin, stdlib_override):
+    if stdlib_override:
+        return Path(stdlib_override).resolve()
+    cand = Path(goosew_bin).resolve().parent / "stdlib"
+    return cand if cand.is_dir() else None
+
+
+def _base_env():
+    env = dict(os.environ)
+    env["GOOSEW_DAEMON"] = "0"
+    return env
+
+
+def run_goosew_compile(
+    goosew_bin,
+    entry_path,
+    *,
+    opt="-O2",
+    compiler="classic",
+    check_only=False,
+    stdlib=None,
+    expansion_limit=None,
+    cache_dir=None,
+    stats_path=None,
+    wasm_path=None,
+):
+    cmd = [goosew_bin, str(entry_path), "--no-daemon"]
+    if compiler in ("classic", "gosling"):
+        cmd.extend(["--compiler", compiler])
+    if stdlib:
+        cmd.extend(["--stdlib", str(stdlib)])
+    if expansion_limit is not None and expansion_limit != DEFAULT_EXPANSION_LIMIT:
+        cmd.extend(["--expansion-node-limit", str(expansion_limit)])
+    if check_only:
+        cmd.append("--check")
+    else:
+        cmd.extend(["--target", "wasm-direct", "--wasm-bundled-host", "--wasm-names", opt])
+        if wasm_path is not None:
+            cmd.extend(["-o", str(wasm_path)])
+    if stats_path is not None:
+        cmd.extend(["--wasm-stats", str(stats_path)])
+    if cache_dir is not None:
+        cmd.extend(["--cache-dir", str(cache_dir)])
+
+    t0 = time.perf_counter_ns()
+    proc = subprocess.run(cmd, env=_base_env(), capture_output=True, text=True, timeout=300)
+    wall_ns = time.perf_counter_ns() - t0
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()
+        raise ProfileError(f"goosew failed (exit {proc.returncode}):\n{msg}")
+    stats = json.loads(Path(stats_path).read_text()) if stats_path and Path(stats_path).is_file() else {}
+    return stats, wall_ns, proc.stderr
+
+
+def run_goosew_deps(goosew_bin, entry_path, deps_path, *, stdlib=None, expansion_limit=None):
+    cmd = [goosew_bin, str(entry_path), "--no-daemon", "--compiler", "classic", "--check", "--wasm-deps", str(deps_path)]
+    if stdlib:
+        cmd.extend(["--stdlib", str(stdlib)])
+    if expansion_limit is not None and expansion_limit != DEFAULT_EXPANSION_LIMIT:
+        cmd.extend(["--expansion-node-limit", str(expansion_limit)])
+    proc = subprocess.run(cmd, env=_base_env(), capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()
+        raise ProfileError(f"goosew --wasm-deps failed (exit {proc.returncode}):\n{msg}")
+    if not Path(deps_path).is_file():
+        return []
+    return json.loads(Path(deps_path).read_text())
+
+
+def run_goosew_dump_ir(goosew_bin, entry_path, *, stdlib=None, expansion_limit=None):
+    cmd = [goosew_bin, str(entry_path), "--no-daemon", "--dump-ir"]
+    if stdlib:
+        cmd.extend(["--stdlib", str(stdlib)])
+    if expansion_limit is not None and expansion_limit != DEFAULT_EXPANSION_LIMIT:
+        cmd.extend(["--expansion-node-limit", str(expansion_limit)])
+    proc = subprocess.run(cmd, env=_base_env(), capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()
+        raise ProfileError(f"goosew --dump-ir failed (exit {proc.returncode}):\n{msg}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ProfileError(f"Failed to parse goosew --dump-ir JSON: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Phase timing aggregation
+# ---------------------------------------------------------------------------
+
+
+def aggregate_phase_timings(round_records):
+    """Aggregate one or more timing rounds into median/min/max ms and % share."""
+    phase_samples = {name: [] for name, _ in PHASES}
+    total_samples = []
+    wall_samples = []
+    for stats, wall_ns in round_records:
+        tot = 0
+        for name, key in PHASES:
+            ns = int(stats.get(key, 0) or 0)
+            phase_samples[name].append(ns)
+            tot += ns
+        total_samples.append(tot)
+        wall_samples.append(wall_ns)
+
+    def summarize(samples_ns):
+        med = statistics.median(samples_ns)
+        return {
+            "median_ns": int(round(med)),
+            "min_ns": min(samples_ns),
+            "max_ns": max(samples_ns),
+            "median_ms": round(med / 1e6, 3),
+            "min_ms": round(min(samples_ns) / 1e6, 3),
+            "max_ms": round(max(samples_ns) / 1e6, 3),
+        }
+
+    total_sum = summarize(total_samples)
+    total_med = total_sum["median_ns"]
+    phases_out = {}
+    for name, _ in PHASES:
+        s = summarize(phase_samples[name])
+        s["share_pct"] = round(100.0 * s["median_ns"] / total_med, 2) if total_med > 0 else 0.0
+        phases_out[name] = s
+
+    check_ns = phases_out["typecheck"]["median_ns"] + phases_out["lifetime"]["median_ns"]
+    frontend_ns = phases_out["parse"]["median_ns"] + check_ns
+    return {
+        "rounds": len(round_records),
+        "phases": phases_out,
+        "total": total_sum,
+        "wall": summarize(wall_samples),
+        "lifetime_share_of_check_pct": round(100.0 * phases_out["lifetime"]["median_ns"] / check_ns, 2) if check_ns > 0 else 0.0,
+        "lifetime_share_of_frontend_pct": round(100.0 * phases_out["lifetime"]["median_ns"] / frontend_ns, 2) if frontend_ns > 0 else 0.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# AST / Generic / const-expansion / Lifetime complexity analysis from IR
+# ---------------------------------------------------------------------------
+
+
+def _is_stdlib_path(path_str, stdlib_dir):
+    if not path_str:
+        return False
+    if stdlib_dir is not None:
+        try:
+            Path(path_str).resolve().relative_to(stdlib_dir)
+            return True
+        except (ValueError, OSError):
+            pass
+    norm = path_str.replace("\\", "/")
+    return "/stdlib/" in norm or norm == "prelude"
+
+
+def _display_path(path_str, project_root, stdlib_dir):
+    if not path_str:
+        return "<unknown>"
+    if path_str == "prelude":
+        return "prelude"
+    p = Path(path_str)
+    if stdlib_dir is not None:
+        try:
+            rel = p.resolve().relative_to(stdlib_dir)
+            return f"stdlib/{rel.as_posix()}"
+        except (ValueError, OSError):
+            pass
+    if project_root is not None:
+        try:
+            rel = p.resolve().relative_to(project_root)
+            return rel.as_posix()
+        except (ValueError, OSError):
+            pass
+    return path_str
+
+
+def _walk_subtree_count_and_calls(nodes, root_id, *, stop_at_nested_fn=True):
+    """Iteratively count nodes and collect called symbol IDs inside one subtree."""
+    nlen = len(nodes)
+    if root_id < 0 or root_id >= nlen:
+        return 0, [], 0, 0
+    seen = {root_id}
+    calls = []
+    defer_count = 0
+    yield_count = 0
+    root = nodes[root_id]
+    stack = []
+    # For the root node itself, do NOT follow root['next'] (sibling decl).
+    for field in ("first", "left", "right", "third"):
+        cid = root[field]
+        if 0 <= cid < nlen and cid not in seen:
+            seen.add(cid)
+            stack.append(cid)
+    while stack:
+        nid = stack.pop()
+        n = nodes[nid]
+        kind = n["kind"]
+        if kind == N_CALL and n["symbol"] >= 0:
+            calls.append(n["symbol"])
+        elif kind == N_DEFER:
+            defer_count += 1
+        elif kind == N_YIELD:
+            yield_count += 1
+        # Always follow sibling next inside the subtree (not for root_id).
+        nxt = n["next"]
+        if 0 <= nxt < nlen and nxt not in seen:
+            seen.add(nxt)
+            stack.append(nxt)
+        if stop_at_nested_fn and kind == N_FUNCTION and nid != root_id:
+            continue
+        for field in ("first", "left", "right", "third"):
+            cid = n[field]
+            if 0 <= cid < nlen and cid not in seen:
+                seen.add(cid)
+                stack.append(cid)
+    return len(seen), calls, defer_count, yield_count
+
+
+def _type_signature_str(types, nodes, tokens, symbols, tid, depth=0, visiting=None):
+    """Stable human-readable signature string for a type ID (for diffing)."""
+    if tid < 0 or tid >= len(types):
+        return "?"
+    if visiting is None:
+        visiting = set()
+    if tid in visiting or depth > 12:
+        return f"rec#{tid}"
+    t = types[tid]
+    kind = t["kind"]
+    flags = t["flags"]
+    pfx = ""
+    if flags & TF_CONST:
+        pfx += "const "
+    if flags & TF_LINEAR:
+        pfx += "linear "
+    if kind == TY_VOID:
+        return "void"
+    if kind == TY_BOOL:
+        return "bool"
+    if kind == TY_INT:
+        sign = "u" if (flags & TF_UNSIGNED) else "i"
+        return f"{pfx}{sign}{t['size'] * 8}"
+    if kind == TY_FLOAT:
+        return f"{pfx}f{t['size'] * 8}"
+    if kind == TY_REF:
+        visiting.add(tid)
+        inner = _type_signature_str(types, nodes, tokens, symbols, t["element"], depth + 1, visiting)
+        visiting.discard(tid)
+        opt = "?" if (flags & TF_OPTIONAL) else ""
+        return f"{pfx}{inner}&{opt}"
+    if kind == TY_SLICE:
+        visiting.add(tid)
+        inner = _type_signature_str(types, nodes, tokens, symbols, t["element"], depth + 1, visiting)
+        visiting.discard(tid)
+        return f"{pfx}{inner}[:]"
+    if kind == TY_ARRAY:
+        visiting.add(tid)
+        inner = _type_signature_str(types, nodes, tokens, symbols, t["element"], depth + 1, visiting)
+        visiting.discard(tid)
+        ak = t["array_kind"]
+        if ak == A_GROW:
+            return f"{pfx}{inner}[>..]"
+        if ak == A_GROWSHRINK:
+            return f"{pfx}{inner}[<>..]"
+        if ak == A_SLICE:
+            return f"{pfx}{inner}[:]"
+        return f"{pfx}{inner}[{t['count']}]"
+    if kind in (TY_STRUCT, TY_ENUM):
+        decl = t["declaration"]
+        name = _decl_name(nodes, tokens, symbols, decl)
+        tag = "struct" if kind == TY_STRUCT else "enum"
+        return f"{pfx}{tag}:{name}"
+    if kind == TY_TUPLE:
+        visiting.add(tid)
+        parts = []
+        at = t["first"]
+        while 0 <= at < len(nodes):
+            parts.append(_type_signature_str(types, nodes, tokens, symbols, nodes[at]["type_id"], depth + 1, visiting))
+            at = nodes[at]["next"]
+        visiting.discard(tid)
+        return f"({','.join(parts)})"
+    if kind == TY_FN:
+        visiting.add(tid)
+        params = []
+        at = t["first"]
+        while 0 <= at < len(nodes):
+            params.append(_type_signature_str(types, nodes, tokens, symbols, nodes[at]["type_id"], depth + 1, visiting))
+            at = nodes[at]["next"]
+        ret = _type_signature_str(types, nodes, tokens, symbols, t["element"], depth + 1, visiting)
+        visiting.discard(tid)
+        return f"fn({','.join(params)})->{ret}"
+    return f"ty{kind}"
+
+
+def _decl_name(nodes, tokens, symbols, nid):
+    if nid < 0 or nid >= len(nodes):
+        return "<unknown>"
+    n = nodes[nid]
+    sid = n["symbol"]
+    if 0 <= sid < len(symbols):
+        ntok = symbols[sid]["name_token"]
+        if 0 <= ntok < len(tokens):
+            return tokens[ntok]["text"]
+    tok = n["token"]
+    if 0 <= tok < len(tokens):
+        return tokens[tok]["text"]
+    return f"node#{nid}"
+
+
+def _type_lifetime_properties(types, nodes):
+    """Classify each type for reference/holder/root-struct lifetime complexity."""
+    tlen = len(types)
+    is_ref = [False] * tlen
+    holds_ref = [False] * tlen
+    has_root_struct = [False] * tlen
+    has_growshrink = [False] * tlen
+    memo_state = [0] * tlen  # 0 unvisited, 1 visiting, 2 done
+
+    def visit(tid):
+        if tid < 0 or tid >= tlen:
+            return
+        if memo_state[tid] != 0:
+            return
+        memo_state[tid] = 1
+        t = types[tid]
+        kind = t["kind"]
+        if kind == TY_REF:
+            is_ref[tid] = True
+            holds_ref[tid] = True
+            visit(t["element"])
+            if 0 <= t["element"] < tlen:
+                if has_root_struct[t["element"]]:
+                    has_root_struct[tid] = True
+                if has_growshrink[t["element"]]:
+                    has_growshrink[tid] = True
+        elif kind == TY_SLICE:
+            is_ref[tid] = True
+            holds_ref[tid] = True
+            visit(t["element"])
+            if 0 <= t["element"] < tlen and has_root_struct[t["element"]]:
+                has_root_struct[tid] = True
+        elif kind == TY_ARRAY:
+            if t["array_kind"] in (A_GROW, A_GROWSHRINK):
+                has_growshrink[tid] = True
+            visit(t["element"])
+            if 0 <= t["element"] < tlen:
+                if holds_ref[t["element"]]:
+                    holds_ref[tid] = True
+                if has_root_struct[t["element"]]:
+                    has_root_struct[tid] = True
+                if has_growshrink[t["element"]]:
+                    has_growshrink[tid] = True
+        elif kind in (TY_STRUCT, TY_ENUM):
+            decl = t["declaration"]
+            if kind == TY_STRUCT and 0 <= decl < len(nodes) and (nodes[decl]["flags"] & F_ROOT):
+                has_root_struct[tid] = True
+            at = t["first"]
+            while 0 <= at < len(nodes):
+                ft = nodes[at]["type_id"]
+                visit(ft)
+                if 0 <= ft < tlen:
+                    if holds_ref[ft]:
+                        holds_ref[tid] = True
+                    if has_root_struct[ft]:
+                        has_root_struct[tid] = True
+                    if has_growshrink[ft]:
+                        has_growshrink[tid] = True
+                at = nodes[at]["next"]
+        elif kind == TY_TUPLE:
+            at = t["first"]
+            while 0 <= at < len(nodes):
+                ft = nodes[at]["type_id"]
+                visit(ft)
+                if 0 <= ft < tlen:
+                    if holds_ref[ft]:
+                        holds_ref[tid] = True
+                    if has_root_struct[ft]:
+                        has_root_struct[tid] = True
+                    if has_growshrink[ft]:
+                        has_growshrink[tid] = True
+                at = nodes[at]["next"]
+        memo_state[tid] = 2
+
+    for i in range(tlen):
+        visit(i)
+    return is_ref, holds_ref, has_root_struct, has_growshrink
+
+
+def _tarjan_sccs(adj):
+    """Iterative Tarjan's SCC over adjacency dict {u: [v, ...]}."""
+    index = 0
+    indices = {}
+    lowlink = {}
+    on_stack = set()
+    stack = []
+    sccs = []
+
+    for start in adj:
+        if start in indices:
+            continue
+        call_stack = [(start, 0)]
+        indices[start] = lowlink[start] = index
+        index += 1
+        stack.append(start)
+        on_stack.add(start)
+
+        while call_stack:
+            u, edge_i = call_stack[-1]
+            nbrs = adj.get(u, ())
+            if edge_i < len(nbrs):
+                call_stack[-1] = (u, edge_i + 1)
+                v = nbrs[edge_i]
+                if v not in adj:
+                    continue
+                if v not in indices:
+                    indices[v] = lowlink[v] = index
+                    index += 1
+                    stack.append(v)
+                    on_stack.add(v)
+                    call_stack.append((v, 0))
+                elif v in on_stack:
+                    if indices[v] < lowlink[u]:
+                        lowlink[u] = indices[v]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[u] < lowlink[parent]:
+                        lowlink[parent] = lowlink[u]
+                if lowlink[u] == indices[u]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == u:
+                            break
+                    sccs.append(comp)
+    return sccs
+
+
+def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expansion_limit, top_n):
+    """Analyze --dump-ir + --wasm-stats + parsed Wasm binary for complexity signals."""
+    sources = ir_data.get("sources", [])
+    tokens = ir_data.get("tokens", [])
+    nodes = ir_data.get("nodes", [])
+    types = ir_data.get("types", [])
+    symbols = ir_data.get("symbols", [])
+
+    nlen = len(nodes)
+    tlen = len(tokens)
+    slen = len(sources)
+    symlen = len(symbols)
+
+    # Map emitted functions from stats.json (node IDs in classic, names in gosling)
+    emitted_by_id = {}
+    emitted_by_source = {}
+    for entry in stats_data.get("function_names", []):
+        src = entry.get("source", "")
+        emitted_by_source[src] = emitted_by_source.get(src, 0) + 1
+        if stats_data.get("implementation") == "goose":
+            emitted_by_id[entry.get("id", -1)] = entry
+
+    # Prepare Wasm function size lookup by name (consuming duplicates in order)
+    wasm_name_sizes = {}
+    if wasm_info:
+        for nm, sz_list in wasm_info.get("by_name", {}).items():
+            wasm_name_sizes[nm] = list(sz_list)
+
+    # Map source path -> canonical index
+    src_is_std = [_is_stdlib_path(s, stdlib_dir) for s in sources]
+    src_disp = [_display_path(s, project_root, stdlib_dir) for s in sources]
+
+    # Per-file stats accumulator
+    file_stats = []
+    for idx, spath in enumerate(sources):
+        file_stats.append({
+            "source_index": idx,
+            "path": spath,
+            "display_path": src_disp[idx],
+            "is_stdlib": src_is_std[idx],
+            "ast_nodes": 0,
+            "declarations": 0,
+            "functions_defined": 0,
+            "generic_templates": 0,
+            "generic_instantiations": 0,
+            "emitted_functions": 0,
+            "wasm_bytes": 0,
+        })
+
+    # Attribute emitted_functions count to file_stats (match by resolved or raw path)
+    src_path_to_idx = {}
+    for idx, spath in enumerate(sources):
+        src_path_to_idx[spath] = idx
+        try:
+            src_path_to_idx[str(Path(spath).resolve())] = idx
+        except OSError:
+            pass
+    for esrc, cnt in emitted_by_source.items():
+        sidx = src_path_to_idx.get(esrc)
+        if sidx is None and esrc:
+            try:
+                sidx = src_path_to_idx.get(str(Path(esrc).resolve()))
+            except OSError:
+                sidx = None
+        if sidx is not None:
+            file_stats[sidx]["emitted_functions"] += cnt
+
+    # Single linear pass over nodes for file node counts, declarations, root structs,
+    # unexpanded const nodes, and expanded const_for blocks
+    root_structs = []
+    unexpanded_const_if = 0
+    unexpanded_const_for = 0
+    unexpanded_const_assert = 0
+    expanded_const_for_roots = []
+    function_nodes = []
+    capture_closures = 0
+
+    for n in nodes:
+        nid = n["id"]
+        kind = n["kind"]
+        flags = n["flags"]
+        tok_id = n["token"]
+        src_idx = -1
+        line = 0
+        if 0 <= tok_id < tlen:
+            tok = tokens[tok_id]
+            src_idx = tok["source"]
+            line = tok["line"]
+            if 0 <= src_idx < slen:
+                file_stats[src_idx]["ast_nodes"] += 1
+
+        if kind == N_FUNCTION:
+            function_nodes.append(nid)
+            if 0 <= src_idx < slen:
+                oid = n["origin"]
+                if oid >= 0:
+                    orig_node = nodes[oid] if oid < nlen else None
+                    if orig_node is not None and ((orig_node["flags"] & F_GENERIC) or orig_node["third"] >= 0):
+                        file_stats[src_idx]["generic_instantiations"] += 1
+                else:
+                    file_stats[src_idx]["declarations"] += 1
+                    file_stats[src_idx]["functions_defined"] += 1
+                    if (flags & F_GENERIC) or n["third"] >= 0:
+                        file_stats[src_idx]["generic_templates"] += 1
+        elif kind == N_FUNCTION_VALUE:
+            if flags & F_CAPTURE:
+                capture_closures += 1
+        elif kind in (N_STRUCT, N_ENUM, N_ALIAS, N_EXTERN):
+            if 0 <= src_idx < slen and n["origin"] < 0:
+                file_stats[src_idx]["declarations"] += 1
+            if kind == N_STRUCT and (flags & F_ROOT) and n["origin"] < 0:
+                root_structs.append({
+                    "node_id": nid,
+                    "name": _decl_name(nodes, tokens, symbols, nid),
+                    "source": src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>",
+                    "line": line,
+                })
+        elif kind == N_VARIABLE:
+            sid = n["symbol"]
+            if 0 <= sid < symlen and (symbols[sid]["flags"] & S_GLOBAL) and 0 <= src_idx < slen and n["origin"] < 0:
+                file_stats[src_idx]["declarations"] += 1
+        elif kind == N_CONST_IF:
+            unexpanded_const_if += 1
+        elif kind == N_CONST_FOR:
+            unexpanded_const_for += 1
+        elif kind == N_CONST_ASSERT:
+            unexpanded_const_assert += 1
+        elif kind == N_BLOCK and 0 <= tok_id < tlen - 1:
+            if tokens[tok_id]["kind"] == T_CONST and tokens[tok_id + 1]["kind"] == T_FOR and (flags & F_CHECKED):
+                expanded_const_for_roots.append((nid, src_idx, line))
+
+    # Count source-level const if / const for / const assert token sites
+    const_if_sites = set()
+    const_for_sites = set()
+    const_assert_sites = set()
+    for i in range(tlen - 1):
+        if tokens[i]["kind"] == T_CONST:
+            nxt = tokens[i + 1]
+            key = (tokens[i]["source"], tokens[i]["line"], tokens[i]["column"])
+            if nxt["kind"] == T_IF:
+                const_if_sites.add(key)
+            elif nxt["kind"] == T_FOR:
+                const_for_sites.add(key)
+            elif nxt["kind"] == T_IDENT and nxt["text"] == "assert":
+                const_assert_sites.add(key)
+
+    # Compute expanded const_for AST node pressure (deduplicating nested expansions)
+    expanded_visited = set()
+    const_for_expansions = []
+    for root_id, src_idx, line in expanded_const_for_roots:
+        if root_id in expanded_visited:
+            continue
+        # Walk subtree of expanded const_for block
+        local_seen = {root_id}
+        stack = []
+        rnode = nodes[root_id]
+        for field in ("first", "left", "right", "third"):
+            cid = rnode[field]
+            if 0 <= cid < nlen and cid not in local_seen:
+                local_seen.add(cid)
+                stack.append(cid)
+        while stack:
+            cid = stack.pop()
+            cn = nodes[cid]
+            nxt = cn["next"]
+            if 0 <= nxt < nlen and nxt not in local_seen:
+                local_seen.add(nxt)
+                stack.append(nxt)
+            for field in ("first", "left", "right", "third"):
+                sub = cn[field]
+                if 0 <= sub < nlen and sub not in local_seen:
+                    local_seen.add(sub)
+                    stack.append(sub)
+        new_nodes = len(local_seen - expanded_visited)
+        expanded_visited.update(local_seen)
+        const_for_expansions.append({
+            "node_id": root_id,
+            "source": src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>",
+            "line": line,
+            "expanded_nodes": new_nodes,
+        })
+    const_for_expansions.sort(key=lambda x: (-x["expanded_nodes"], x["source"], x["line"]))
+    expanded_const_for_nodes = len(expanded_visited)
+
+    # Precompute type lifetime properties
+    ty_is_ref, ty_holds_ref, ty_has_root, ty_has_gs = _type_lifetime_properties(types, nodes)
+
+    # Count global variables holding references or root structs
+    global_ref_or_holder_vars = 0
+    for sym in symbols:
+        if sym["flags"] & S_GLOBAL:
+            tid = sym["type_id"]
+            if 0 <= tid < len(types) and (ty_is_ref[tid] or ty_holds_ref[tid] or ty_has_root[tid] or ty_has_gs[tid]):
+                global_ref_or_holder_vars += 1
+
+    # Analyze every function declaration and specialization
+    fn_records = []
+    fn_by_node = {}
+    sym_to_fn_node = {}
+    generic_origins = {}  # origin_node_id -> dict
+    checkfree_functions = []
+    checked_checkfree_functions = []
+    total_defers = 0
+    total_yields = 0
+
+    for nid in function_nodes:
+        n = nodes[nid]
+        flags = n["flags"]
+        sid = n["symbol"]
+        if sid >= 0:
+            sym_to_fn_node[sid] = nid
+        name = _decl_name(nodes, tokens, symbols, nid)
+        tok_id = n["token"]
+        src_idx = tokens[tok_id]["source"] if 0 <= tok_id < tlen else -1
+        line = tokens[tok_id]["line"] if 0 <= tok_id < tlen else 0
+        disp_src = src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>"
+        is_std = src_is_std[src_idx] if 0 <= src_idx < slen else False
+
+        is_generic_tmpl = bool(flags & F_GENERIC) or (n["origin"] < 0 and n["third"] >= 0)
+        is_checked = bool(flags & F_CHECKED)
+        is_reachable = bool(flags & F_REACHABLE)
+        is_checkfree = bool(flags & F_CHECKFREE)
+        is_inline = bool(flags & F_INLINE)
+        is_recursive = bool(flags & F_RECURSIVE)
+        is_export = bool(flags & F_EXPORT)
+        is_thread = bool(flags & F_THREAD)
+        is_coro = bool(flags & (F_CORO | F_CORO_RESUME_FN))
+        origin_id = n["origin"]
+        is_generic_inst = False
+        if 0 <= origin_id < nlen:
+            on = nodes[origin_id]
+            is_generic_inst = bool(on["flags"] & F_GENERIC) or on["third"] >= 0
+
+        ast_nodes, called_syms, defers, yields = _walk_subtree_count_and_calls(nodes, nid, stop_at_nested_fn=True)
+        total_defers += defers
+        total_yields += yields
+
+        # Count reference / holder / root-struct parameters and return refs
+        param_count = 0
+        ref_params = 0
+        holder_params = 0
+        root_struct_params = 0
+        growshrink_params = 0
+        pat = n["first"]
+        while 0 <= pat < nlen:
+            param_count += 1
+            ptid = nodes[pat]["type_id"]
+            if 0 <= ptid < len(types):
+                if ty_is_ref[ptid]:
+                    ref_params += 1
+                elif ty_holds_ref[ptid]:
+                    holder_params += 1
+                if ty_has_root[ptid]:
+                    root_struct_params += 1
+                if ty_has_gs[ptid]:
+                    growshrink_params += 1
+            pat = nodes[pat]["next"]
+
+        returns_ref = False
+        fn_ty = n["type_id"]
+        if 0 <= fn_ty < len(types) and types[fn_ty]["kind"] == TY_FN:
+            ret_tid = types[fn_ty]["element"]
+            if 0 <= ret_tid < len(types):
+                returns_ref = ty_is_ref[ret_tid] or ty_holds_ref[ret_tid]
+
+        # Match Wasm size if emitted
+        is_emitted = nid in emitted_by_id
+        wasm_bytes = None
+        if is_emitted and name in wasm_name_sizes and wasm_name_sizes[name]:
+            wasm_bytes = wasm_name_sizes[name].pop(0)
+            if 0 <= src_idx < slen:
+                file_stats[src_idx]["wasm_bytes"] += wasm_bytes
+
+        rec = {
+            "node_id": nid,
+            "name": name,
+            "source": disp_src,
+            "source_path": sources[src_idx] if 0 <= src_idx < slen else "",
+            "is_stdlib": is_std,
+            "line": line,
+            "ast_nodes": ast_nodes,
+            "wasm_bytes": wasm_bytes,
+            "is_emitted": is_emitted,
+            "is_checked": is_checked,
+            "is_reachable": is_reachable,
+            "is_generic_template": is_generic_tmpl,
+            "is_generic_instantiation": is_generic_inst,
+            "origin_node_id": origin_id,
+            "is_checkfree": is_checkfree,
+            "is_inline": is_inline,
+            "is_recursive": is_recursive,
+            "is_export": is_export,
+            "is_thread": is_thread,
+            "is_coro": is_coro,
+            "param_count": param_count,
+            "ref_params": ref_params,
+            "holder_params": holder_params,
+            "root_struct_params": root_struct_params,
+            "growshrink_params": growshrink_params,
+            "returns_ref": returns_ref,
+            "defer_count": defers,
+            "call_count": len(called_syms),
+            "_called_syms": called_syms,
+        }
+        fn_by_node[nid] = rec
+        fn_records.append(rec)
+
+        if is_checkfree and not is_generic_tmpl:
+            cf_entry = {"node_id": nid, "name": name, "source": disp_src, "line": line, "is_checked": is_checked}
+            checkfree_functions.append(cf_entry)
+            if is_checked:
+                checked_checkfree_functions.append(cf_entry)
+
+    # Also match remaining Wasm sizes when running gosling (where emitted_by_id is empty)
+    if wasm_info and stats_data.get("implementation") != "goose":
+        for rec in fn_records:
+            if rec["is_checked"] and not rec["is_generic_template"] and rec["wasm_bytes"] is None:
+                nm = rec["name"]
+                if nm in wasm_name_sizes and wasm_name_sizes[nm]:
+                    sz = wasm_name_sizes[nm].pop(0)
+                    rec["wasm_bytes"] = sz
+                    rec["is_emitted"] = True
+                    sidx = src_path_to_idx.get(rec["source_path"])
+                    if sidx is not None:
+                        file_stats[sidx]["wasm_bytes"] += sz
+
+    # Build generic monomorphization fan-out groups (exclude non-generic lazy stdlib clones)
+    for rec in fn_records:
+        oid = rec["origin_node_id"]
+        if rec["is_generic_instantiation"] and oid in fn_by_node:
+            orig = fn_by_node[oid]
+            grp = generic_origins.get(oid)
+            if grp is None:
+                grp = {
+                    "origin_node_id": oid,
+                    "name": orig["name"],
+                    "source": orig["source"],
+                    "is_stdlib": orig["is_stdlib"],
+                    "line": orig["line"],
+                    "template_nodes": orig["ast_nodes"],
+                    "instantiations": 0,
+                    "total_instantiated_nodes": 0,
+                    "emitted_instantiations": 0,
+                    "wasm_bytes": 0,
+                }
+                generic_origins[oid] = grp
+            grp["instantiations"] += 1
+            grp["total_instantiated_nodes"] += rec["ast_nodes"]
+            if rec["is_emitted"]:
+                grp["emitted_instantiations"] += 1
+            if rec["wasm_bytes"] is not None:
+                grp["wasm_bytes"] += rec["wasm_bytes"]
+
+    # Also count generic struct/enum instantiations by tracing declaration.origin back to the generic template
+    type_decl_counts = {}
+    for t in types:
+        if t["kind"] in (TY_STRUCT, TY_ENUM) and 0 <= t["declaration"] < nlen:
+            decl = t["declaration"]
+            orig = nodes[decl]["origin"]
+            if 0 <= orig < nlen and ((nodes[orig]["flags"] & F_GENERIC) or nodes[orig]["third"] >= 0):
+                type_decl_counts[orig] = type_decl_counts.get(orig, 0) + 1
+    generic_type_instantiations = []
+    for decl, cnt in type_decl_counts.items():
+        tok_id = nodes[decl]["token"]
+        src_idx = tokens[tok_id]["source"] if 0 <= tok_id < tlen else -1
+        line = tokens[tok_id]["line"] if 0 <= tok_id < tlen else 0
+        generic_type_instantiations.append({
+            "node_id": decl,
+            "name": _decl_name(nodes, tokens, symbols, decl),
+            "kind": "struct" if nodes[decl]["kind"] == N_STRUCT else "enum",
+            "source": src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>",
+            "line": line,
+            "instantiations": cnt,
+        })
+    generic_type_instantiations.sort(key=lambda x: (-x["instantiations"], x["name"]))
+
+    # Build checked-function call graph & Tarjan SCCs for recursion/cycle detection
+    call_adj = {}
+    for rec in fn_records:
+        if rec["is_checked"] and not rec["is_generic_template"]:
+            u = rec["node_id"]
+            nbrs = []
+            seen_nbr = set()
+            for csym in rec["_called_syms"]:
+                v = sym_to_fn_node.get(csym, -1)
+                if v >= 0 and v not in seen_nbr:
+                    seen_nbr.add(v)
+                    nbrs.append(v)
+            call_adj[u] = nbrs
+
+    sccs = _tarjan_sccs(call_adj)
+    mutual_sccs = []
+    self_recursive_nodes = set()
+    cycle_nodes = set()
+    for comp in sccs:
+        if len(comp) >= 2:
+            cycle_nodes.update(comp)
+            mutual_sccs.append(sorted(fn_by_node[u]["name"] for u in comp))
+        elif len(comp) == 1:
+            u = comp[0]
+            if u in call_adj.get(u, ()):
+                self_recursive_nodes.add(u)
+                cycle_nodes.add(u)
+
+    # Lifetime complexity scoring for checked functions
+    checked_fns = []
+    total_ref_params = 0
+    ref_returning_fns = 0
+    recursive_fn_count = 0
+
+    for rec in fn_records:
+        rec.pop("_called_syms", None)
+        if not rec["is_checked"] or rec["is_generic_template"]:
+            continue
+        in_cycle = rec["node_id"] in cycle_nodes or rec["is_recursive"]
+        rec["in_recursive_cycle"] = in_cycle
+        total_ref_params += rec["ref_params"]
+        if rec["returns_ref"]:
+            ref_returning_fns += 1
+        if in_cycle:
+            recursive_fn_count += 1
+        # Transparent complexity score reflecting lifetime-checker work drivers:
+        # reference/holder parameters, root-struct params, returning references,
+        # recursive cycles, checkfree annotation, and AST size.
+        score = (
+            rec["ref_params"] * 4
+            + rec["holder_params"] * 3
+            + rec["root_struct_params"] * 6
+            + rec["growshrink_params"] * 2
+            + (8 if rec["returns_ref"] else 0)
+            + (10 if in_cycle else 0)
+            + (6 if rec["is_checkfree"] else 0)
+            + min(rec["ast_nodes"] // 25, 40)
+        )
+        rec["lifetime_complexity_score"] = score
+        checked_fns.append(rec)
+
+    top_files = sorted(file_stats, key=lambda x: (-x["ast_nodes"], -x["emitted_functions"], x["display_path"]))[:top_n]
+    top_functions_by_nodes = sorted(checked_fns, key=lambda x: (-x["ast_nodes"], x["name"], x["node_id"]))[:top_n]
+    top_functions_by_wasm = sorted(
+        [f for f in checked_fns if f["wasm_bytes"] is not None],
+        key=lambda x: (-x["wasm_bytes"], x["name"], x["node_id"]),
+    )[:top_n]
+    generic_fanout = sorted(
+        generic_origins.values(),
+        key=lambda x: (-x["total_instantiated_nodes"], -x["instantiations"], x["name"]),
+    )
+    top_lifetime_functions = sorted(
+        checked_fns,
+        key=lambda x: (-x["lifetime_complexity_score"], -x["ref_params"], -x["ast_nodes"], x["name"]),
+    )[:top_n]
+
+    expansion_pressure_pct = round(100.0 * expanded_const_for_nodes / expansion_limit, 3) if expansion_limit > 0 else 0.0
+
+    return {
+        "totals": {
+            "source_files": slen,
+            "user_source_files": sum(1 for x in src_is_std if not x),
+            "stdlib_source_files": sum(1 for x in src_is_std if x),
+            "tokens": tlen,
+            "ast_nodes": nlen,
+            "types": len(types),
+            "symbols": symlen,
+            "checked_functions": len(checked_fns),
+            "generic_templates": sum(1 for r in fn_records if r["is_generic_template"]),
+            "generic_instantiations": sum(1 for r in fn_records if r["is_generic_instantiation"]),
+            "total_generic_instantiated_nodes": sum(g["total_instantiated_nodes"] for g in generic_fanout),
+        },
+        "top_files": top_files,
+        "top_functions": top_functions_by_nodes,
+        "top_wasm_functions": top_functions_by_wasm,
+        "generics": {
+            "template_count": sum(1 for r in fn_records if r["is_generic_template"]),
+            "instantiated_origin_count": len(generic_fanout),
+            "total_instantiations": sum(g["instantiations"] for g in generic_fanout),
+            "total_instantiated_nodes": sum(g["total_instantiated_nodes"] for g in generic_fanout),
+            "top_origins": generic_fanout[:top_n],
+            "generic_types": generic_type_instantiations[:top_n],
+        },
+        "const_expansion": {
+            "const_if_sites": len(const_if_sites),
+            "const_for_sites": len(const_for_sites),
+            "const_assert_sites": len(const_assert_sites),
+            "unexpanded_const_if_nodes": unexpanded_const_if,
+            "unexpanded_const_for_nodes": unexpanded_const_for,
+            "unexpanded_const_assert_nodes": unexpanded_const_assert,
+            "expanded_const_for_sites": len(const_for_expansions),
+            "expanded_const_for_nodes": expanded_const_for_nodes,
+            "expansion_limit": expansion_limit,
+            "expansion_pressure_pct": expansion_pressure_pct,
+            "top_const_for_sites": const_for_expansions[:top_n],
+        },
+        "lifetime_complexity": {
+            "has_checked_checkfree": len(checked_checkfree_functions) > 0,
+            "checkfree_functions": checkfree_functions,
+            "checked_checkfree_functions": checked_checkfree_functions,
+            "root_struct_count": len(root_structs),
+            "root_structs": root_structs[:top_n],
+            "recursive_function_count": recursive_fn_count,
+            "self_recursive_count": len(self_recursive_nodes),
+            "mutual_recursion_sccs": mutual_sccs[:top_n],
+            "total_ref_params": total_ref_params,
+            "ref_returning_functions": ref_returning_fns,
+            "global_ref_or_holder_vars": global_ref_or_holder_vars,
+            "capture_closures": capture_closures,
+            "defer_count": total_defers,
+            "yield_count": total_yields,
+            "top_functions": [
+                {
+                    "name": f["name"],
+                    "source": f["source"],
+                    "line": f["line"],
+                    "score": f["lifetime_complexity_score"],
+                    "ref_params": f["ref_params"],
+                    "holder_params": f["holder_params"],
+                    "root_struct_params": f["root_struct_params"],
+                    "returns_ref": f["returns_ref"],
+                    "in_recursive_cycle": f["in_recursive_cycle"],
+                    "is_checkfree": f["is_checkfree"],
+                    "ast_nodes": f["ast_nodes"],
+                }
+                for f in top_lifetime_functions
+            ],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Structural IR fingerprint summary & diffing (for cache invalidation reasons)
+# ---------------------------------------------------------------------------
+
+
+def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
+    """Extract compact structural signatures from IR for accurate before/after diffing."""
+    sources = ir_data.get("sources", [])
+    tokens = ir_data.get("tokens", [])
+    nodes = ir_data.get("nodes", [])
+    types = ir_data.get("types", [])
+    symbols = ir_data.get("symbols", [])
+
+    nlen = len(nodes)
+    tlen = len(tokens)
+    slen = len(sources)
+
+    src_disp = [_display_path(s, project_root, stdlib_dir) for s in sources]
+    src_std = [_is_stdlib_path(s, stdlib_dir) for s in sources]
+
+    # Per-file token stream digest (excludes comments & whitespace because tokens omit them)
+    file_tok_hashers = [hashlib.sha256() for _ in range(slen)]
+    for tok in tokens:
+        sidx = tok["source"]
+        if 0 <= sidx < slen:
+            file_tok_hashers[sidx].update(f"{tok['kind']}:{tok['text']}\0".encode("utf-8"))
+    file_token_digests = {
+        src_disp[i]: file_tok_hashers[i].hexdigest()
+        for i in range(slen)
+        if not src_std[i]
+    }
+
+    # Global variables
+    globals_map = {}
+    for sym in symbols:
+        if sym["flags"] & S_GLOBAL:
+            nid = sym["node"]
+            if 0 <= nid < nlen and nodes[nid]["kind"] == N_VARIABLE and nodes[nid]["origin"] < 0:
+                tok_id = nodes[nid]["token"]
+                sidx = tokens[tok_id]["source"] if 0 <= tok_id < tlen else -1
+                if 0 <= sidx < slen and src_std[sidx]:
+                    continue
+                nm = _decl_name(nodes, tokens, symbols, nid)
+                key = f"{src_disp[sidx]}::{nm}" if 0 <= sidx < slen else nm
+                globals_map[key] = {
+                    "name": nm,
+                    "source": src_disp[sidx] if 0 <= sidx < slen else "<unknown>",
+                    "type": _type_signature_str(types, nodes, tokens, symbols, sym["type_id"]),
+                    "flags": sym["flags"],
+                }
+
+    # Struct / enum / alias declarations
+    types_map = {}
+    for n in nodes:
+        kind = n["kind"]
+        if kind not in (N_STRUCT, N_ENUM, N_ALIAS) or n["origin"] >= 0:
+            continue
+        tok_id = n["token"]
+        sidx = tokens[tok_id]["source"] if 0 <= tok_id < tlen else -1
+        if 0 <= sidx < slen and src_std[sidx]:
+            continue
+        nm = _decl_name(nodes, tokens, symbols, n["id"])
+        key = f"{src_disp[sidx]}::{nm}" if 0 <= sidx < slen else nm
+        members = []
+        at = n["first"]
+        while 0 <= at < nlen:
+            mn = nodes[at]
+            mname = _decl_name(nodes, tokens, symbols, at)
+            mty = _type_signature_str(types, nodes, tokens, symbols, mn["type_id"])
+            members.append(f"{mname}:{mty}:{mn['flags'] & (F_ROOT | F_REFERENCE)}")
+            at = mn["next"]
+        types_map[key] = {
+            "name": nm,
+            "source": src_disp[sidx] if 0 <= sidx < slen else "<unknown>",
+            "kind": "struct" if kind == N_STRUCT else ("enum" if kind == N_ENUM else "alias"),
+            "is_root": bool(n["flags"] & F_ROOT),
+            "members": members,
+        }
+
+    # Top-level non-stdlib functions (signature vs body digest)
+    sig_flag_mask = F_EXPORT | F_EXTERN | F_RECURSIVE | F_GENERIC | F_THREAD | F_CHECKFREE | F_INLINE | F_CORO
+    functions_map = {}
+    checked_checkfree = []
+    for n in nodes:
+        if n["kind"] != N_FUNCTION or n["origin"] >= 0:
+            continue
+        tok_id = n["token"]
+        sidx = tokens[tok_id]["source"] if 0 <= tok_id < tlen else -1
+        if 0 <= sidx < slen and src_std[sidx]:
+            continue
+        nm = _decl_name(nodes, tokens, symbols, n["id"])
+        key = f"{src_disp[sidx]}::{nm}" if 0 <= sidx < slen else nm
+        params = []
+        pat = n["first"]
+        while 0 <= pat < nlen:
+            pn = nodes[pat]
+            pname = _decl_name(nodes, tokens, symbols, pat)
+            pty = _type_signature_str(types, nodes, tokens, symbols, pn["type_id"])
+            params.append(f"{pname}:{pty}")
+            pat = pn["next"]
+        ret = "?"
+        ft = n["type_id"]
+        if 0 <= ft < len(types) and types[ft]["kind"] == TY_FN:
+            ret = _type_signature_str(types, nodes, tokens, symbols, types[ft]["element"])
+        sig_str = f"({','.join(params)})->{ret}#flags={n['flags'] & sig_flag_mask}"
+
+        # Compute deterministic body structural hash (kind + token text + integer)
+        body_hasher = hashlib.sha256()
+        body_id = n["right"]
+        body_nodes = 0
+        if 0 <= body_id < nlen:
+            seen = {body_id}
+            stack = [body_id]
+            while stack:
+                cid = stack.pop()
+                cn = nodes[cid]
+                body_nodes += 1
+                ctok = cn["token"]
+                ctext = tokens[ctok]["text"] if 0 <= ctok < tlen else ""
+                body_hasher.update(f"{cn['kind']}:{ctext}:{cn['integer']};".encode("utf-8"))
+                for field in ("third", "right", "left", "first"):
+                    sub = cn[field]
+                    if 0 <= sub < nlen and sub not in seen:
+                        seen.add(sub)
+                        stack.append(sub)
+                if cid != body_id:
+                    nxt = cn["next"]
+                    if 0 <= nxt < nlen and nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+        is_checked = bool(n["flags"] & F_CHECKED)
+        is_cf = bool(n["flags"] & F_CHECKFREE)
+        if is_checked and is_cf:
+            checked_checkfree.append(key)
+        functions_map[key] = {
+            "name": nm,
+            "source": src_disp[sidx] if 0 <= sidx < slen else "<unknown>",
+            "signature": sig_str,
+            "body_digest": body_hasher.hexdigest(),
+            "body_nodes": body_nodes,
+            "is_checked": is_checked,
+            "is_checkfree": is_cf,
+        }
+
+    return {
+        "file_token_digests": file_token_digests,
+        "globals": globals_map,
+        "types": types_map,
+        "functions": functions_map,
+        "checked_checkfree": sorted(checked_checkfree),
+    }
+
+
+def diff_ir_structural_summaries(before, after):
+    """Compare two IR structural summaries to classify semantic impact of edits."""
+    changed_token_files = []
+    all_files = sorted(set(before["file_token_digests"]) | set(after["file_token_digests"]))
+    for f in all_files:
+        if before["file_token_digests"].get(f) != after["file_token_digests"].get(f):
+            changed_token_files.append(f)
+
+    changed_globals = []
+    for k in sorted(set(before["globals"]) | set(after["globals"])):
+        if before["globals"].get(k) != after["globals"].get(k):
+            changed_globals.append(k)
+
+    changed_types = []
+    for k in sorted(set(before["types"]) | set(after["types"])):
+        if before["types"].get(k) != after["types"].get(k):
+            changed_types.append(k)
+
+    added_fns = []
+    removed_fns = []
+    sig_changed_fns = []
+    body_only_fns = []
+    all_fns = sorted(set(before["functions"]) | set(after["functions"]))
+    for k in all_fns:
+        bf = before["functions"].get(k)
+        af = after["functions"].get(k)
+        if bf is None:
+            added_fns.append(k)
+        elif af is None:
+            removed_fns.append(k)
+        elif bf["signature"] != af["signature"]:
+            sig_changed_fns.append(k)
+        elif bf["body_digest"] != af["body_digest"]:
+            body_only_fns.append(k)
+
+    return {
+        "tokens_identical_all_files": len(changed_token_files) == 0,
+        "changed_token_files": changed_token_files,
+        "changed_globals": changed_globals,
+        "changed_types": changed_types,
+        "added_functions": added_fns,
+        "removed_functions": removed_fns,
+        "signature_changed_functions": sig_changed_fns,
+        "body_only_changed_functions": body_only_fns,
+        "before_checked_checkfree": before.get("checked_checkfree", []),
+        "after_checked_checkfree": after.get("checked_checkfree", []),
+    }
+
+
+def explain_cache_transition(
+    before_snap,
+    after_snap,
+    stats,
+    *,
+    disk_mismatches_before=None,
+    ir_diff=None,
+    dep_changes=None,
+    has_checked_checkfree=False,
+    checkfree_names=None,
+):
+    """Derive concrete human-readable and machine-readable cache invalidation reasons."""
+    reasons = []
+    impl = stats.get("implementation", "")
+    cache_complete = bool(stats.get("cache_complete", False))
+    cache_hit = bool(stats.get("cache_hit", False))
+    life_cache_hit = bool(stats.get("life_cache_hit", False))
+    isl_hits = int(stats.get("life_isl_hits", 0) or 0)
+    isl_total = int(stats.get("life_isl_total", 0) or 0)
+
+    before_mkeys = set(before_snap["manifests"].keys())
+    after_mkeys = set(after_snap["manifests"].keys())
+    new_mkeys = sorted(after_mkeys - before_mkeys)
+
+    before_lfps = set(before_snap["life_certs"].keys())
+    after_lfps = set(after_snap["life_certs"].keys())
+    new_lfps = sorted(after_lfps - before_lfps)
+
+    before_ctxs = set(before_snap["islands"].keys())
+    after_ctxs = set(after_snap["islands"].keys())
+    new_ctxs = sorted(after_ctxs - before_ctxs)
+
+    before_deltas = {k: v.get("bytes", 0) for k, v in before_snap["island_deltas"].items()}
+    after_deltas = {k: v.get("bytes", 0) for k, v in after_snap["island_deltas"].items()}
+    delta_appended = any(after_deltas.get(k, 0) > before_deltas.get(k, 0) for k in after_deltas)
+
+    if not cache_complete:
+        if impl == "gosling":
+            reasons.append(
+                "Compiler implementation 'gosling' does not populate --cache-dir (cache_complete=false); "
+                "use --compiler classic for incremental build cache and lifetime-island profiling."
+            )
+        else:
+            reasons.append("Build cache was not populated (cache_complete=false).")
+    elif cache_hit:
+        reasons.append(
+            "Whole-build cache hit (m_<key>.manifest matched all tracked sources, .build/embed files, and absent probes)."
+        )
+    else:
+        if not before_mkeys:
+            reasons.append("Cold build: cache directory had no prior manifest.")
+        elif new_mkeys:
+            reasons.append(
+                "Manifest build key changed (compiler binary, opt level, target, entry path, stdlib, or build flags differed from prior cache entries)."
+            )
+        if disk_mismatches_before:
+            for mm in disk_mismatches_before:
+                kind = mm["kind"]
+                path = mm["path"]
+                detail = mm.get("detail", "")
+                if kind == "modified_file":
+                    tag = ".build file" if path.endswith(".build") else ("source file" if path.endswith(".goose") else "embedded/tracked file")
+                    reasons.append(f"Manifest invalidated: {tag} modified: {path} ({detail}).")
+                elif kind == "absent_probe_appeared":
+                    reasons.append(f"Manifest invalidated: previously absent probed path now exists: {path}.")
+                elif kind == "missing_file":
+                    reasons.append(f"Manifest invalidated: tracked file removed: {path}.")
+                elif kind == "missing_dir":
+                    reasons.append(f"Manifest invalidated: tracked directory missing: {path}.")
+                elif kind == "missing_blob":
+                    reasons.append(f"Manifest invalidated: cached output blob missing ({path}).")
+
+        if dep_changes:
+            for ch in dep_changes:
+                reasons.append(f"Dependency graph change: {ch}.")
+
+        # Lifetime certificate & island explanation
+        if life_cache_hit:
+            if ir_diff and ir_diff["tokens_identical_all_files"]:
+                reasons.append(
+                    "Lifetime certificate hit (l_<fp>.life reused): edit changed comments/whitespace only; token streams and AST fingerprint stayed identical."
+                )
+            else:
+                reasons.append(
+                    "Lifetime certificate hit (l_<fp>.life reused): semantic lifetime AST fingerprint matched despite file-hash miss."
+                )
+        elif before_lfps and new_lfps:
+            reasons.append("Lifetime certificate missed: new l_<fp>.life generated because semantic lifetime fingerprint changed.")
+
+        if ir_diff:
+            if ir_diff["changed_globals"]:
+                reasons.append(
+                    f"Global variable change ({', '.join(ir_diff['changed_globals'][:5])}): alters lifetime island global context (ctx_hex) and invalidates cached islands."
+                )
+            if ir_diff["changed_types"]:
+                reasons.append(
+                    f"Type/struct/enum change ({', '.join(ir_diff['changed_types'][:5])}): alters 128-bit type digests (ty_h0/ty_h1), invalidating lifetime islands referencing those types."
+                )
+            if ir_diff["signature_changed_functions"]:
+                reasons.append(
+                    f"Function signature/flag change ({', '.join(ir_diff['signature_changed_functions'][:5])}): invalidates edited functions and transitive callers."
+                )
+            if ir_diff["body_only_changed_functions"] and not ir_diff["changed_globals"] and not ir_diff["changed_types"] and not ir_diff["signature_changed_functions"]:
+                reasons.append(
+                    f"Body-only function edit ({', '.join(ir_diff['body_only_changed_functions'][:5])}): preserves lifetime island global context (ctx_hex); unrelated islands can reuse cached summaries."
+                )
+            if ir_diff["added_functions"] or ir_diff["removed_functions"]:
+                parts = []
+                if ir_diff["added_functions"]:
+                    parts.append(f"added {', '.join(ir_diff['added_functions'][:3])}")
+                if ir_diff["removed_functions"]:
+                    parts.append(f"removed {', '.join(ir_diff['removed_functions'][:3])}")
+                reasons.append(f"Top-level function set changed ({'; '.join(parts)}).")
+
+        if new_ctxs and before_ctxs:
+            reasons.append(
+                f"Lifetime island context hash changed (new is_<ctx>.isl created): global context invalidation."
+            )
+        elif isl_total > 0:
+            ratio = round(100.0 * isl_hits / isl_total, 1)
+            extra = " (delta appended to is_<ctx>.isld)" if delta_appended else ""
+            reasons.append(
+                f"Lifetime island cache: {isl_hits}/{isl_total} islands hit ({ratio}%){extra}."
+            )
+        elif before_ctxs and not life_cache_hit:
+            reasons.append("No class-keyed lifetime islands queried on this rebuild (all functions handled by modular fast-path or inert).")
+
+    if has_checked_checkfree:
+        names = ", ".join((checkfree_names or [])[:5])
+        suffix = f" ({names})" if names else ""
+        reasons.append(
+            f"Program has checked F_CHECKFREE function(s){suffix}: disables checker_lifetimes.goose's O(edited-fn) watch/daemon fast-path (ws_life_try_fast); disk cache still falls back to per-island summaries."
+        )
+
+    island_hit_ratio = round(isl_hits / isl_total, 4) if isl_total > 0 else None
+    return {
+        "cache_complete": cache_complete,
+        "cache_hit": cache_hit,
+        "life_cache_hit": life_cache_hit,
+        "life_isl_hits": isl_hits,
+        "life_isl_total": isl_total,
+        "life_isl_hit_ratio": island_hit_ratio,
+        "manifest_key_changed": bool(before_mkeys and new_mkeys),
+        "new_manifests": new_mkeys,
+        "new_life_certs": new_lfps,
+        "island_ctx_changed": bool(before_ctxs and new_ctxs),
+        "island_delta_appended": delta_appended,
+        "disk_mismatches_before": disk_mismatches_before or [],
+        "has_checked_checkfree": has_checked_checkfree,
+        "reasons": reasons,
+    }
+
+
+def _diff_deps(before_deps, after_deps, project_root, stdlib_dir):
+    """Compare deps.json entries to flag .build / embed_file / added / removed deps."""
+    def norm(deps):
+        out = {}
+        for d in deps:
+            if d.get("kind") == "build":
+                p = d.get("path", "")
+                if p:
+                    out[f"build:{_display_path(p, project_root, stdlib_dir)}"] = (d.get("exists"), d.get("text", ""))
+                continue
+            p = d.get("path", "")
+            if not p or _is_stdlib_path(p, stdlib_dir):
+                continue
+            disp = _display_path(p, project_root, stdlib_dir)
+            out[disp] = hashlib.sha256(d.get("text", "").encode("utf-8")).hexdigest()
+        return out
+
+    b = norm(before_deps)
+    a = norm(after_deps)
+    changes = []
+    for k in sorted(set(b) | set(a)):
+        if k not in b:
+            changes.append(f"added dependency {k}")
+        elif k not in a:
+            changes.append(f"removed dependency {k}")
+        elif b[k] != a[k]:
+            if k.endswith(".build") or k.startswith("build:"):
+                changes.append(f".build file changed ({k})")
+            elif not k.endswith(".goose"):
+                changes.append(f"embed_file changed ({k})")
+            else:
+                changes.append(f"source file changed ({k})")
+    return changes
+
+
+# ---------------------------------------------------------------------------
+# Compare-edit & Check-warm orchestration (isolated in scratch temp dirs)
+# ---------------------------------------------------------------------------
+
+
+def _stage_project_copy(entry_path, deps, extra_paths, scratch_proj, stdlib_dir):
+    """Copy tracked non-stdlib project files into scratch_proj preserving relative layout."""
+    tracked = {entry_path.resolve()}
+    for d in deps:
+        p = d.get("path", "")
+        if not p:
+            continue
+        rp = Path(p).resolve()
+        if _is_stdlib_path(str(rp), stdlib_dir):
+            continue
+        if rp.is_file():
+            tracked.add(rp)
+    # Also include existing companion .build files for tracked .goose files
+    for p in list(tracked):
+        if p.suffix == ".goose":
+            bf = p.with_suffix(".build")
+            if bf.is_file():
+                tracked.add(bf.resolve())
+    for ep in extra_paths:
+        if ep.is_file():
+            tracked.add(ep.resolve())
+
+    parents = [str(p.parent) for p in tracked] + [str(ep.parent) for ep in extra_paths]
+    common_root = Path(os.path.commonpath(parents))
+
+    for src in tracked:
+        rel = src.relative_to(common_root)
+        dst = scratch_proj / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    return common_root, scratch_proj / entry_path.resolve().relative_to(common_root)
+
+
+def run_check_warm(goosew_bin, entry_path, deps, *, opt, compiler, check_only, stdlib, expansion_limit, stdlib_dir):
+    """Run cold + warm no-op builds in an isolated scratch cache dir."""
+    with tempfile.TemporaryDirectory(prefix="goose-profile-warm-") as td:
+        tmp = Path(td)
+        cache_dir = tmp / "cache"
+        cache_dir.mkdir()
+        out_wasm = tmp / "out.wasm"
+
+        snap0 = snapshot_cache_dir(cache_dir)
+        cold_stats, cold_wall, _ = run_goosew_compile(
+            goosew_bin, entry_path,
+            opt=opt, compiler=compiler, check_only=check_only,
+            stdlib=stdlib, expansion_limit=expansion_limit,
+            cache_dir=cache_dir, stats_path=tmp / "cold_stats.json", wasm_path=out_wasm,
+        )
+        snap1 = snapshot_cache_dir(cache_dir)
+        warm_stats, warm_wall, _ = run_goosew_compile(
+            goosew_bin, entry_path,
+            opt=opt, compiler=compiler, check_only=check_only,
+            stdlib=stdlib, expansion_limit=expansion_limit,
+            cache_dir=cache_dir, stats_path=tmp / "warm_stats.json", wasm_path=out_wasm,
+        )
+        snap2 = snapshot_cache_dir(cache_dir)
+
+        warm_explanation = explain_cache_transition(snap1, snap2, warm_stats)
+        cold_total_ms = round(sum(int(cold_stats.get(k, 0) or 0) for _, k in PHASES) / 1e6, 3)
+        warm_total_ms = round(sum(int(warm_stats.get(k, 0) or 0) for _, k in PHASES) / 1e6, 3)
+        return {
+            "cold": {
+                "total_ms": cold_total_ms,
+                "wall_ms": round(cold_wall / 1e6, 3),
+                "cache_complete": bool(cold_stats.get("cache_complete", False)),
+                "cache_hit": bool(cold_stats.get("cache_hit", False)),
+                "life_cache_hit": bool(cold_stats.get("life_cache_hit", False)),
+                "life_isl_hits": int(cold_stats.get("life_isl_hits", 0) or 0),
+                "life_isl_total": int(cold_stats.get("life_isl_total", 0) or 0),
+                "cache_after": summarize_cache_snapshot(snap1),
+            },
+            "warm": {
+                "total_ms": warm_total_ms,
+                "wall_ms": round(warm_wall / 1e6, 3),
+                "cache_complete": bool(warm_stats.get("cache_complete", False)),
+                "cache_hit": bool(warm_stats.get("cache_hit", False)),
+                "life_cache_hit": bool(warm_stats.get("life_cache_hit", False)),
+                "life_isl_hits": int(warm_stats.get("life_isl_hits", 0) or 0),
+                "life_isl_total": int(warm_stats.get("life_isl_total", 0) or 0),
+                "cache_after": summarize_cache_snapshot(snap2),
+            },
+            "verified_warm_hit": bool(warm_stats.get("cache_complete", False) and warm_stats.get("cache_hit", False)),
+            "before_cache": summarize_cache_snapshot(snap0),
+            "explanation": warm_explanation,
+        }
+
+
+def run_compare_edits(
+    goosew_bin,
+    entry_path,
+    deps,
+    edit_pairs,
+    *,
+    opt,
+    compiler,
+    check_only,
+    stdlib,
+    expansion_limit,
+    stdlib_dir,
+):
+    """Run cold -> warm -> edited incremental rebuild in a scratch copy and attribute invalidation."""
+    with tempfile.TemporaryDirectory(prefix="goose-profile-edit-") as td:
+        tmp = Path(td)
+        scratch_proj = tmp / "proj"
+        scratch_proj.mkdir()
+        cache_dir = tmp / "cache"
+        cache_dir.mkdir()
+        out_wasm = tmp / "out.wasm"
+
+        orig_paths = [orig for orig, _ in edit_pairs]
+        common_root, scratch_entry = _stage_project_copy(entry_path, deps, orig_paths, scratch_proj, stdlib_dir)
+
+        # 1. Cold build + baseline deps & IR
+        cold_stats, cold_wall, _ = run_goosew_compile(
+            goosew_bin, scratch_entry,
+            opt=opt, compiler=compiler, check_only=check_only,
+            stdlib=stdlib, expansion_limit=expansion_limit,
+            cache_dir=cache_dir, stats_path=tmp / "cold_stats.json", wasm_path=out_wasm,
+        )
+        snap_after_cold = snapshot_cache_dir(cache_dir)
+        before_deps = run_goosew_deps(goosew_bin, scratch_entry, tmp / "deps_before.json", stdlib=stdlib, expansion_limit=expansion_limit)
+        before_ir = run_goosew_dump_ir(goosew_bin, scratch_entry, stdlib=stdlib, expansion_limit=expansion_limit)
+        before_struct = extract_ir_structural_summary(before_ir, project_root=scratch_proj, stdlib_dir=stdlib_dir)
+
+        # 2. Warm no-op build (verify baseline warm hit!)
+        warm_stats, warm_wall, _ = run_goosew_compile(
+            goosew_bin, scratch_entry,
+            opt=opt, compiler=compiler, check_only=check_only,
+            stdlib=stdlib, expansion_limit=expansion_limit,
+            cache_dir=cache_dir, stats_path=tmp / "warm_stats.json", wasm_path=out_wasm,
+        )
+        snap_before_edit = snapshot_cache_dir(cache_dir)
+
+        # 3. Apply edits ONLY inside scratch_proj
+        applied = []
+        for orig, edited in edit_pairs:
+            rel = orig.resolve().relative_to(common_root)
+            dst = scratch_proj / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(edited, dst)
+            applied.append({
+                "target": rel.as_posix(),
+                "original": str(orig),
+                "modified": str(edited),
+            })
+
+        # Check existing manifests against modified scratch disk BEFORE running incremental rebuild
+        disk_mismatches = []
+        for m in snap_before_edit["manifests"].values():
+            if m.get("valid"):
+                disk_mismatches.extend(check_manifest_against_disk(m, cache_dir))
+
+        # 4. Incremental rebuild after edit
+        incr_stats, incr_wall, _ = run_goosew_compile(
+            goosew_bin, scratch_entry,
+            opt=opt, compiler=compiler, check_only=check_only,
+            stdlib=stdlib, expansion_limit=expansion_limit,
+            cache_dir=cache_dir, stats_path=tmp / "incr_stats.json", wasm_path=out_wasm,
+        )
+        snap_after_edit = snapshot_cache_dir(cache_dir)
+        after_deps = run_goosew_deps(goosew_bin, scratch_entry, tmp / "deps_after.json", stdlib=stdlib, expansion_limit=expansion_limit)
+        after_ir = run_goosew_dump_ir(goosew_bin, scratch_entry, stdlib=stdlib, expansion_limit=expansion_limit)
+        after_struct = extract_ir_structural_summary(after_ir, project_root=scratch_proj, stdlib_dir=stdlib_dir)
+
+        ir_diff = diff_ir_structural_summaries(before_struct, after_struct)
+        dep_changes = _diff_deps(before_deps, after_deps, scratch_proj, stdlib_dir)
+
+        # Normalize scratch_proj paths inside disk_mismatches for clean output
+        norm_mismatches = []
+        for mm in disk_mismatches:
+            copy_mm = dict(mm)
+            copy_mm["path"] = _display_path(mm["path"], scratch_proj, stdlib_dir)
+            norm_mismatches.append(copy_mm)
+
+        cf_names = sorted(set(ir_diff["before_checked_checkfree"]) | set(ir_diff["after_checked_checkfree"]))
+        explanation = explain_cache_transition(
+            snap_before_edit,
+            snap_after_edit,
+            incr_stats,
+            disk_mismatches_before=norm_mismatches,
+            ir_diff=ir_diff,
+            dep_changes=dep_changes,
+            has_checked_checkfree=len(cf_names) > 0,
+            checkfree_names=cf_names,
+        )
+
+        def build_summary(st, wall_ns):
+            phases = {name: round(int(st.get(key, 0) or 0) / 1e6, 3) for name, key in PHASES}
+            phases["total"] = round(sum(int(st.get(key, 0) or 0) for _, key in PHASES) / 1e6, 3)
+            phases["wall"] = round(wall_ns / 1e6, 3)
+            return {
+                "timings_ms": phases,
+                "nodes": int(st.get("nodes", 0) or 0),
+                "types": int(st.get("types", 0) or 0),
+                "functions": int(st.get("functions", 0) or 0),
+                "module_bytes": int(st.get("module_bytes", 0) or 0),
+                "cache_complete": bool(st.get("cache_complete", False)),
+                "cache_hit": bool(st.get("cache_hit", False)),
+                "life_cache_hit": bool(st.get("life_cache_hit", False)),
+                "life_isl_hits": int(st.get("life_isl_hits", 0) or 0),
+                "life_isl_total": int(st.get("life_isl_total", 0) or 0),
+            }
+
+        return {
+            "edits": applied,
+            "cold": build_summary(cold_stats, cold_wall),
+            "warm_noop": build_summary(warm_stats, warm_wall),
+            "incremental_after_edit": build_summary(incr_stats, incr_wall),
+            "cache_before_edit": summarize_cache_snapshot(snap_before_edit),
+            "cache_after_edit": summarize_cache_snapshot(snap_after_edit),
+            "ir_diff": ir_diff,
+            "dep_changes": dep_changes,
+            "explanation": explanation,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Terminal formatting
+# ---------------------------------------------------------------------------
+
+
+def _fmt_bytes(n):
+    if n is None:
+        return "-"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n / (1024 * 1024):.2f} MiB"
+
+
+def _render_table(headers, rows, right_align=()):
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(cell))
+    lines = []
+
+    def fmt_row(vals):
+        parts = []
+        for i, v in enumerate(vals):
+            parts.append(v.rjust(widths[i]) if i in right_align else v.ljust(widths[i]))
+        return "  " + "  ".join(parts)
+
+    lines.append(fmt_row(headers))
+    lines.append("  " + "  ".join("-" * w for w in widths))
+    for r in rows:
+        lines.append(fmt_row(r))
+    return "\n".join(lines)
+
+
+def format_terminal_report(report):
+    lines = []
+    meta = report["meta"]
+    summary = report["summary"]
+    timings = report["timings"]
+    ir = report["ir"]
+
+    mode_str = "check-only" if meta["check_only"] else f"wasm-direct ({meta['opt']})"
+    lines.append(f"Goose Compile Profile: {meta['entry']}")
+    lines.append(
+        f"  compiler={summary['implementation']} ({meta['compiler']}), mode={mode_str}, "
+        f"rounds={timings['rounds']}, files={summary['source_files']}, "
+        f"nodes={summary['nodes']}, types={summary['types']}, "
+        f"functions={summary['functions']}, wasm={_fmt_bytes(summary['module_bytes'])}"
+    )
+
+    # 1. Phase timings
+    lines.append("")
+    lines.append("Phase Timings")
+    phase_rows = []
+    multi = timings["rounds"] > 1
+    for name, _ in PHASES:
+        p = timings["phases"][name]
+        if multi:
+            phase_rows.append([name, f"{p['median_ms']:.2f}", f"{p['min_ms']:.2f}", f"{p['max_ms']:.2f}", f"{p['share_pct']:.1f}%"])
+        else:
+            phase_rows.append([name, f"{p['median_ms']:.2f}", f"{p['share_pct']:.1f}%"])
+    tot = timings["total"]
+    wall = timings["wall"]
+    if multi:
+        phase_rows.append(["total (compiler)", f"{tot['median_ms']:.2f}", f"{tot['min_ms']:.2f}", f"{tot['max_ms']:.2f}", "100.0%"])
+        phase_rows.append(["wall (process)", f"{wall['median_ms']:.2f}", f"{wall['min_ms']:.2f}", f"{wall['max_ms']:.2f}", "-"])
+        lines.append(_render_table(["phase", "median ms", "min ms", "max ms", "share"], phase_rows, right_align=(1, 2, 3, 4)))
+    else:
+        phase_rows.append(["total (compiler)", f"{tot['median_ms']:.2f}", "100.0%"])
+        phase_rows.append(["wall (process)", f"{wall['median_ms']:.2f}", "-"])
+        lines.append(_render_table(["phase", "ms", "share"], phase_rows, right_align=(1, 2)))
+
+    # 2. Top source files
+    if ir["top_files"]:
+        lines.append("")
+        lines.append(f"Top Source Files (by AST nodes, top {len(ir['top_files'])})")
+        rows = [
+            [
+                f["display_path"],
+                str(f["ast_nodes"]),
+                str(f["declarations"]),
+                str(f["generic_instantiations"]),
+                str(f["emitted_functions"]),
+                _fmt_bytes(f["wasm_bytes"]) if f["wasm_bytes"] > 0 else "-",
+            ]
+            for f in ir["top_files"]
+        ]
+        lines.append(_render_table(["file", "nodes", "decls", "gen inst", "emitted", "wasm"], rows, right_align=(1, 2, 3, 4, 5)))
+
+    # 3. Top functions by AST nodes
+    if ir["top_functions"]:
+        lines.append("")
+        lines.append(f"Top Functions (by AST nodes, top {len(ir['top_functions'])})")
+        rows = []
+        for f in ir["top_functions"]:
+            tags = []
+            if f["is_generic_instantiation"]:
+                tags.append("generic-inst")
+            if f["is_checkfree"]:
+                tags.append("checkfree")
+            if f["is_recursive"]:
+                tags.append("recursive")
+            if f["is_inline"]:
+                tags.append("inline")
+            rows.append([
+                f["name"],
+                f"{f['source']}:{f['line']}",
+                str(f["ast_nodes"]),
+                _fmt_bytes(f["wasm_bytes"]),
+                ",".join(tags) if tags else "-",
+            ])
+        lines.append(_render_table(["function", "location", "nodes", "wasm", "flags"], rows, right_align=(2, 3)))
+
+    # 4. Generic monomorphization fan-out
+    gen = ir["generics"]
+    lines.append("")
+    lines.append(
+        f"Generic Monomorphization: {gen['template_count']} templates, "
+        f"{gen['instantiated_origin_count']} instantiated origins, "
+        f"{gen['total_instantiations']} specializations ({gen['total_instantiated_nodes']} AST nodes)"
+    )
+    if gen["top_origins"]:
+        rows = [
+            [
+                g["name"],
+                f"{g['source']}:{g['line']}",
+                str(g["instantiations"]),
+                str(g["template_nodes"]),
+                str(g["total_instantiated_nodes"]),
+                _fmt_bytes(g["wasm_bytes"]) if g["wasm_bytes"] > 0 else "-",
+            ]
+            for g in gen["top_origins"]
+        ]
+        lines.append(_render_table(["generic origin", "location", "insts", "tmpl nodes", "total nodes", "wasm"], rows, right_align=(2, 3, 4, 5)))
+
+    # 5. const if / const for expansion pressure
+    ce = ir["const_expansion"]
+    lines.append("")
+    lines.append(
+        f"Compile-Time Expansion: const-if sites={ce['const_if_sites']}, const-for sites={ce['const_for_sites']}, "
+        f"const-assert sites={ce['const_assert_sites']}; "
+        f"expanded const-for nodes={ce['expanded_const_for_nodes']} / {ce['expansion_limit']} ({ce['expansion_pressure_pct']:.3f}%)"
+    )
+    if ce["top_const_for_sites"]:
+        rows = [
+            [f"{s['source']}:{s['line']}", str(s["expanded_nodes"])]
+            for s in ce["top_const_for_sites"]
+        ]
+        lines.append(_render_table(["const-for site", "expanded nodes"], rows, right_align=(1,)))
+
+    # 6. Lifetime complexity signals
+    lc = ir["lifetime_complexity"]
+    lines.append("")
+    lines.append("Lifetime Checker Complexity")
+    lines.append(
+        f"  lifetime_ns share: {timings['lifetime_share_of_check_pct']:.1f}% of check (typecheck+lifetime), "
+        f"{timings['lifetime_share_of_frontend_pct']:.1f}% of frontend"
+    )
+    lines.append(
+        f"  ref params={lc['total_ref_params']}, ref-returning fns={lc['ref_returning_functions']}, "
+        f"root structs={lc['root_struct_count']}, recursive fns={lc['recursive_function_count']} "
+        f"(mutual SCCs={len(lc['mutual_recursion_sccs'])}), global ref/holders={lc['global_ref_or_holder_vars']}, "
+        f"checkfree fns={len(lc['checked_checkfree_functions'])} checked / {len(lc['checkfree_functions'])} total"
+    )
+    if lc["has_checked_checkfree"]:
+        names = ", ".join(f"{c['name']} ({c['source']}:{c['line']})" for c in lc["checked_checkfree_functions"][:5])
+        lines.append(
+            f"  [!] F_CHECKFREE active ({names}): disables checker_lifetimes.goose's ws_life_try_fast incremental fast-path."
+        )
+    if lc["top_functions"]:
+        rows = [
+            [
+                f["name"],
+                f"{f['source']}:{f['line']}",
+                str(f["score"]),
+                str(f["ref_params"]),
+                str(f["root_struct_params"]),
+                "yes" if f["returns_ref"] else "no",
+                "yes" if f["in_recursive_cycle"] else "no",
+                "yes" if f["is_checkfree"] else "no",
+            ]
+            for f in lc["top_functions"]
+        ]
+        lines.append(_render_table(
+            ["function", "location", "score", "ref-p", "root-p", "ret-ref", "rec", "checkfree"],
+            rows,
+            right_align=(2, 3, 4),
+        ))
+
+    # 7. Cache analysis (--cache-dir / --explain-cache)
+    if report.get("cache"):
+        c = report["cache"]
+        ex = c["explanation"]
+        lines.append("")
+        lines.append(f"Cache Analysis ({c['dir']})")
+        isl_str = f"{ex['life_isl_hits']}/{ex['life_isl_total']}" if ex["life_isl_total"] > 0 else "0/0"
+        lines.append(
+            f"  cache_complete={ex['cache_complete']}, cache_hit={ex['cache_hit']}, "
+            f"life_cache_hit={ex['life_cache_hit']}, life_islands={isl_str}"
+        )
+        lines.append(
+            f"  artifacts: manifests {len(c['before']['manifest_keys'])} -> {len(c['after']['manifest_keys'])}, "
+            f"life certs {len(c['before']['life_cert_fps'])} -> {len(c['after']['life_cert_fps'])}, "
+            f"island stores {len(c['before']['island_ctx_hexes'])} -> {len(c['after']['island_ctx_hexes'])}, "
+            f"size {_fmt_bytes(c['before']['total_bytes'])} -> {_fmt_bytes(c['after']['total_bytes'])}"
+        )
+        for reason in ex["reasons"]:
+            lines.append(f"  - {reason}")
+
+    # 8. Warm check (--check-warm)
+    if report.get("warm_check"):
+        wc = report["warm_check"]
+        lines.append("")
+        lines.append("Warm Cache Check (--check-warm)")
+        lines.append(
+            f"  cold={wc['cold']['total_ms']:.2f} ms (wall {wc['cold']['wall_ms']:.2f} ms) -> "
+            f"warm={wc['warm']['total_ms']:.2f} ms (wall {wc['warm']['wall_ms']:.2f} ms), "
+            f"verified_warm_hit={wc['verified_warm_hit']}"
+        )
+        for reason in wc["explanation"]["reasons"]:
+            lines.append(f"  - {reason}")
+
+    # 9. Edit comparison (--compare-edit / --snapshot-before FILE.goose)
+    if report.get("edit_comparison"):
+        ec = report["edit_comparison"]
+        ex = ec["explanation"]
+        lines.append("")
+        lines.append("Incremental Edit Comparison")
+        for ed in ec["edits"]:
+            lines.append(f"  edit: {ed['target']} <= {ed['modified']}")
+        rows = []
+        for label, key in (("cold", "cold"), ("warm no-op", "warm_noop"), ("after edit", "incremental_after_edit")):
+            b = ec[key]
+            isl = f"{b['life_isl_hits']}/{b['life_isl_total']}"
+            rows.append([
+                label,
+                f"{b['timings_ms']['total']:.2f}",
+                f"{b['timings_ms']['lifetime']:.2f}",
+                "hit" if b["cache_hit"] else "miss",
+                "hit" if b["life_cache_hit"] else "miss",
+                isl,
+            ])
+        lines.append(_render_table(["build", "total ms", "life ms", "build cache", "life cert", "life islands"], rows, right_align=(1, 2, 5)))
+        lines.append("  Invalidation reasons:")
+        for reason in ex["reasons"]:
+            lines.append(f"  - {reason}")
+
+    # 10. Snapshot comparison (--snapshot-before report.json)
+    if report.get("snapshot_comparison"):
+        sc = report["snapshot_comparison"]
+        lines.append("")
+        lines.append(f"Snapshot Comparison (vs {sc['snapshot_file']})")
+        td = sc["totals_delta"]
+        lines.append(
+            f"  delta: total={sc['total_ms_delta']:+.2f} ms, nodes={td['nodes']:+d}, "
+            f"types={td['types']:+d}, functions={td['functions']:+d}, wasm={td['module_bytes']:+d} B"
+        )
+        for reason in sc["reasons"]:
+            lines.append(f"  - {reason}")
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing & main entry point
+# ---------------------------------------------------------------------------
+
+
+def parse_edit_spec(spec, entry_dir):
+    if "=" not in spec:
+        raise ProfileError(f"Invalid --compare-edit value {spec!r}; expected ORIG=MODIFIED_FILE")
+    orig_raw, mod_raw = spec.split("=", 1)
+    if not orig_raw or not mod_raw:
+        raise ProfileError(f"Invalid --compare-edit value {spec!r}; both ORIG and MODIFIED_FILE are required")
+    orig = Path(orig_raw)
+    if not orig.exists():
+        cand = entry_dir / orig_raw
+        if cand.exists() or orig.suffix == ".build":
+            orig = cand
+    orig = orig.resolve()
+    mod = Path(mod_raw).resolve()
+    if not mod.is_file():
+        raise ProfileError(f"Modified file does not exist: {mod_raw}")
+    return orig, mod
+
+
+def build_parser():
+    epilog = (
+        "Safety: compile-profile ONLY compiles and inspects IR/stats (never executes the\n"
+        "target program), so it is safe on untrusted compilation inputs.\n\n"
+        "Examples:\n"
+        "  goose-tools compile-profile src/main.goose\n"
+        "  goose-tools compile-profile --rounds 3 --top 15 --opt -O2 src/main.goose\n"
+        "  goose-tools compile-profile --cache-dir build/cache --explain-cache src/main.goose\n"
+        "  goose-tools compile-profile --check-warm src/main.goose\n"
+        "  goose-tools compile-profile --compare-edit lib.goose=lib_v2.goose main.goose\n"
+        "  goose-tools compile-profile --json main.goose > before.json\n"
+        "  goose-tools compile-profile --snapshot-before before.json main.goose\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="goose-tools compile-profile",
+        description="Profile goosew compile phases, AST/generic/lifetime complexity, and incremental cache invalidation.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("entry", help="Entry .goose source file to profile.")
+    parser.add_argument("--opt", choices=("-O0", "-O1", "-O2"), default="-O2", help="Optimization level (default: -O2).")
+    parser.add_argument(
+        "--compiler",
+        choices=("classic", "gosling", "auto"),
+        default="classic",
+        help="goosew compiler pipeline (default: classic, which supports --cache-dir and lifetime islands).",
+    )
+    parser.add_argument("--check-only", action="store_true", help="Profile frontend --check only (skip Wasm codegen).")
+    parser.add_argument("--stdlib", metavar="DIR", help="Override Goose standard library directory.")
+    parser.add_argument(
+        "--expansion-node-limit",
+        type=int,
+        default=DEFAULT_EXPANSION_LIMIT,
+        help=f"const-for expansion node limit for pressure calculation (default: {DEFAULT_EXPANSION_LIMIT}).",
+    )
+    parser.add_argument("--cache-dir", metavar="DIR", help="Incremental cache directory to inspect before/after compilation.")
+    parser.add_argument(
+        "--explain-cache",
+        action="store_true",
+        help="Verify and explain manifest/certificate/island cache transitions in --cache-dir.",
+    )
+    parser.add_argument(
+        "--check-warm",
+        action="store_true",
+        help="Run a cold build followed by a warm no-op build in a scratch cache dir to verify cache hits.",
+    )
+    parser.add_argument(
+        "--compare-edit",
+        action="append",
+        metavar="FILE=MODIFIED_FILE",
+        help="Run cold -> warm -> edited incremental rebuild in a scratch copy and explain invalidation (repeatable).",
+    )
+    parser.add_argument(
+        "--snapshot-before",
+        metavar="FILE",
+        help="Compare against a previous `compile-profile --json` report or an earlier .goose snapshot of ENTRY.",
+    )
+    parser.add_argument("--top", type=int, default=10, help="Number of top rows per breakdown table (default: 10).")
+    parser.add_argument("--rounds", type=int, default=1, help="Number of timed compilation rounds (default: 1).")
+    parser.add_argument("--json", action="store_true", help="Emit complete machine-readable JSON report to stdout.")
+    return parser
+
+
+def _normalize_argv(argv):
+    """Allow `--opt -O0` / `--opt -O1` / `--opt -O2` without argparse treating `-O*` as a flag."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    out = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--opt" and i + 1 < len(raw) and raw[i + 1] in ("-O0", "-O1", "-O2"):
+            out.append(f"--opt={raw[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(_normalize_argv(argv))
+
+    if args.top < 1:
+        parser.error("--top must be >= 1")
+    if args.rounds < 1:
+        parser.error("--rounds must be >= 1")
+    if args.expansion_node_limit < 1:
+        parser.error("--expansion-node-limit must be >= 1")
+    if args.explain_cache and not args.cache_dir:
+        parser.error("--explain-cache requires --cache-dir DIR")
+    if args.compare_edit and args.snapshot_before:
+        parser.error("--compare-edit and --snapshot-before cannot be used together")
+
+    entry_path = Path(args.entry).resolve()
+    if not entry_path.is_file():
+        raise ProfileError(f"Entry file not found: {args.entry}")
+
+    goosew_bin = find_goosew()
+    effective_stdlib = args.stdlib
+    if not effective_stdlib:
+        env_stdlib = os.environ.get("GOOSE_TOOLS_STDLIB")
+        if env_stdlib and Path(env_stdlib).is_dir():
+            effective_stdlib = env_stdlib
+    stdlib_dir = goosew_stdlib_dir(goosew_bin, effective_stdlib)
+    args.stdlib = effective_stdlib
+    project_root = entry_path.parent
+
+    # Parse --compare-edit specs early so bad arguments fail immediately
+    edit_pairs = []
+    if args.compare_edit:
+        for spec in args.compare_edit:
+            edit_pairs.append(parse_edit_spec(spec, entry_path.parent))
+
+    # Inspect --snapshot-before early
+    snapshot_json = None
+    snapshot_goose = None
+    if args.snapshot_before:
+        snap_path = Path(args.snapshot_before).resolve()
+        if not snap_path.is_file():
+            raise ProfileError(f"Snapshot file not found: {args.snapshot_before}")
+        try:
+            parsed = json.loads(snap_path.read_text())
+            if isinstance(parsed, dict) and str(parsed.get("schema", "")).startswith("goose-compile-profile"):
+                snapshot_json = parsed
+        except (OSError, json.JSONDecodeError):
+            parsed = None
+        if snapshot_json is None:
+            if snap_path.suffix == ".goose":
+                snapshot_goose = snap_path
+            else:
+                raise ProfileError(
+                    f"--snapshot-before expects a prior `compile-profile --json` report or a .goose file: {args.snapshot_before}"
+                )
+
+    with tempfile.TemporaryDirectory(prefix="goose-compile-profile-") as td:
+        tmp = Path(td)
+        out_wasm = tmp / "out.wasm"
+
+        # 1. Dependency discovery (separate call so --wasm-deps never disables --cache-dir)
+        deps = run_goosew_deps(
+            goosew_bin, entry_path, tmp / "deps.json",
+            stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+        )
+
+        # Validate --compare-edit targets belong to tracked deps (or companion .build)
+        if edit_pairs:
+            tracked_resolved = {entry_path}
+            for d in deps:
+                if d.get("path"):
+                    tracked_resolved.add(Path(d["path"]).resolve())
+            for orig, _ in edit_pairs:
+                if orig not in tracked_resolved:
+                    is_companion_build = (
+                        orig.suffix == ".build"
+                        and orig.with_suffix(".goose") in tracked_resolved
+                    )
+                    if not is_companion_build:
+                        raise ProfileError(
+                            f"--compare-edit target {orig} is not a tracked dependency of {entry_path}"
+                        )
+
+        # 2. Compilation timing & optional --cache-dir snapshot
+        cache_report = None
+        cache_before_snap = None
+        cache_after_snap = None
+        cache_disk_mismatches = []
+        round_records = []
+
+        if args.cache_dir:
+            cdir = Path(args.cache_dir).resolve()
+            cdir.mkdir(parents=True, exist_ok=True)
+            cache_before_snap = snapshot_cache_dir(cdir)
+            for m in cache_before_snap["manifests"].values():
+                if m.get("valid"):
+                    cache_disk_mismatches.extend(check_manifest_against_disk(m, cdir))
+            st, wns, _ = run_goosew_compile(
+                goosew_bin, entry_path,
+                opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                cache_dir=cdir, stats_path=tmp / "cache_stats.json", wasm_path=out_wasm,
+            )
+            cache_after_snap = snapshot_cache_dir(cdir)
+            primary_stats = st
+            if args.rounds == 1:
+                round_records.append((st, wns))
+            else:
+                for r in range(args.rounds):
+                    rst, rwns, _ = run_goosew_compile(
+                        goosew_bin, entry_path,
+                        opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                        stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                        cache_dir=None, stats_path=tmp / f"round_{r}.json", wasm_path=out_wasm,
+                    )
+                    round_records.append((rst, rwns))
+        else:
+            for r in range(args.rounds):
+                rst, rwns, _ = run_goosew_compile(
+                    goosew_bin, entry_path,
+                    opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                    stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                    cache_dir=None, stats_path=tmp / f"round_{r}.json", wasm_path=out_wasm,
+                )
+                round_records.append((rst, rwns))
+            primary_stats = round_records[0][0]
+
+        timings = aggregate_phase_timings(round_records)
+
+        # 3. Parse Wasm binary for exact per-function code sizes
+        wasm_info = None
+        if not args.check_only and out_wasm.is_file():
+            wasm_info = parse_wasm_function_sizes(out_wasm)
+
+        # 4. Dump IR and run AST / generic / const-expansion / lifetime complexity analysis
+        ir_data = run_goosew_dump_ir(
+            goosew_bin, entry_path,
+            stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+        )
+        ir_analysis = analyze_ir(
+            ir_data, primary_stats, wasm_info,
+            project_root=project_root, stdlib_dir=stdlib_dir,
+            expansion_limit=args.expansion_node_limit, top_n=args.top,
+        )
+        ir_structural = extract_ir_structural_summary(ir_data, project_root=project_root, stdlib_dir=stdlib_dir)
+
+        # Build cache report now that we know checkfree status
+        if args.cache_dir:
+            cf_list = ir_analysis["lifetime_complexity"]["checked_checkfree_functions"]
+            cache_expl = explain_cache_transition(
+                cache_before_snap,
+                cache_after_snap,
+                primary_stats,
+                disk_mismatches_before=cache_disk_mismatches,
+                has_checked_checkfree=len(cf_list) > 0,
+                checkfree_names=[c["name"] for c in cf_list],
+            )
+            cache_report = {
+                "dir": str(Path(args.cache_dir).resolve()),
+                "explain_requested": bool(args.explain_cache),
+                "before": summarize_cache_snapshot(cache_before_snap),
+                "after": summarize_cache_snapshot(cache_after_snap),
+                "explanation": cache_expl,
+            }
+
+        # 5. Optional --check-warm
+        warm_report = None
+        if args.check_warm:
+            warm_report = run_check_warm(
+                goosew_bin, entry_path, deps,
+                opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                stdlib_dir=stdlib_dir,
+            )
+
+        # 6. Optional --compare-edit (or --snapshot-before FILE.goose)
+        edit_report = None
+        if edit_pairs:
+            edit_report = run_compare_edits(
+                goosew_bin, entry_path, deps, edit_pairs,
+                opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                stdlib_dir=stdlib_dir,
+            )
+        elif snapshot_goose is not None:
+            # Stage before=snapshot_goose, then apply after=current entry_path
+            with tempfile.TemporaryDirectory(prefix="goose-profile-snap-") as snap_td:
+                snap_tmp = Path(snap_td)
+                cur_copy = snap_tmp / entry_path.name
+                shutil.copy2(entry_path, cur_copy)
+                # Build scratch copy with snapshot_goose as original and cur_copy as edited
+                # We stage the project, overwrite entry in scratch with snapshot_goose before cold build!
+                proj_tmp = snap_tmp / "base_proj"
+                proj_tmp.mkdir()
+                common_root, staged_entry = _stage_project_copy(entry_path, deps, [], proj_tmp, stdlib_dir)
+                shutil.copy2(snapshot_goose, staged_entry)
+                base_deps = run_goosew_deps(
+                    goosew_bin, staged_entry, snap_tmp / "base_deps.json",
+                    stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                )
+                edit_report = run_compare_edits(
+                    goosew_bin, staged_entry, base_deps, [(staged_entry, cur_copy)],
+                    opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                    stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                    stdlib_dir=stdlib_dir,
+                )
+
+        # 7. Optional --snapshot-before report.json comparison
+        snapshot_report = None
+        if snapshot_json is not None:
+            prev_summary = snapshot_json.get("summary", {})
+            prev_timings = snapshot_json.get("timings", {})
+            prev_struct = snapshot_json.get("ir_structural")
+            ir_diff = diff_ir_structural_summaries(prev_struct, ir_structural) if prev_struct else None
+            reasons = []
+            if ir_diff:
+                if ir_diff["tokens_identical_all_files"]:
+                    reasons.append("No token changes in user source files since snapshot (comment/whitespace-only or unchanged).")
+                if ir_diff["changed_globals"]:
+                    reasons.append(f"Globals changed: {', '.join(ir_diff['changed_globals'][:5])}.")
+                if ir_diff["changed_types"]:
+                    reasons.append(f"Types/structs/enums changed: {', '.join(ir_diff['changed_types'][:5])}.")
+                if ir_diff["signature_changed_functions"]:
+                    reasons.append(f"Function signatures changed: {', '.join(ir_diff['signature_changed_functions'][:5])}.")
+                if ir_diff["body_only_changed_functions"]:
+                    reasons.append(f"Body-only function edits: {', '.join(ir_diff['body_only_changed_functions'][:5])}.")
+            if cache_report:
+                reasons.extend(cache_report["explanation"]["reasons"])
+            prev_total_ms = prev_timings.get("total", {}).get("median_ms", 0.0)
+            cur_total_ms = timings["total"]["median_ms"]
+            snapshot_report = {
+                "snapshot_file": str(Path(args.snapshot_before).resolve()),
+                "total_ms_delta": round(cur_total_ms - prev_total_ms, 3),
+                "totals_delta": {
+                    "nodes": int(primary_stats.get("nodes", 0) or 0) - int(prev_summary.get("nodes", 0) or 0),
+                    "types": int(primary_stats.get("types", 0) or 0) - int(prev_summary.get("types", 0) or 0),
+                    "functions": int(primary_stats.get("functions", 0) or 0) - int(prev_summary.get("functions", 0) or 0),
+                    "module_bytes": int(primary_stats.get("module_bytes", 0) or 0) - int(prev_summary.get("module_bytes", 0) or 0),
+                },
+                "ir_diff": ir_diff,
+                "reasons": reasons,
+            }
+
+        # Clean deps metadata (omit full source text so JSON stays compact)
+        deps_summary = []
+        for d in deps:
+            if d.get("kind") == "build":
+                deps_summary.append({
+                    "kind": "build",
+                    "path": d.get("path", ""),
+                    "exists": bool(d.get("exists", False)),
+                    "complete": bool(d.get("complete", False)),
+                })
+            else:
+                p = d.get("path", "")
+                deps_summary.append({
+                    "kind": "source" if p.endswith(".goose") else "embed_file",
+                    "path": p,
+                    "display_path": _display_path(p, project_root, stdlib_dir),
+                    "is_stdlib": _is_stdlib_path(p, stdlib_dir),
+                    "bytes": len(d.get("text", "").encode("utf-8")),
+                })
+
+        report = {
+            "schema": SCHEMA_VERSION,
+            "meta": {
+                "entry": str(entry_path),
+                "opt": args.opt,
+                "compiler": args.compiler,
+                "check_only": bool(args.check_only),
+                "expansion_limit": args.expansion_node_limit,
+                "top": args.top,
+                "executes_target": False,
+            },
+            "summary": {
+                "implementation": primary_stats.get("implementation", ""),
+                "backend": primary_stats.get("backend", ""),
+                "functions": int(primary_stats.get("functions", 0) or 0),
+                "module_bytes": int(primary_stats.get("module_bytes", 0) or 0),
+                "source_files": int(primary_stats.get("source_files", 0) or 0),
+                "nodes": int(primary_stats.get("nodes", 0) or 0),
+                "types": int(primary_stats.get("types", 0) or 0),
+                "cache_complete": bool(primary_stats.get("cache_complete", False)),
+                "cache_hit": bool(primary_stats.get("cache_hit", False)),
+                "life_cache_hit": bool(primary_stats.get("life_cache_hit", False)),
+                "life_isl_hits": int(primary_stats.get("life_isl_hits", 0) or 0),
+                "life_isl_total": int(primary_stats.get("life_isl_total", 0) or 0),
+            },
+            "timings": timings,
+            "wasm": {
+                "module_bytes": wasm_info["module_bytes"],
+                "code_section_bytes": wasm_info["code_section_bytes"],
+                "imported_functions": wasm_info["imported_functions"],
+                "defined_functions": wasm_info["defined_functions"],
+                "named_defined_functions": wasm_info["named_defined_functions"],
+            } if wasm_info else None,
+            "deps": deps_summary,
+            "ir": ir_analysis,
+            "ir_structural": ir_structural,
+            "cache": cache_report,
+            "warm_check": warm_report,
+            "edit_comparison": edit_report,
+            "snapshot_comparison": snapshot_report,
+        }
+
+        if args.json:
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        else:
+            sys.stdout.write(format_terminal_report(report))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ProfileError as err:
+        sys.stderr.write(f"compile-profile: {err}\n")
+        sys.exit(2)

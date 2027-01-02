@@ -421,6 +421,33 @@ compatible compiler checkout and `WTIME_SRC` at the runtime's `src` directory
 when running `./build.sh --debug`. `GOOSE_OPT` controls the debugger host.
 Debug guests always use checked `-O0`.
 
+## Compile profiler
+
+`bin/goose-tools compile-profile [--opt -O0|-O2] [--cache-dir DIR] [--explain-cache] [--check-warm] [--compare-edit FILE=MODIFIED_FILE | --snapshot-before FILE] [--top N] [--rounds N] [--json] ENTRY.goose`
+profiles `goosew` compile phases, AST/generic/lifetime complexity, and incremental cache behavior.
+It **only compiles** (`goosew --target wasm-direct`, `--check`, and `--dump-ir`) and **never executes**
+the target program, so it is safe on untrusted compilation inputs.
+
+- **Phase timings** (`--rounds N` for median/min/max): parse, typecheck, lifetime, optimize, and backend times
+  in ms and % share, plus node, type, function, source-file, and Wasm module sizes.
+- **Complexity attribution**: top source files by AST nodes/declarations/emitted functions, top functions by AST
+  nodes and decoded Wasm body bytes (`--wasm-names`), generic monomorphization fan-out grouped back to each
+  generic `origin`, `const if` / `const for` expansion pressure relative to `expansion_limit` (100,000), and
+  lifetime-checker signals (`F_CHECKFREE`, reference-parameter and `root struct` density, recursive call-graph
+  SCCs, and `lifetime_ns` share of check time).
+- **Incremental cache & lifetime-island analysis** (`--cache-dir DIR`, `--explain-cache`, `--check-warm`,
+  `--compare-edit FILE=MODIFIED_FILE`, `--snapshot-before FILE`): inspects `m_*.manifest`, `l_*.life`, and
+  `is_*.isl`/`.isld` before and after builds, verifies cold-vs-warm hits, and attributes invalidations to exact
+  changed sources/`.build`/`embed_file` entries, token-identical comment edits, global/type/signature vs body-only
+  changes, `F_CHECKFREE` presence, or build-flag changes.
+
+```sh
+bin/goose-tools compile-profile --rounds 3 --top 10 src/main.goose
+bin/goose-tools compile-profile --check-warm tests/performance/costs.goose
+bin/goose-tools compile-profile --cache-dir build/cache --explain-cache src/main.goose
+bin/goose-tools compile-profile --compare-edit lib.goose=lib_v2.goose --json main.goose
+```
+
 ## Tests
 
 ```sh
@@ -431,6 +458,7 @@ python3 tests/test_lsp.py
 python3 tests/test_lint.py
 python3 tests/test_performance.py
 python3 tests/test_costs.py
+python3 tests/test_compile_profile.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.
