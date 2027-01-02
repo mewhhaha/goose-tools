@@ -197,6 +197,7 @@ F_CONST = 2
 F_EXPORT = 4
 F_EXTERN = 8
 F_RECURSIVE = 16
+F_REFERENCE = 32
 F_GENERIC = 128
 F_REACHABLE = 8192
 F_SIMD = 32768
@@ -465,8 +466,17 @@ def _skip_ws_and_comments_bytes(src: bytes, pos: int) -> int:
             nl = src.find(b"\n", pos + 2)
             pos = n if nl < 0 else nl + 1
         elif src[pos : pos + 2] == b"/*":
-            end = src.find(b"*/", pos + 2)
-            pos = n if end < 0 else end + 2
+            pos += 2
+            depth = 1
+            while pos < n and depth > 0:
+                if src[pos : pos + 2] == b"/*":
+                    depth += 1
+                    pos += 2
+                elif src[pos : pos + 2] == b"*/":
+                    depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
         else:
             break
     return pos
@@ -482,9 +492,13 @@ def _is_ident_cont(b: int) -> bool:
 
 def _read_qualified_ident_bytes(src: bytes, pos: int) -> Optional[Tuple[str, int]]:
     n = len(src)
-    if pos >= n or not _is_ident_start(src[pos]):
-        return None
     p = pos
+    leading_global = False
+    if src[p : p + 2] == b"::":
+        leading_global = True
+        p += 2
+    if p >= n or not _is_ident_start(src[p]):
+        return None
     parts: List[str] = []
     while True:
         start = p
@@ -495,7 +509,104 @@ def _read_qualified_ident_bytes(src: bytes, pos: int) -> Optional[Tuple[str, int
             p += 2
             continue
         break
-    return "::".join(parts), p
+    joined = "::".join(parts)
+    return ("::" + joined if leading_global else joined), p
+
+
+def _skip_cast_type_bytes(src: bytes, pos: int) -> Optional[int]:
+    """Skip a Goose cast target type (e.g. `const u8[:]`) after `as` / `as!`."""
+    n = len(src)
+    p = _skip_ws_and_comments_bytes(src, pos)
+    if p >= n:
+        return None
+    consumed_any = False
+    bracket_depth = 0
+    while p < n:
+        p = _skip_ws_and_comments_bytes(src, p)
+        if p >= n:
+            break
+        b = src[p]
+        if bracket_depth == 0 and b in (ord(","), ord(")")):
+            break
+        if b in (ord("["), ord("("), ord("<")):
+            bracket_depth += 1
+            consumed_any = True
+            p += 1
+        elif b in (ord("]"), ord(")"), ord(">")):
+            if bracket_depth == 0:
+                break
+            bracket_depth -= 1
+            consumed_any = True
+            p += 1
+        elif _is_ident_start(b):
+            while p < n and _is_ident_cont(src[p]):
+                p += 1
+            consumed_any = True
+        elif 48 <= b <= 57:
+            while p < n and (48 <= src[p] <= 57 or src[p] == ord("_")):
+                p += 1
+            consumed_any = True
+        elif b in (ord(":"), ord("&"), ord("?"), ord(".")):
+            consumed_any = True
+            p += 1
+        else:
+            return None
+    if not consumed_any or bracket_depth != 0:
+        return None
+    return p
+
+
+def _parse_embed_arg_expr_bytes(
+    src: bytes,
+    pos: int,
+    const_resolver: Optional[Any],
+    depth: int = 0,
+) -> Optional[Tuple[bytes, int]]:
+    """Parse one embed_file/embed_shader argument: string literal, const ident, parens, or `as T` cast."""
+    if depth > 16:
+        return None
+    n = len(src)
+    p = _skip_ws_and_comments_bytes(src, pos)
+    if p >= n:
+        return None
+    if src[p : p + 1] == b"(":
+        inner = _parse_embed_arg_expr_bytes(src, p + 1, const_resolver, depth + 1)
+        if inner is None:
+            return None
+        val, p = inner
+        p = _skip_ws_and_comments_bytes(src, p)
+        if p >= n or src[p : p + 1] != b")":
+            return None
+        p += 1
+    elif src[p : p + 1] == b'"':
+        lit = _decode_goose_string_literal_bytes(src, p)
+        if lit is None:
+            return None
+        val, p = lit
+    else:
+        ident_res = _read_qualified_ident_bytes(src, p)
+        if ident_res is None or const_resolver is None:
+            return None
+        ident, p = ident_res
+        resolved_val = const_resolver(ident)
+        if resolved_val is None:
+            return None
+        val = resolved_val
+
+    # Allow trailing `as <Type>` / `as! <Type>` cast wrappers (matching source_embed_literal N_CAST).
+    while True:
+        q = _skip_ws_and_comments_bytes(src, p)
+        if src[q : q + 2] == b"as" and (q + 2 >= n or not _is_ident_cont(src[q + 2])):
+            q += 2
+            if q < n and src[q : q + 1] == b"!":
+                q += 1
+            after_ty = _skip_cast_type_bytes(src, q)
+            if after_ty is None:
+                return None
+            p = after_ty
+        else:
+            break
+    return val, p
 
 
 def _parse_embed_call_args_bytes(
@@ -538,21 +649,11 @@ def _parse_embed_call_args_bytes(
             return None
         if source_bytes[p : p + 1] == b")":
             return args if args else None
-        if source_bytes[p : p + 1] == b'"':
-            lit = _decode_goose_string_literal_bytes(source_bytes, p)
-            if lit is None:
-                return None
-            val, p = lit
-            args.append(val)
-        else:
-            ident_res = _read_qualified_ident_bytes(source_bytes, p)
-            if ident_res is None or const_resolver is None:
-                return None
-            ident, p = ident_res
-            resolved_val = const_resolver(ident)
-            if resolved_val is None:
-                return None
-            args.append(resolved_val)
+        arg_res = _parse_embed_arg_expr_bytes(source_bytes, p, const_resolver)
+        if arg_res is None:
+            return None
+        val, p = arg_res
+        args.append(val)
         p = _skip_ws_and_comments_bytes(source_bytes, p)
         if p < len(source_bytes) and source_bytes[p : p + 1] == b",":
             p += 1
@@ -581,6 +682,9 @@ def _declared_shader_stage(declared_path: str) -> str:
     return ""
 
 
+_IR_HEADER_LOC_RE = re.compile(r"^.+?:\d+(?:,\s*(?=(?:origin=|const_for=|inline_calls=))|$)")
+
+
 def normalize_ir_for_diff(ir_text: str) -> List[str]:
     """Return IR lines normalized for semantic diffing (strip only the leading source path:line metadata)."""
     if not ir_text:
@@ -590,8 +694,7 @@ def normalize_ir_for_diff(ir_text: str) -> List[str]:
         head, rest = lines[0].rsplit("  [", 1)
         body = rest[:-1].strip()
         if body and not body.startswith(("origin=", "const_for=", "inline_calls=")):
-            sep = body.find(", ")
-            body = body[sep + 2 :] if sep >= 0 else ""
+            body = _IR_HEADER_LOC_RE.sub("", body, count=1).strip()
         lines[0] = f"{head}  [{body}]" if body else head
     return lines
 
@@ -735,12 +838,15 @@ class IrProgram:
             return "f64" if count == 64 else "f32"
         return None
 
-    def wasm_lowered_slot_options(self, tid: int, depth: int = 0) -> List[Tuple[str, ...]]:
+    def wasm_lowered_slot_options(
+        self, tid: int, *, for_return: bool = False, depth: int = 0
+    ) -> List[Tuple[str, ...]]:
         """Return possible lowered Wasm slot-type tuples for a Goose type ID.
 
         Each slot is one of "i32", "i64", "f32", "f64", or "ptr" (matching i64/i32).
-        Returning a list allows small value-passed structs to match either flattened
-        scalar fields or a single pointer slot.
+        For returns (`for_return=True`), fixed scalar-only structs flatten without a
+        4-field cutoff (matching multi-value Wasm returns); for parameters, small
+        scalar structs may pass flattened or via pointer.
         """
         if tid < 0 or tid >= len(self.types) or depth > 8:
             return [("ptr",)]
@@ -769,7 +875,9 @@ class IrProgram:
             guard = 0
             while 0 <= c < len(self.nodes) and guard < 32:
                 cn = self.nodes[c]
-                opts = self.wasm_lowered_slot_options(int(cn.get("type_id", -1)), depth + 1)
+                opts = self.wasm_lowered_slot_options(
+                    int(cn.get("type_id", -1)), for_return=for_return, depth=depth + 1
+                )
                 slots.extend(opts[0] if opts else ("ptr",))
                 c = int(cn.get("next", -1))
                 guard += 1
@@ -781,19 +889,33 @@ class IrProgram:
             if 0 <= decl < len(self.nodes):
                 f = int(self.nodes[decl].get("first", -1))
                 guard = 0
-                while 0 <= f < len(self.nodes) and guard < 16:
+                while 0 <= f < len(self.nodes) and guard < 64:
                     fn = self.nodes[f]
                     if int(fn.get("kind", -1)) == N_FIELD:
-                        hint = self.wasm_valtype_hint(int(fn.get("type_id", -1)))
+                        ftid = int(fn.get("type_id", -1))
+                        hint = self.wasm_valtype_hint(ftid)
                         if hint and hint != "void":
                             flat.append(hint)
                         else:
-                            all_scalar = False
-                            break
+                            # Flatten nested fixed scalar-only structs recursively for returns.
+                            fopts = self.wasm_lowered_slot_options(
+                                ftid, for_return=for_return, depth=depth + 1
+                            )
+                            if (
+                                for_return
+                                and fopts
+                                and fopts[0]
+                                and all(s in ("i32", "i64", "f32", "f64") for s in fopts[0])
+                            ):
+                                flat.extend(fopts[0])
+                            else:
+                                all_scalar = False
+                                break
                     f = int(fn.get("next", -1))
                     guard += 1
-            if all_scalar and flat and len(flat) <= 4:
-                return [tuple(flat), ("ptr",)]
+            if all_scalar and flat:
+                if for_return or len(flat) <= 4:
+                    return [tuple(flat), ("ptr",)]
             return [("ptr",)]
         return [("ptr",)]
 
@@ -1037,10 +1159,97 @@ class IrProgram:
                 cache[src_norm] = b""
         return cache[src_norm]
 
+    def _resolve_embed_site_bytes(
+        self,
+        txt: str,
+        src_norm: str,
+        line: int,
+        col: int,
+        src_cache: Dict[str, bytes],
+        const_ctx: Dict[str, Any],
+        depth: int = 0,
+    ) -> Optional[Tuple[bytes, str, str, str]]:
+        """Resolve an embed_file/embed_shader call site -> (payload_bytes, display_path, resolved_path, inline_stage)."""
+        if depth > 16:
+            return None
+        source_bytes = self._read_source_bytes(src_norm, src_cache)
+        file_ns: Dict[str, str] = const_ctx["file_ns"]
+        file_aliases: Dict[Tuple[str, str], str] = const_ctx["file_aliases"]
+        by_file: Dict[Tuple[str, str], int] = const_ctx["by_file"]
+        by_ns: Dict[Tuple[str, str], int] = const_ctx["by_ns"]
+        by_global: Dict[str, int] = const_ctx["by_global"]
+        non_goose_sources: List[str] = const_ctx["non_goose_sources"]
+
+        def resolve_const(ident: str) -> Optional[bytes]:
+            rhs_id: Optional[int] = None
+            if ident.startswith("::"):
+                rhs_id = by_global.get(ident[2:])
+            elif "::" in ident:
+                qual, base_id = ident.rsplit("::", 1)
+                resolved_ns = file_aliases.get((src_norm, qual), qual)
+                rhs_id = by_ns.get((resolved_ns, base_id))
+            else:
+                rhs_id = by_file.get((src_norm, ident))
+                if rhs_id is None:
+                    cur_ns = file_ns.get(src_norm, "")
+                    if cur_ns:
+                        rhs_id = by_ns.get((cur_ns, ident))
+                if rhs_id is None:
+                    rhs_id = by_global.get(ident)
+            if rhs_id is None:
+                return None
+            return self._decode_string_node_bytes(rhs_id, src_cache, const_ctx, depth + 1)
+
+        call_args = _parse_embed_call_args_bytes(
+            source_bytes, line, col, txt, const_resolver=resolve_const
+        )
+        if call_args is None:
+            return None
+
+        if txt == "embed_shader" and len(call_args) >= 2:
+            stage = call_args[0].decode("ascii", "ignore")
+            if stage not in _SHADER_STAGES:
+                return None
+            joined = b"\n".join(call_args[1:])
+            return _shader_blob(stage, joined), f"inline:{stage}", "", stage
+
+        if len(call_args) != 1:
+            return None
+
+        rel_arg = call_args[0].decode("utf-8", "replace")
+        resolved = ""
+        if rel_arg and src_norm:
+            cand = (Path(src_norm).parent / rel_arg).resolve()
+            if cand.is_file():
+                resolved = str(cand)
+        if not resolved and rel_arg:
+            for s in non_goose_sources:
+                if s.endswith(rel_arg) or Path(s).name == Path(rel_arg).name:
+                    cand = Path(s).resolve()
+                    if cand.is_file():
+                        resolved = str(cand)
+                        break
+        if not resolved:
+            return None
+        try:
+            raw_bytes = Path(resolved).read_bytes()
+        except OSError:
+            return None
+        if txt == "embed_shader":
+            stage = _declared_shader_stage(rel_arg)
+            if stage not in _SHADER_STAGES:
+                return None
+            return _shader_blob(stage, raw_bytes), rel_arg, resolved, ""
+        return raw_bytes, rel_arg or Path(resolved).name, resolved, ""
+
     def _decode_string_node_bytes(
-        self, nid: int, src_cache: Dict[str, bytes], depth: int = 0
+        self,
+        nid: int,
+        src_cache: Dict[str, bytes],
+        const_ctx: Optional[Dict[str, Any]] = None,
+        depth: int = 0,
     ) -> Optional[bytes]:
-        """Resolve an IR string literal or immutable global constant name to its raw bytes."""
+        """Resolve an IR string literal, embed_file/embed_shader node, or immutable global constant to raw bytes."""
         if nid < 0 or nid >= len(self.nodes) or depth > 32:
             return None
         n = self.nodes[nid]
@@ -1052,6 +1261,14 @@ class IrProgram:
                 return None
             _src, src_norm, line = self.tok_loc(tok_id)
             col = int(tok_obj.get("column", 1))
+            txt = self.tok_text(tok_id)
+            if txt in ("embed_file", "embed_shader"):
+                if const_ctx is None:
+                    return None
+                emb_res = self._resolve_embed_site_bytes(
+                    txt, src_norm, line, col, src_cache, const_ctx, depth + 1
+                )
+                return emb_res[0] if emb_res is not None else None
             raw = self._read_source_bytes(src_norm, src_cache)
             if not raw or line <= 0:
                 return None
@@ -1069,7 +1286,9 @@ class IrProgram:
             res = _decode_goose_string_literal_bytes(raw, q)
             return res[0] if res is not None else None
         if kind == N_CAST:
-            return self._decode_string_node_bytes(int(n.get("left", -1)), src_cache, depth + 1)
+            return self._decode_string_node_bytes(
+                int(n.get("left", -1)), src_cache, const_ctx, depth + 1
+            )
         if kind == N_NAME:
             sym_id = int(n.get("symbol", -1))
             if 0 <= sym_id < len(self.symbols):
@@ -1078,15 +1297,36 @@ class IrProgram:
                 if 0 <= decl_id < len(self.nodes):
                     dn = self.nodes[decl_id]
                     if int(dn.get("kind", -1)) == N_VARIABLE and not (int(dn.get("flags", 0)) & F_VAR):
-                        return self._decode_string_node_bytes(int(dn.get("right", -1)), src_cache, depth + 1)
+                        return self._decode_string_node_bytes(
+                            int(dn.get("right", -1)), src_cache, const_ctx, depth + 1
+                        )
         return None
 
     def _extract_embeds(self) -> None:
-        # Map N_STRING node_id -> enclosing N_VARIABLE name (if bound to a const/let/var)
-        # Also index immutable global string constants for resolving identifier args to embed_file/embed_shader.
+        # 1. Index file namespaces and file-local namespace aliases (`namespace foo;` / `namespace f = foo;`).
+        file_ns: Dict[str, str] = {}
+        file_aliases: Dict[Tuple[str, str], str] = {}
+        for n in self.nodes:
+            if int(n.get("kind", -1)) != N_NAMESPACE:
+                continue
+            tok_id = int(n.get("token", -1))
+            _ns_src, ns_src_norm, _ns_line = self.tok_loc(tok_id)
+            ns_name = self.tok_text(tok_id)
+            if not ns_src_norm or not ns_name:
+                continue
+            if int(n.get("flags", 0)) & F_REFERENCE:
+                target_tok = int(n.get("scope", -1))
+                target_name = self.tok_text(target_tok)
+                if target_name:
+                    file_aliases[(ns_src_norm, ns_name)] = target_name
+            else:
+                file_ns.setdefault(ns_src_norm, ns_name)
+
+        # 2. Map N_STRING node_id -> enclosing N_VARIABLE name and index immutable global constants by namespace.
         var_for_rhs: Dict[int, str] = {}
-        const_var_nodes: Dict[Tuple[str, str], int] = {}
-        const_var_global: Dict[str, int] = {}
+        const_by_file: Dict[Tuple[str, str], int] = {}
+        const_by_ns: Dict[Tuple[str, str], int] = {}
+        const_by_global: Dict[str, int] = {}
         for n in self.nodes:
             if int(n.get("kind", -1)) == N_VARIABLE:
                 rhs = int(n.get("right", -1))
@@ -1103,12 +1343,24 @@ class IrProgram:
                     is_global_const = True
                 if is_global_const and rhs >= 0 and vname:
                     _vs, vs_norm, _vl = self.tok_loc(vtok)
-                    const_var_nodes.setdefault((vs_norm, vname), rhs)
-                    const_var_global.setdefault(vname, rhs)
+                    const_by_file.setdefault((vs_norm, vname), rhs)
+                    decl_ns = file_ns.get(vs_norm, "")
+                    if decl_ns:
+                        const_by_ns.setdefault((decl_ns, vname), rhs)
+                    else:
+                        const_by_global.setdefault(vname, rhs)
 
         seen_sites: Set[Tuple[str, int, int, str]] = set()
         source_bytes_cache: Dict[str, bytes] = {}
         non_goose_sources = [s for s in self.sources if s and not s.endswith(".goose")]
+        const_ctx: Dict[str, Any] = {
+            "file_ns": file_ns,
+            "file_aliases": file_aliases,
+            "by_file": const_by_file,
+            "by_ns": const_by_ns,
+            "by_global": const_by_global,
+            "non_goose_sources": non_goose_sources,
+        }
 
         for n in self.nodes:
             if int(n.get("kind", -1)) != N_STRING:
@@ -1126,90 +1378,25 @@ class IrProgram:
                 continue
             seen_sites.add(key)
 
-            source_bytes = self._read_source_bytes(src_norm, source_bytes_cache)
-
-            def resolve_const(ident: str, _src_norm: str = src_norm) -> Optional[bytes]:
-                base_id = ident.split("::")[-1]
-                rhs_id = const_var_nodes.get((_src_norm, base_id))
-                if rhs_id is None:
-                    rhs_id = const_var_global.get(base_id)
-                if rhs_id is None:
-                    return None
-                return self._decode_string_node_bytes(rhs_id, source_bytes_cache)
-
-            call_args = _parse_embed_call_args_bytes(
-                source_bytes, line, col, txt, const_resolver=resolve_const
+            res = self._resolve_embed_site_bytes(
+                txt, src_norm, line, col, source_bytes_cache, const_ctx
             )
-            if call_args is None:
-                # Reject partial/unresolvable embed invocations rather than attributing truncated data.
+            if res is None:
                 continue
-
-            if txt == "embed_shader" and len(call_args) >= 2:
-                # Inline shader form: embed_shader("vert"|"frag"|"comp", part0, part1, ...)
-                stage = call_args[0].decode("ascii", "ignore")
-                if stage in _SHADER_STAGES:
-                    joined = b"\n".join(call_args[1:])
-                    payload = _shader_blob(stage, joined)
-                    self.embeds.append(
-                        EmbedSpec(
-                            kind="embed_shader",
-                            binding=binding,
-                            path=f"inline:{stage}",
-                            resolved_path="",
-                            source=src,
-                            line=line,
-                            size=len(payload),
-                            data=payload,
-                            inline_stage=stage,
-                        )
-                    )
-                continue
-
-            if len(call_args) != 1:
-                continue
-
-            rel_arg = call_args[0].decode("utf-8", "replace")
-            resolved = ""
-            if rel_arg and src_norm:
-                cand = (Path(src_norm).parent / rel_arg).resolve()
-                if cand.is_file():
-                    resolved = str(cand)
-            if not resolved and rel_arg:
-                for s in non_goose_sources:
-                    if s.endswith(rel_arg) or Path(s).name == Path(rel_arg).name:
-                        cand = Path(s).resolve()
-                        if cand.is_file():
-                            resolved = str(cand)
-                            break
-
-            payload: Optional[bytes] = None
-            if resolved:
-                try:
-                    raw_bytes = Path(resolved).read_bytes()
-                    if txt == "embed_shader":
-                        # Derive stage from the declared path argument (not symlink target).
-                        stage = _declared_shader_stage(rel_arg)
-                        if stage in _SHADER_STAGES:
-                            payload = _shader_blob(stage, raw_bytes)
-                        else:
-                            payload = None
-                    else:
-                        payload = raw_bytes
-                except OSError:
-                    payload = None
-            if payload is not None:
-                self.embeds.append(
-                    EmbedSpec(
-                        kind=txt,
-                        binding=binding,
-                        path=rel_arg or (Path(resolved).name if resolved else "<embedded>"),
-                        resolved_path=resolved,
-                        source=src,
-                        line=line,
-                        size=len(payload),
-                        data=payload,
-                    )
+            payload, disp_path, resolved, inline_stage = res
+            self.embeds.append(
+                EmbedSpec(
+                    kind=txt,
+                    binding=binding,
+                    path=disp_path,
+                    resolved_path=resolved,
+                    source=src,
+                    line=line,
+                    size=len(payload),
+                    data=payload,
+                    inline_stage=inline_stage,
                 )
+            )
 
         # Also include any non-.goose sources in ir["sources"] not yet matched
         matched_resolved = {_norm_path(e.resolved_path) for e in self.embeds if e.resolved_path}
@@ -1915,7 +2102,7 @@ def _score_ir_wasm_match(ir_fn: IrFunction, ir: IrProgram, wfn: wd.WasmFunction)
     # Expand each parameter into its possible lowered Wasm slot sequences (capped combinatorially).
     param_combos: List[Tuple[str, ...]] = [()]
     for tid in ir_fn.param_type_ids:
-        opts = ir.wasm_lowered_slot_options(tid)
+        opts = ir.wasm_lowered_slot_options(tid, for_return=False)
         next_combos: List[Tuple[str, ...]] = []
         for prefix in param_combos:
             for opt in opts:
@@ -1926,18 +2113,24 @@ def _score_ir_wasm_match(ir_fn: IrFunction, ir: IrProgram, wfn: wd.WasmFunction)
                 break
         param_combos = next_combos
 
-    ret_opts = ir.wasm_lowered_slot_options(ir_fn.return_type_id) if ir_fn.return_type_id >= 0 else [()]
+    ret_opts = (
+        ir.wasm_lowered_slot_options(ir_fn.return_type_id, for_return=True)
+        if ir_fn.return_type_id >= 0
+        else [()]
+    )
 
     best = -10**9
     for p_slots in param_combos:
+        p_direct = _score_slot_sequence(p_slots, wfn.params)
         for r_slots in ret_opts:
-            # Direct lowering
-            sc = _score_slot_sequence(p_slots, wfn.params) + _score_slot_sequence(r_slots, wfn.results)
+            # Weight parameter matching higher than return-slot estimates so multi-value
+            # aggregate returns never swap overloads with distinct parameter types.
+            sc = p_direct * 2 + _score_slot_sequence(r_slots, wfn.results)
             if sc > best:
                 best = sc
             # Hidden sret leading pointer param (aggregate return lowered via out-pointer)
             if r_slots and not wfn.results:
-                sc_sret = _score_slot_sequence(("ptr",) + p_slots, wfn.params) + 12
+                sc_sret = _score_slot_sequence(("ptr",) + p_slots, wfn.params) * 2 + 12
                 if sc_sret > best:
                     best = sc_sret
     return best

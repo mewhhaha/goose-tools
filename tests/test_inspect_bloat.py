@@ -1036,11 +1036,161 @@ class InspectAndBloatCLITest(unittest.TestCase):
             "; fn unrolled() -> i64  [const_for=1 (4 iters, 25 nodes), inline_calls=4]",
         )
         self.assertNotEqual(norm_a, norm_b)
-        # Source-only header strips bracketed section cleanly.
+        # Source-only header strips bracketed section cleanly (including filenames with commas).
         self.assertEqual(
-            az.normalize_ir_for_diff("; fn f() -> void  [a/b.goose:5]\n")[0],
+            az.normalize_ir_for_diff("; fn f() -> void  [a, b/test, copy.goose:5]\n")[0],
             "; fn f() -> void",
         )
+        self.assertEqual(
+            az.normalize_ir_for_diff(
+                "; fn unrolled() -> i64  [dir/test, copy.goose:18, const_for=1 (4 iters, 22 nodes), inline_calls=4]\n"
+            )[0],
+            "; fn unrolled() -> i64  [const_for=1 (4 iters, 22 nodes), inline_calls=4]",
+        )
+
+    def test_large_struct_return_overloads_and_shared_dep_diff(self):
+        # 1. Aggregate returns with >4 scalar fields (Big: 6 i32s) vs small struct (Point: 2 i32s)
+        #    must not swap ov(i32) -> Big and ov(i64) -> Point.
+        prog = self.dir / "agg_overloads.goose"
+        prog.write_text(
+            "import os;\n"
+            "struct Big { a: i32, b: i32, c: i32, d: i32, e: i32, f: i32 }\n"
+            "struct Point { x: i32, y: i32 }\n"
+            "fn ov(x: i32) -> Big {\n"
+            "    var s = x;\n"
+            "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"a\"); } }\n"
+            "    return Big { a: s, b: s + 1, c: s + 2, d: s + 3, e: s + 4, f: s + 5 };\n"
+            "}\n"
+            "fn ov(x: i64) -> Point {\n"
+            "    var s = x;\n"
+            "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"b\"); } }\n"
+            "    return Point { x: s as i32, y: (s + 1) as i32 };\n"
+            "}\n"
+            "fn main() {\n"
+            "    let v: i64 = arg_count() + 5;\n"
+            "    let p = ov(v);\n"
+            "    let b = ov(v as i32);\n"
+            "    if (p.x + p.y + b.a + b.f) == 0 { write_stdout(\"z\"); }\n"
+            "    flush_stdout();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        code, jout, err = run_tool("inspect", "--ir", "--fn", "ov", "--json", str(prog))
+        self.assertEqual((code, err), (0, ""), jout)
+        ovs = [f for f in json.loads(jout)["functions"] if f["name"] == "ov"]
+        self.assertEqual(len(ovs), 2)
+        by_param = {f["wasm_params"][0]: f for f in ovs}
+        self.assertEqual(by_param["i32"]["line"], 4)
+        self.assertIn("fn ov(x: i32) -> Big", by_param["i32"]["ir"])
+        self.assertEqual(by_param["i64"]["line"], 9)
+        self.assertIn("fn ov(x: i64) -> Point", by_param["i64"]["ir"])
+
+        # 2. Entry files at different depths sharing the same canonical dependency pair by canonical path.
+        with tempfile.TemporaryDirectory(prefix="goose-shared-dep-") as dtmp:
+            root = Path(dtmp)
+            (root / "pkg").mkdir()
+            (root / "pkg/pkg.goose").write_text(
+                "import os;\n"
+                "fn shared_fn(x: i64) -> i64 {\n"
+                "    var s = x;\n"
+                "    for i in 0..x { s += i ^ (s >> 1); if s == 9999 { write_stdout(\"s\"); } }\n"
+                "    return s;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "entry1.goose").write_text(
+                'import os;\n'
+                'import pkg from "./pkg";\n'
+                'fn main() {\n'
+                '    let v = shared_fn(arg_count() + 4);\n'
+                '    if v == 0 { write_stdout("z"); }\n'
+                '    flush_stdout();\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "sub").mkdir()
+            (root / "sub/entry2.goose").write_text(
+                'import os;\n'
+                'import pkg from "../pkg";\n'
+                'fn main() {\n'
+                '    let v = shared_fn(arg_count() + 4);\n'
+                '    if v == 0 { write_stdout("z"); }\n'
+                '    flush_stdout();\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            code2, j2, err2 = run_tool(
+                "inspect",
+                "--diff",
+                str(root / "sub/entry2.goose"),
+                "--fn",
+                "shared_fn",
+                "--ir",
+                "--wasm",
+                "--asm",
+                "--json",
+                str(root / "entry1.goose"),
+            )
+            self.assertEqual((code2, err2), (0, ""), j2)
+            rows = json.loads(j2)["functions"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "unchanged")
+
+    def test_embed_shader_namespaces_casts_embed_file_const_and_nested_comments(self):
+        # Covers: #2 namespaced constants & aliases, #3 casts/parens in embed args,
+        # #4 embed_file-backed constant in embed_shader, #7 nested block comments.
+        with tempfile.TemporaryDirectory(prefix="goose-ns-embed-") as ntmp:
+            ndir = Path(ntmp)
+            common_bytes = b"#version 300 es\n// common header from embed_file\n"
+            (ndir / "common.glsl").write_bytes(common_bytes)
+            (ndir / "ns_a.goose").write_text(
+                'namespace ns_a;\n'
+                'const BODY: const u8[:] = "void main() { /* namespace A */ }";\n',
+                encoding="utf-8",
+            )
+            (ndir / "ns_b.goose").write_text(
+                'namespace ns_b;\n'
+                'const BODY: const u8[:] = "void main() { /* namespace B is longer */ }";\n',
+                encoding="utf-8",
+            )
+            prog = ndir / "main.goose"
+            prog.write_text(
+                'import os;\n'
+                'import ns_a;\n'
+                'import ns_b;\n'
+                'namespace nb = ns_b;\n'
+                'const COMMON: const u8[:] = embed_file("common.glsl");\n'
+                'const SA: const u8[:] = embed_shader("frag", "#version 300 es", ns_a::BODY);\n'
+                'const SB: const u8[:] = embed_shader("frag", "#version 300 es", nb::BODY);\n'
+                'const SC: const u8[:] = embed_shader("comp" as const u8[:], ("// cast-ok" as const u8[:]));\n'
+                'const SE: const u8[:] = embed_shader("frag", COMMON, "void main() { /* ef */ }");\n'
+                'const SN: const u8[:] = embed_shader(/* a /* b */ c */ "comp", /* d /* e */ f */ "// nested-ok");\n'
+                'fn main() {\n'
+                '    write_stdout(SA);\n'
+                '    write_stdout(SB);\n'
+                '    write_stdout(SC);\n'
+                '    write_stdout(SE);\n'
+                '    write_stdout(SN);\n'
+                '    flush_stdout();\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            code, jout, err = run_tool("bloat", "--group-by", "section", "--wasm-only", "--json", str(prog))
+            self.assertEqual((code, err), (0, ""), jout)
+            data = json.loads(jout)
+            shaders = {d["binding"]: d for d in data["sections"]["data_segments"] if d["kind"] == "embed_shader"}
+            self.assertEqual(set(shaders.keys()), {"SA", "SB", "SC", "SE", "SN"})
+            self.assertEqual(shaders["SA"]["bytes"], 10 + len(b"#version 300 es\nvoid main() { /* namespace A */ }"))
+            self.assertEqual(
+                shaders["SB"]["bytes"],
+                10 + len(b"#version 300 es\nvoid main() { /* namespace B is longer */ }"),
+            )
+            self.assertEqual(shaders["SC"]["bytes"], 10 + len(b"// cast-ok"))
+            self.assertEqual(
+                shaders["SE"]["bytes"],
+                10 + len(common_bytes) + 1 + len(b"void main() { /* ef */ }"),
+            )
+            self.assertEqual(shaders["SN"]["bytes"], 10 + len(b"// nested-ok"))
 
 
 if __name__ == "__main__":

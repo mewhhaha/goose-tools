@@ -353,18 +353,37 @@ def _render_single_text(
 # ---------------------------------------------------------------------------
 
 
-def _diff_source_key(rec: az.FunctionRecord, entry_norm: str) -> str:
-    """Stable source identity across two checkouts (user imports normalized relative to entry dir)."""
+def _canonical_user_source(rec: az.FunctionRecord, entry_norm: str) -> Optional[str]:
+    if rec.file_category == "user" and rec.source and rec.source != "prelude":
+        try:
+            rec_norm = str(Path(rec.source).resolve())
+            if rec_norm != entry_norm:
+                return rec_norm
+        except OSError:
+            pass
+    return None
+
+
+def _diff_source_key(
+    rec: az.FunctionRecord, entry_norm: str, shared_canon: set
+) -> Tuple[str, str]:
+    """Return (pairing_key, short_display_label) for a function's source file.
+
+    Shared canonical user dependencies (imported from different depths by before/after)
+    pair by canonical path first; separate checkouts fall back to entry-relative path.
+    """
     if rec.file_category == "user" and rec.source and rec.source != "prelude":
         try:
             rec_norm = str(Path(rec.source).resolve())
             if rec_norm == entry_norm:
-                return "<entry>"
-            rel = os.path.relpath(rec_norm, str(Path(entry_norm).parent))
-            return Path(rel).as_posix()
+                return "<entry>", "<entry>"
+            if rec_norm in shared_canon:
+                return rec_norm, rec.display_source or Path(rec_norm).name
+            rel = Path(os.path.relpath(rec_norm, str(Path(entry_norm).parent))).as_posix()
+            return rel, rel
         except (OSError, ValueError):
             pass
-    return rec.display_source
+    return rec.display_source, rec.display_source
 
 
 def _diff_sig_key(rec: az.FunctionRecord) -> str:
@@ -395,20 +414,29 @@ def _pair_functions(
     except OSError:
         a_entry_norm = after.entry
 
+    b_canon = {p for r in b_list if (p := _canonical_user_source(r, b_entry_norm)) is not None}
+    a_canon = {p for r in a_list if (p := _canonical_user_source(r, a_entry_norm)) is not None}
+    shared_canon = b_canon & a_canon
+
     # Group by (display_name, file_category, source_key) preserving encounter order.
     b_groups: Dict[Tuple[str, str, str], List[az.FunctionRecord]] = {}
     a_groups: Dict[Tuple[str, str, str], List[az.FunctionRecord]] = {}
+    group_source_label: Dict[Tuple[str, str, str], str] = {}
     group_order: List[Tuple[str, str, str]] = []
     seen_groups = set()
     for rec in b_list:
-        gk = (rec.display_name, rec.file_category, _diff_source_key(rec, b_entry_norm))
+        skey, slbl = _diff_source_key(rec, b_entry_norm, shared_canon)
+        gk = (rec.display_name, rec.file_category, skey)
         b_groups.setdefault(gk, []).append(rec)
+        group_source_label.setdefault(gk, slbl)
         if gk not in seen_groups:
             seen_groups.add(gk)
             group_order.append(gk)
     for rec in a_list:
-        gk = (rec.display_name, rec.file_category, _diff_source_key(rec, a_entry_norm))
+        skey, slbl = _diff_source_key(rec, a_entry_norm, shared_canon)
+        gk = (rec.display_name, rec.file_category, skey)
         a_groups.setdefault(gk, []).append(rec)
+        group_source_label.setdefault(gk, slbl)
         if gk not in seen_groups:
             seen_groups.add(gk)
             group_order.append(gk)
@@ -477,7 +505,7 @@ def _pair_functions(
             if sig:
                 lbl = f"{lbl}{sig}"
         if len(name_sources.get(rep.display_name, set())) > 1:
-            lbl = f"{lbl} [{gk[2]}]"
+            lbl = f"{lbl} [{group_source_label.get(gk, gk[2])}]"
         elif name_total.get(rep.display_name, 0) > 1 and not in_group_multi:
             sig = _diff_sig_key(rep)
             if sig:
