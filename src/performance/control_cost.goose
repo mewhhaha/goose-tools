@@ -1,7 +1,8 @@
-// Opt-in advice for scalar division cost inside loops, per-iteration defer
-// unwind bookkeeping, and large coroutine locals kept live across yields.
+// Opt-in advice for scalar division cost inside loops, multi-exit defer
+// duplication inside loops, and large coroutine locals kept live across yields.
 import performance.flow;
 import performance.bounds_layout;
+import performance.scratch_stdlib;
 
 fn perf_is_pow2(v: i64) -> bool {
     return v >= 2 && (v & (v - 1)) == 0;
@@ -34,12 +35,27 @@ fn perf_is_nonneg_for_counter(
     return false;
 }
 
+// A single-fallthrough defer inside a loop lowers identically to placing its
+// body at the end of the block. Only flag defer inside a loop when later
+// statements in its block introduce early exits (continue/break/return) that
+// duplicate cleanup across multiple exit paths.
+fn perf_defer_has_multi_exit(p: const Program&, defer_id: i64) -> bool {
+    var stmt = p.nodes[defer_id].next;
+    while stmt >= 0 {
+        if perf_has_early_loop_exit(p, stmt, 0) { return true; }
+        stmt = p.nodes[stmt].next;
+    }
+    return false;
+}
+
 recursive fn perf_walk_control_cost(
     p: Program&,
     c: Checker&,
     scopes: const Scopes&,
+    owner: i64,
     node_id: i64,
     loops: i64[>..]&,
+    cond_in_loop: bool,
     seen_tok: bool[>..]&,
     rows: LintRow[>..]&,
     depth: i64
@@ -50,33 +66,134 @@ recursive fn perf_walk_control_cost(
     if n.kind == N_VARIABLE && (n.flags & F_CONST) != 0 { return; }
 
     if n.kind == N_BLOCK {
+        var guarded = cond_in_loop;
         var at = n.first;
         while at >= 0 {
             let cur = perf_statement(p, at);
-            perf_walk_control_cost(p, c, scopes, cur, loops, seen_tok, rows, depth + 1);
+            let st: const Node& = p.nodes[cur];
+            // Rule: loop-defer-unwind (only when subsequent exits duplicate cleanup)
+            if loops.len > 0 &&
+                st.kind == N_DEFER &&
+                (st.flags & F_SYNTHETIC) == 0 &&
+                st.token >= 0 &&
+                !seen_tok[st.token] &&
+                !p.sources[p.tokens[st.token].source].library &&
+                perf_defer_has_multi_exit(p, cur) {
+                let loop_id = loops[loops.len - 1];
+                if p.nodes[loop_id].token >= 0 {
+                    seen_tok[st.token] = true;
+                    perf_note(
+                        p,
+                        rows,
+                        st.token,
+                        "loop-defer-unwind",
+                        "Declaring defer inside a multi-exit loop body duplicates cleanup across continue, break, return, and fallthrough paths. Hoist cleanup outside the loop or reset explicitly at iteration start."
+                    );
+                    rows[rows.len - 1].evidence = PerfEvidence {
+                        token: p.nodes[loop_id].token,
+                        fact: "defer inside multi-exit loop duplicates cleanup on every exit path"
+                    };
+                }
+            }
+            perf_walk_control_cost(
+                p,
+                c,
+                scopes,
+                owner,
+                cur,
+                loops,
+                guarded,
+                seen_tok,
+                rows,
+                depth + 1
+            );
+            if loops.len > 0 &&
+                st.kind == N_IF &&
+                st.left >= 0 &&
+                st.third < 0 &&
+                st.right >= 0 &&
+                (p.nodes[st.right].flags & F_DIVERGES) != 0 {
+                guarded = true;
+            }
             if perf_stops(p, c, at) { break; }
             at = p.nodes[at].next;
         }
         if n.right >= 0 {
-            perf_walk_control_cost(p, c, scopes, n.right, loops, seen_tok, rows, depth + 1);
+            perf_walk_control_cost(
+                p,
+                c,
+                scopes,
+                owner,
+                n.right,
+                loops,
+                guarded,
+                seen_tok,
+                rows,
+                depth + 1
+            );
         }
         return;
     }
 
     if n.kind == N_IF {
-        perf_walk_control_cost(p, c, scopes, n.left, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.left,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         let truth = perf_truth(p, c, n.left);
+        let arm_cond = cond_in_loop || loops.len > 0 && truth < 0;
         if truth != 0 && n.right >= 0 {
-            perf_walk_control_cost(p, c, scopes, n.right, loops, seen_tok, rows, depth + 1);
+            perf_walk_control_cost(
+                p,
+                c,
+                scopes,
+                owner,
+                n.right,
+                loops,
+                arm_cond,
+                seen_tok,
+                rows,
+                depth + 1
+            );
         }
         if truth != 1 && n.third >= 0 {
-            perf_walk_control_cost(p, c, scopes, n.third, loops, seen_tok, rows, depth + 1);
+            perf_walk_control_cost(
+                p,
+                c,
+                scopes,
+                owner,
+                n.third,
+                loops,
+                arm_cond,
+                seen_tok,
+                rows,
+                depth + 1
+            );
         }
         return;
     }
 
     if n.kind == N_FOR || n.kind == N_WHILE || n.kind == N_LOOP {
-        perf_walk_control_cost(p, c, scopes, n.left, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.left,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         var visits = 2;
         if n.kind == N_FOR {
             visits = perf_trips(p, c, n.left);
@@ -85,47 +202,57 @@ recursive fn perf_walk_control_cost(
         if visits == 0 || n.right < 0 { return; }
         let repeat = visits > 1 && (p.nodes[n.right].flags & F_DIVERGES) == 0;
         if repeat { loops.push(node_id); }
-        perf_walk_control_cost(p, c, scopes, n.right, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.right,
+            loops,
+            false,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         if repeat { loops.pop(); }
         return;
     }
 
     if n.kind == N_MATCH {
-        perf_walk_control_cost(p, c, scopes, n.left, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.left,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         if perf_constant(p, c, n.left).valid { return; }
+        let arm_cond = cond_in_loop || loops.len > 0;
         var a = n.first;
         while a >= 0 {
             let arm: const Node& = p.nodes[a];
             if arm.kind == N_ARM && arm.third < 0 {
-                perf_walk_control_cost(p, c, scopes, arm.right, loops, seen_tok, rows, depth + 1);
+                perf_walk_control_cost(
+                    p,
+                    c,
+                    scopes,
+                    owner,
+                    arm.right,
+                    loops,
+                    arm_cond,
+                    seen_tok,
+                    rows,
+                    depth + 1
+                );
             }
             a = arm.next;
         }
         return;
-    }
-
-    // Rule: loop-defer-unwind
-    if loops.len > 0 &&
-        n.kind == N_DEFER &&
-        (n.flags & F_SYNTHETIC) == 0 &&
-        n.token >= 0 &&
-        !seen_tok[n.token] &&
-        !p.sources[p.tokens[n.token].source].library {
-        let loop_id = loops[loops.len - 1];
-        if p.nodes[loop_id].token >= 0 {
-            seen_tok[n.token] = true;
-            perf_note(
-                p,
-                rows,
-                n.token,
-                "loop-defer-unwind",
-                "Declaring defer inside a loop body adds per-iteration cleanup and unwind bookkeeping. Move cleanup outside the loop or run it explicitly before loop exits."
-            );
-            rows[rows.len - 1].evidence = PerfEvidence {
-                token: p.nodes[loop_id].token,
-                fact: "defer declared inside loop body adds per-iteration unwind work"
-            };
-        }
     }
 
     // Rules: signed-pow2-div and loop-invariant-div
@@ -175,64 +302,191 @@ recursive fn perf_walk_control_cost(
             } else if loop_tok >= 0 &&
                 !(rhs_const.valid && (rhs_const.value == 1 || perf_is_pow2(rhs_const.value))) &&
                 !(rhs_const.valid && lhs_const.valid) {
-                let rhs_inv = perf_loop_invariant_scalar(p, scopes, loop_id, n.right);
-                let lhs_inv = perf_loop_invariant_scalar(p, scopes, loop_id, n.left);
-                if rhs_inv && (!rhs_const.valid || lhs_inv) {
-                    seen_tok[n.token] = true;
-                    perf_note(
-                        p,
-                        rows,
-                        n.token,
-                        "loop-invariant-div",
-                        if lhs_inv {
-                            "Both operands of this integer division or remainder are loop-invariant. Hoist the calculation before the loop to avoid repeating it."
-                        } else {
-                            "This loop repeats integer division or remainder by a runtime loop-invariant divisor. Hoist invariant work, precompute a scaled step, or replace with an incremental counter where possible."
-                        }
-                    );
-                    rows[rows.len - 1].evidence = PerfEvidence {
-                        token: loop_tok,
-                        fact: "integer division or remainder with loop-invariant divisor inside loop"
-                    };
+                let rhs_nonzero = rhs_const.valid && rhs_const.value != 0;
+                // Do not suggest hoisting a potentially trapping division out of
+                // an inner guard (`if divisor != 0`, `if divisor == 0 { continue; }`).
+                if rhs_nonzero || !cond_in_loop {
+                    let rhs_inv = perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.right);
+                    let lhs_inv = perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.left);
+                    if rhs_inv && (!rhs_const.valid || lhs_inv) {
+                        seen_tok[n.token] = true;
+                        perf_note(
+                            p,
+                            rows,
+                            n.token,
+                            "loop-invariant-div",
+                            if lhs_inv {
+                                "Both operands of this integer division or remainder are loop-invariant. Hoist the calculation under a non-empty loop guard, preserving zero-trip and divide-by-zero behavior."
+                            } else {
+                                "This loop repeats integer division or remainder by a runtime loop-invariant divisor. Hoist invariant work behind a non-empty loop guard or replace with an incremental counter where possible."
+                            }
+                        );
+                        rows[rows.len - 1].evidence = PerfEvidence {
+                            token: loop_tok,
+                            fact: "integer division or remainder with loop-invariant divisor inside loop"
+                        };
+                    }
                 }
             }
         }
     }
 
     if n.kind == N_BINARY && (n.integer == T_ANDAND || n.integer == T_OROR) {
-        perf_walk_control_cost(p, c, scopes, n.left, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.left,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         let truth = perf_truth(p, c, n.left);
         if n.integer == T_ANDAND && truth == 0 || n.integer == T_OROR && truth == 1 {
             return;
         }
-        perf_walk_control_cost(p, c, scopes, n.right, loops, seen_tok, rows, depth + 1);
+        let rhs_cond = cond_in_loop || loops.len > 0 && truth < 0;
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.right,
+            loops,
+            rhs_cond,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         return;
     }
 
     if n.left >= 0 {
-        perf_walk_control_cost(p, c, scopes, n.left, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.left,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
     }
     if n.right >= 0 {
-        perf_walk_control_cost(p, c, scopes, n.right, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.right,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
     }
     if n.third >= 0 {
-        perf_walk_control_cost(p, c, scopes, n.third, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            n.third,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
     }
     var child = n.first;
     while child >= 0 {
-        perf_walk_control_cost(p, c, scopes, child, loops, seen_tok, rows, depth + 1);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            owner,
+            child,
+            loops,
+            cond_in_loop,
+            seen_tok,
+            rows,
+            depth + 1
+        );
         child = p.nodes[child].next;
     }
 }
 
+fn perf_coro_yield_inst(p: const Program&, frame_sym: i64) -> i64 {
+    if frame_sym < 0 || frame_sym >= p.symbols.len { return -1; }
+    var tid: i64 = p.symbols[frame_sym].type_id;
+    while tid >= 0 && tid < p.types.len && p.types[tid].kind == TY_REF {
+        tid = p.types[tid].element;
+    }
+    if tid < 0 || tid >= p.types.len { return -1; }
+    return p.types[tid].coro_inst;
+}
+
 // Rule: coro-yield-live-frame
-// Use the checker's own p.coro.kept table, which records every local
-// assigned before a yield and read after it.
-fn perf_coro_live_frames(p: const Program&, rows: LintRow[>..]&) {
-    if p.coro.kept.len == 0 { return; }
+// Filter p.coro.kept records by coroutine instances actually reached from live
+// walked code (excluding coroutines only constructed behind constant-false guards).
+fn perf_coro_live_frames(
+    p: const Program&,
+    walked: const bool[:],
+    rows: LintRow[>..]&
+) {
+    if p.coro.kept.len == 0 || p.coro.insts.len == 0 { return; }
+    var live_inst: bool[>..] = [];
+    live_inst.resize(p.coro.insts.len, false);
+    if p.entry < 0 {
+        for i in live_inst.len { live_inst[i] = true; }
+    } else {
+        for &n, id in p.nodes {
+            if !walked[id] || n.type_id < 0 { continue; }
+            var tid: i64 = n.type_id;
+            while tid >= 0 && tid < p.types.len && p.types[tid].kind == TY_REF {
+                tid = p.types[tid].element;
+            }
+            if tid >= 0 && tid < p.types.len {
+                let inst = p.types[tid].coro_inst;
+                if inst >= 0 && inst < live_inst.len {
+                    live_inst[inst] = true;
+                }
+            }
+        }
+        // Propagate to nested coroutines called directly from live coroutines.
+        var changed = true;
+        var rounds = 0;
+        while changed && rounds < 32 {
+            changed = false;
+            rounds++;
+            for &y in p.coro.yields {
+                let parent_inst = perf_coro_yield_inst(p, y.frame_sym);
+                if parent_inst >= 0 &&
+                    parent_inst < live_inst.len &&
+                    live_inst[parent_inst] &&
+                    y.for_call_inst >= 0 &&
+                    y.for_call_inst < live_inst.len &&
+                    !live_inst[y.for_call_inst] {
+                    live_inst[y.for_call_inst] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
     var seen_var: bool[>..] = [];
     seen_var.resize(p.tokens.len, false);
     for &y in p.coro.yields {
+        let inst = perf_coro_yield_inst(p, y.frame_sym);
+        if inst < 0 || inst >= live_inst.len || !live_inst[inst] { continue; }
         let start = y.kept_start;
         let end = start + y.kept_len;
         if start < 0 || end > p.coro.kept.len { continue; }
@@ -289,7 +543,7 @@ fn perf_control_costs(
     walked: const bool[:],
     rows: LintRow[>..]&
 ) {
-    perf_coro_live_frames(p, rows);
+    perf_coro_live_frames(p, walked, rows);
     var seen_tok: bool[>..] = [];
     seen_tok.resize(p.tokens.len, false);
     var loops: i64[>..] = [];
@@ -305,6 +559,17 @@ fn perf_control_costs(
         let origin = node_origin(p, id);
         if origin >= 0 && p.nodes[origin].third >= 0 { continue; }
         loops.clear();
-        perf_walk_control_cost(p, c, scopes, n.right, loops, seen_tok, rows, 0);
+        perf_walk_control_cost(
+            p,
+            c,
+            scopes,
+            id,
+            n.right,
+            loops,
+            false,
+            seen_tok,
+            rows,
+            0
+        );
     }
 }

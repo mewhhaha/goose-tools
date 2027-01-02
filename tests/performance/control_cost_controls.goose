@@ -1,3 +1,9 @@
+var g_denom: i64 = 3;
+
+fn bump_denom() {
+    g_denom += 1;
+}
+
 coro fn gen_before_yield(n: i64) yield i64 {
     var scratch: u8[128] = [0; 128];
     scratch[0] = n as! u8;
@@ -19,10 +25,19 @@ coro fn gen_small(n: i64) yield i64 {
     yield kept;
 }
 
+// Constructed only inside a constant-false branch: unreachable.
+coro fn dead_gen(n: i64) yield i64 {
+    var scratch: u8[128] = [0; 128];
+    scratch[0] = n as! u8;
+    yield 1;
+    yield scratch[0];
+}
+
 fn clean_scalar_and_defer(
     xs: const i64[:],
     us: const u64[:],
     denom: i64,
+    maybe_zero: i64,
     n: i64
 ) -> i64 {
     var total = 0;
@@ -31,6 +46,35 @@ fn clean_scalar_and_defer(
     }
     let once = n / denom;
     total += once;
+    // Single-exit defer inside a loop lowers identically without duplication.
+    for i in n {
+        defer {
+            total += 1;
+        }
+        total += i;
+    }
+    // Guarded divisions must not be hoisted past zero-divisor checks.
+    for x in xs {
+        if maybe_zero != 0 {
+            total += 12 / maybe_zero;
+        }
+    }
+    for x in xs {
+        if maybe_zero == 0 { continue; }
+        total += x / maybe_zero;
+    }
+    // Aliased mutable divisor is not loop-invariant.
+    var aliased = denom;
+    let alias_ref .= aliased;
+    for x in xs {
+        alias_ref += 1;
+        total += x / aliased;
+    }
+    // Global divisor mutated by helper call is not loop-invariant.
+    for x in xs {
+        bump_denom();
+        total += x / g_denom;
+    }
     for i in n {
         total += i / 8;
         total += xs[0] / (i + 1);
@@ -46,6 +90,9 @@ fn clean_scalar_and_defer(
         utotal += u / 8;
     }
     if false {
+        var gd = dead_gen { n: 9, .. };
+        let d1, _ = gd.resume();
+        total += d1;
         for x in xs {
             total += x / denom;
             total += x / 8;
@@ -55,6 +102,7 @@ fn clean_scalar_and_defer(
         defer {
             total += 1;
         }
+        if i == 0 { continue; }
         total += xs[0] / denom;
     }
     return total + (utotal as! i64);
@@ -72,5 +120,5 @@ fn main() {
     var g3 = gen_small { n: 7, .. };
     let c1, _ = g3.resume();
     let c2, _ = g3.resume();
-    print(clean_scalar_and_defer(xs, us, 3, 4), a1 + a2 + b1 + b2 + c1 + c2);
+    print(clean_scalar_and_defer(xs, us, 3, 0, 4), a1 + a2 + b1 + b2 + c1 + c2);
 }

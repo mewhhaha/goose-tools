@@ -40,6 +40,11 @@ fn checkfree_candidate(a: u32 in table, raw: i64) -> i64 {
     return table[a] + table[raw];
 }
 
+fn checkfree_unrelated_guard(a: u32 in table, raw: i64) -> i64 {
+    if table.len == 0 { return 0; }
+    return table[a] + table[raw];
+}
+
 fn checkfree_call_blocker(a: u32 in table, raw: i64) -> i64 {
     return table[a] + helper_load(table, raw);
 }
@@ -62,6 +67,7 @@ fn main() {
         indirect_reads(data, order, edges),
         dynamic_slice_loop("abcdefgh", 3, 2),
         checkfree_candidate(idx, 2),
+        checkfree_unrelated_guard(idx, 2),
         checkfree_call_blocker(idx, 0),
         checkfree_slice_blocker(idx, 0, 2)
     );

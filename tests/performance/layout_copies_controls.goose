@@ -8,36 +8,35 @@ struct SmallRecord {
     tag: u8,
 }
 
-struct Compact {
-    b: i64,
-    d: i64,
+// Goose packs fields without explicit `pad`: reordering does not shrink size.
+struct PackedNoPad {
     a: u8,
-    c: u8,
-}
-
-struct ExplicitPad {
-    a: u8,
-    pad 7,
     b: i64,
     c: u8,
-    pad 7,
     d: i64,
 }
 
-struct AutoPad {
-    a: u8,
-    pad,
+// Already grouped by descending alignment with optimal trailing pad (16 bytes).
+struct OptimalTailPad {
     b: i64,
+    a: u8,
     c: u8,
-    pad,
-    d: i64,
+    pad 6,
+}
+
+// Non-alignment fixed wire-format spacer is not an alignment padding hole.
+struct WireSpacer {
+    a: u8,
+    pad 3,
+    b: u8,
 }
 
 struct ExportedLayout {
     a: u8,
+    pad 7,
     b: i64,
     c: u8,
-    d: i64,
+    pad 7,
 }
 
 struct StandaloneVar {
@@ -63,16 +62,16 @@ fn read_small(rec: SmallRecord) -> i64 {
 }
 
 export fn abi_read(v: ExportedLayout) -> i64 {
-    return v.a + v.b + v.c + v.d;
+    return v.a + v.b + v.c;
 }
 
 fn main() {
     let rec = BigRecord { id: 7, payload: [3; 64] };
     let sm = SmallRecord { id: 1, tag: 2 };
-    let c = Compact { b: 2, d: 4, a: 1, c: 3 };
-    let ep = ExplicitPad { a: 1, b: 2, c: 3, d: 4 };
-    let ap = AutoPad { a: 1, b: 2, c: 3, d: 4 };
-    let ex = ExportedLayout { a: 1, b: 2, c: 3, d: 4 };
+    let pn = PackedNoPad { a: 1, b: 2, c: 3, d: 4 };
+    let ot = OptimalTailPad { b: 2, a: 1, c: 3 };
+    let ws = WireSpacer { a: 1, b: 2 };
+    let ex = ExportedLayout { a: 1, b: 2, c: 3 };
     let sv = StandaloneVar { id: 5, name: [65, 66] };
     let moved = forward_big(rec);
     print(
@@ -80,6 +79,6 @@ fn main() {
         mutate_big(rec),
         moved.id,
         read_small(sm),
-        c.b + ep.b + ap.b + abi_read(ex) + sv.id
+        pn.b + ot.b + ws.a + abi_read(ex) + sv.id
     );
 }

@@ -1949,9 +1949,10 @@ class Performance(unittest.TestCase):
     def test_new_advice_categories(self):
         cases = [
             ("bounds_checkfree",
-             ["unproven-loop-index"] * 4 + ["checkfree-blocker"] * 3),
+             ["unproven-loop-index"] * 4 + ["checkfree-blocker"] * 4),
             ("layout_copies",
-             ["struct-padding-hole", "variable-layout-field", "variable-layout-field",
+             ["struct-padding-hole", "struct-padding-hole",
+              "variable-layout-field", "variable-layout-field",
               "large-value-param"]),
             ("scratch_stdlib",
              ["loop-scratch-buffer", "loop-regex-compile", "loop-json-parse",
@@ -1970,15 +1971,40 @@ class Performance(unittest.TestCase):
                 self.assertTrue(all(r["severity"] == "advice" and "fix" not in r for r in rows))
                 controls = COSTS.with_name(stem + "_controls.goose")
                 self.assertEqual(self.rows(controls, 0, "--advice"), [])
-        # Direct checkfree fn with an unproven index also reports checkfree-blocker.
+        # Direct checkfree fn with an unproven index (even after an unrelated length check).
         self.entry.write_text(
-            "checkfree fn bad(a: const i64[:], i: i64) -> i64 { return a[i]; }\n"
+            "checkfree fn bad(a: const i64[:], i: i64) -> i64 {\n"
+            "    if a.len == 0 { return 0; }\n"
+            "    return a[i];\n"
+            "}\n"
             "fn main() { let a: i64[2] = [1, 2]; print(bad(a, 0)); }\n"
         )
         row, = self.rows(self.entry, 0, "--advice")
         self.assertEqual(row["rule"], "checkfree-blocker")
         self.assertEqual(row["severity"], "advice")
         self.assertNotIn("fix", row)
+        # Modified stdlib module with the same filename must not inherit stdlib contracts.
+        stdlib_dir = self.entry.parent / "custom_stdlib"
+        stdlib_dir.mkdir(exist_ok=True)
+        regex_lib = ROOT / "build/stdlib/regex.goose"
+        for f in (ROOT / "build/stdlib").glob("*.goose"):
+            dst = stdlib_dir / f.name
+            if f.name == "regex.goose":
+                dst.write_bytes(b"// custom regex\n" + regex_lib.read_bytes())
+            else:
+                dst.write_bytes(f.read_bytes())
+        self.entry.write_text(
+            'import regex;\n'
+            'fn main() {\n'
+            '    var hits = 0;\n'
+            '    for i in 4 {\n'
+            '        let re = regex::compile("[0-9]+");\n'
+            '        if regex::matches(re, "a1") { hits += i; }\n'
+            '    }\n'
+            '    print(hits);\n'
+            '}\n'
+        )
+        self.assertEqual(self.rows(self.entry, 0, "--advice", "--stdlib", stdlib_dir), [])
 
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:

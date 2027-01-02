@@ -39,7 +39,8 @@ fn perf_align_up(value: i64, align: i64) -> i64 {
     return (value + align - 1) / align * align;
 }
 
-// Natural scalar/pointer alignment of a fixed-size field type.
+// Match check_layout_fields's natural alignment rule (checker.goose:2661-2664),
+// extended recursively for fixed arrays and nested fixed structs.
 recursive fn perf_field_align(
     p: const Program&,
     type_id: i64,
@@ -143,7 +144,7 @@ fn perf_push_all_children(p: const Program&, id: i64, stack: i64[>..]&) {
     }
 }
 
-// Conservative scan: true if sym can be modified inside root_id.
+// Conservative scan: true if sym can be modified directly inside root_id.
 fn perf_mutated_in(p: const Program&, root_id: i64, sym: i64) -> bool {
     if root_id < 0 || sym < 0 { return false; }
     var stack: i64[>..] = [root_id];
@@ -213,9 +214,143 @@ fn perf_mutated_in(p: const Program&, root_id: i64, sym: i64) -> bool {
     return steps >= 4096;
 }
 
+// True if sym is a mutable global, a non-const ref/slice, or has any mutable
+// reference/slice alias created in owner (e.g. `let a .= sym;` or `&sym`).
+fn perf_sym_exposed_in_fn(p: const Program&, owner: i64, sym: i64) -> bool {
+    if sym < 0 || sym >= p.symbols.len { return true; }
+    let s: const Symbol& = p.symbols[sym];
+    if (s.flags & (S_GLOBAL | S_MUTABLE)) == (S_GLOBAL | S_MUTABLE) { return true; }
+    if s.type_id >= 0 {
+        let st: const Type& = p.types[s.type_id];
+        if (st.kind == TY_REF || st.kind == TY_SLICE) && (st.flags & TF_CONST) == 0 {
+            return true;
+        }
+    }
+    if owner < 0 || p.nodes[owner].right < 0 { return false; }
+    var stack: i64[>..] = [p.nodes[owner].right];
+    var steps = 0;
+    while stack.len > 0 && steps < 4096 {
+        steps++;
+        let id = stack.pop();
+        if id < 0 { continue; }
+        let n: const Node& = p.nodes[id];
+        if n.kind == N_FUNCTION || n.kind == N_FUNCTION_VALUE {
+            var cap = node_captures(p, id);
+            while cap >= 0 {
+                if p.nodes[cap].symbol == sym { return true; }
+                cap = p.nodes[cap].next;
+            }
+            continue;
+        }
+        if n.kind == N_VARIABLE && n.right >= 0 {
+            let is_mut_ref = n.type_id >= 0 &&
+                (p.types[n.type_id].kind == TY_REF || p.types[n.type_id].kind == TY_SLICE) &&
+                (p.types[n.type_id].flags & TF_CONST) == 0;
+            if (is_mut_ref || (n.flags & F_REFERENCE) != 0) &&
+                perf_root_symbol(p, n.right) == sym { return true; }
+        } else if n.kind == N_ASSIGN && n.integer == T_DOTASSIGN {
+            if perf_root_symbol(p, n.right) == sym { return true; }
+        } else if n.kind == N_UNARY && n.integer == T_BITAND {
+            let is_mut_ref = n.type_id < 0 ||
+                p.types[n.type_id].kind == TY_REF &&
+                (p.types[n.type_id].flags & TF_CONST) == 0;
+            if is_mut_ref && perf_root_symbol(p, n.left) == sym { return true; }
+        }
+        perf_push_all_children(p, id, stack);
+    }
+    return steps >= 4096;
+}
+
+// Conservative check: true if root_id performs any write through a reference/slice
+// or any call that may have side effects (mutations / global writes).
+fn perf_has_indirect_write(
+    p: const Program&,
+    scopes: const Scopes&,
+    root_id: i64
+) -> bool {
+    if root_id < 0 { return false; }
+    var stack: i64[>..] = [root_id];
+    var steps = 0;
+    while stack.len > 0 && steps < 4096 {
+        steps++;
+        let id = stack.pop();
+        if id < 0 { continue; }
+        let n: const Node& = p.nodes[id];
+        if n.kind == N_FUNCTION || n.kind == N_FUNCTION_VALUE { continue; }
+        if n.kind == N_ASSIGN && n.left >= 0 {
+            let root = perf_root_symbol(p, n.left);
+            if root >= 0 {
+                let s: const Symbol& = p.symbols[root];
+                if (s.flags & S_GLOBAL) != 0 { return true; }
+                if s.type_id >= 0 {
+                    let rt: const Type& = p.types[s.type_id];
+                    if rt.kind == TY_REF || rt.kind == TY_SLICE { return true; }
+                }
+            } else {
+                return true;
+            }
+        } else if n.kind == N_MULTI_ASSIGN {
+            return true;
+        } else if n.kind == N_UNARY && (n.integer == T_INC || n.integer == T_DEC) {
+            let root = perf_root_symbol(p, n.left);
+            if root >= 0 {
+                let s: const Symbol& = p.symbols[root];
+                if (s.flags & S_GLOBAL) != 0 { return true; }
+                if s.type_id >= 0 && p.types[s.type_id].kind == TY_REF { return true; }
+            } else {
+                return true;
+            }
+        } else if n.kind == N_CALL {
+            if n.symbol < 0 { return true; }
+            let callee: const Symbol& = p.symbols[n.symbol];
+            if (callee.flags & S_BUILTIN) != 0 {
+                let bi = callee.index;
+                if bi != 21 &&
+                    bi != 22 &&
+                    bi != 36 &&
+                    bi != 37 &&
+                    bi != 0 &&
+                    bi != 1 {
+                    return true;
+                }
+            } else if (callee.flags & S_FUNCTION) != 0 && callee.node >= 0 {
+                if callee.node >= scopes.effects.len || scopes.effects[callee.node] {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        perf_push_all_children(p, id, stack);
+    }
+    return steps >= 4096;
+}
+
+fn perf_sym_invariant_in_loop(
+    p: const Program&,
+    scopes: const Scopes&,
+    owner: i64,
+    loop_id: i64,
+    sym: i64
+) -> bool {
+    if sym < 0 || sym >= p.symbols.len { return false; }
+    if perf_is_declared_inside(p, scopes, loop_id, sym) { return false; }
+    let ln: const Node& = p.nodes[loop_id];
+    if perf_mutated_in(p, ln.right, sym) { return false; }
+    if ln.kind == N_WHILE && perf_mutated_in(p, ln.left, sym) { return false; }
+    if perf_sym_exposed_in_fn(p, owner, sym) {
+        if perf_has_indirect_write(p, scopes, ln.right) { return false; }
+        if ln.kind == N_WHILE && perf_has_indirect_write(p, scopes, ln.left) {
+            return false;
+        }
+    }
+    return true;
+}
+
 recursive fn perf_loop_invariant_scalar(
     p: const Program&,
     scopes: const Scopes&,
+    owner: i64,
     loop_id: i64,
     expr_id: i64,
     depth: i64 = 0
@@ -225,35 +360,33 @@ recursive fn perf_loop_invariant_scalar(
     if (n.flags & F_DISPATCH) != 0 { return false; }
     if (n.flags & F_SYNTHETIC) != 0 {
         if n.kind == N_UNARY && n.integer == T_MUL {
-            return perf_loop_invariant_scalar(p, scopes, loop_id, n.left, depth + 1);
+            return perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.left, depth + 1);
         }
         return false;
     }
     if n.kind == N_INTEGER || n.kind == N_BOOL || n.kind == N_FLOAT { return true; }
     if n.kind == N_NAME {
-        if n.symbol < 0 { return false; }
-        if perf_is_declared_inside(p, scopes, loop_id, n.symbol) { return false; }
-        return !perf_mutated_in(p, p.nodes[loop_id].right, n.symbol);
+        return perf_sym_invariant_in_loop(p, scopes, owner, loop_id, n.symbol);
     }
     if n.kind == N_MEMBER {
-        return perf_loop_invariant_scalar(p, scopes, loop_id, n.left, depth + 1);
+        return perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.left, depth + 1);
     }
     if n.kind == N_CALL && perf_builtin(p, expr_id, 21) {
-        return perf_loop_invariant_scalar(p, scopes, loop_id, n.first, depth + 1);
+        return perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.first, depth + 1);
     }
     if n.kind == N_UNARY &&
         (n.integer == T_MINUS ||
             n.integer == T_BITNOT ||
             n.integer == T_NOT ||
             n.integer == T_MUL) {
-        return perf_loop_invariant_scalar(p, scopes, loop_id, n.left, depth + 1);
+        return perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.left, depth + 1);
     }
     if n.kind == N_CAST {
-        return perf_loop_invariant_scalar(p, scopes, loop_id, n.left, depth + 1);
+        return perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.left, depth + 1);
     }
     if n.kind == N_BINARY {
-        return perf_loop_invariant_scalar(p, scopes, loop_id, n.left, depth + 1) &&
-            perf_loop_invariant_scalar(p, scopes, loop_id, n.right, depth + 1);
+        return perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.left, depth + 1) &&
+            perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.right, depth + 1);
     }
     return false;
 }
@@ -261,6 +394,7 @@ recursive fn perf_loop_invariant_scalar(
 recursive fn perf_loop_invariant_slice(
     p: const Program&,
     scopes: const Scopes&,
+    owner: i64,
     loop_id: i64,
     expr_id: i64,
     depth: i64 = 0
@@ -270,25 +404,29 @@ recursive fn perf_loop_invariant_slice(
     if (n.flags & F_DISPATCH) != 0 { return false; }
     if (n.flags & F_SYNTHETIC) != 0 {
         if n.kind == N_UNARY && (n.integer == T_MUL || n.integer == T_BITAND) {
-            return perf_loop_invariant_slice(p, scopes, loop_id, n.left, depth + 1);
+            return perf_loop_invariant_slice(p, scopes, owner, loop_id, n.left, depth + 1);
         }
         return false;
     }
     if n.kind == N_STRING { return true; }
     if n.kind == N_NAME {
-        if n.symbol < 0 { return false; }
-        if perf_is_declared_inside(p, scopes, loop_id, n.symbol) { return false; }
-        return !perf_mutated_in(p, p.nodes[loop_id].right, n.symbol);
+        return perf_sym_invariant_in_loop(p, scopes, owner, loop_id, n.symbol);
     }
     if n.kind == N_MEMBER {
-        return perf_loop_invariant_slice(p, scopes, loop_id, n.left, depth + 1);
+        return perf_loop_invariant_slice(p, scopes, owner, loop_id, n.left, depth + 1);
     }
     if n.kind == N_SLICE {
-        if !perf_loop_invariant_slice(p, scopes, loop_id, n.left, depth + 1) { return false; }
+        if !perf_loop_invariant_slice(p, scopes, owner, loop_id, n.left, depth + 1) {
+            return false;
+        }
         if n.right >= 0 &&
-            !perf_loop_invariant_scalar(p, scopes, loop_id, n.right, depth + 1) { return false; }
+            !perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.right, depth + 1) {
+            return false;
+        }
         if n.third >= 0 &&
-            !perf_loop_invariant_scalar(p, scopes, loop_id, n.third, depth + 1) { return false; }
+            !perf_loop_invariant_scalar(p, scopes, owner, loop_id, n.third, depth + 1) {
+            return false;
+        }
         return true;
     }
     return false;
@@ -454,40 +592,83 @@ fn perf_struct_layout_checks(
         }
 
         // Rule: struct-padding-hole
-        if sc != 0 || abi_types[tid] || seen_pad[dn.token] { continue; }
+        // Goose structs are packed: padding only enters layout through explicit
+        // `pad` / `pad N` fields (F_PAD). Only flag structs where alignment
+        // padding actually increases p.types[tid].size and reordering fields by
+        // descending natural alignment strictly reduces the real Goose size.
+        if sc != 0 || abi_types[tid] || seen_pad[dn.token] || t.size <= 0 { continue; }
         var aligns: i64[>..] = [];
         var sizes: i64[>..] = [];
-        var has_pad = false;
         var invalid = false;
         var max_align = 1;
-        var declared_off = 0;
-        var first_hole = -1;
+        var pad_bytes = 0;
+        var non_pad_sum = 0;
+        var first_pad = -1;
+        var last_is_pad = false;
         var fld = dn.first;
         while fld >= 0 {
             let fn_node: const Node& = p.nodes[fld];
             if (fn_node.flags & F_PAD) != 0 {
-                has_pad = true;
-                break;
+                let pb = node_layout_aux(p, fld, fn_node.aux);
+                if pb > 0 {
+                    pad_bytes += pb;
+                    if first_pad < 0 { first_pad = fld; }
+                }
+                last_is_pad = true;
+            } else {
+                if fn_node.type_id < 0 || p.types[fn_node.type_id].size <= 0 {
+                    invalid = true;
+                    break;
+                }
+                let fa = perf_field_align(p, fn_node.type_id);
+                let fs = p.types[fn_node.type_id].size;
+                if fa > max_align { max_align = fa; }
+                non_pad_sum += fs;
+                aligns.push(fa);
+                sizes.push(fs);
+                last_is_pad = false;
             }
-            if fn_node.type_id < 0 || p.types[fn_node.type_id].size <= 0 {
-                invalid = true;
-                break;
-            }
-            let fa = perf_field_align(p, fn_node.type_id);
-            let fs = p.types[fn_node.type_id].size;
-            if fa > max_align { max_align = fa; }
-            let aligned = perf_align_up(declared_off, fa);
-            if aligned > declared_off && first_hole < 0 {
-                first_hole = fld;
-            }
-            declared_off = aligned + fs;
-            aligns.push(fa);
-            sizes.push(fs);
             fld = fn_node.next;
         }
-        if has_pad || invalid || aligns.len < 2 || first_hole < 0 { continue; }
-        let declared_total = perf_align_up(declared_off, max_align);
-        // Sort descending by natural alignment (insertion sort preserves order on ties).
+        if invalid ||
+            pad_bytes <= 0 ||
+            t.size <= non_pad_sum ||
+            aligns.len < 2 ||
+            first_pad < 0 {
+            continue;
+        }
+        // Verify every positive pad field is alignment padding (auto `pad` or exact
+        // alignment gap to the following field / trailing max_align), skipping
+        // opaque fixed wire-format spacers.
+        var all_align_pad = true;
+        var off = 0;
+        fld = dn.first;
+        while fld >= 0 {
+            let fn_node: const Node& = p.nodes[fld];
+            if (fn_node.flags & F_PAD) != 0 {
+                let pb = node_layout_aux(p, fld, fn_node.aux);
+                if pb > 0 && (fn_node.flags & F_DEFAULT) == 0 {
+                    var nxt = fn_node.next;
+                    while nxt >= 0 && (p.nodes[nxt].flags & F_PAD) != 0 {
+                        nxt = p.nodes[nxt].next;
+                    }
+                    let target_align = if nxt >= 0 {
+                        perf_field_align(p, p.nodes[nxt].type_id)
+                    } else { max_align };
+                    let expected = perf_align_up(off, target_align) - off;
+                    if pb != expected {
+                        all_align_pad = false;
+                        break;
+                    }
+                }
+                off += pb;
+            } else {
+                off += p.types[fn_node.type_id].size;
+            }
+            fld = fn_node.next;
+        }
+        if !all_align_pad { continue; }
+        // Sort non-pad fields descending by natural alignment.
         for i in 1..aligns.len {
             let ka = aligns[i];
             let ks = sizes[i];
@@ -504,19 +685,21 @@ fn perf_struct_layout_checks(
         for i in aligns.len {
             sorted_off = perf_align_up(sorted_off, aligns[i]) + sizes[i];
         }
-        let sorted_total = perf_align_up(sorted_off, max_align);
-        if sorted_total < declared_total && p.nodes[first_hole].token >= 0 {
+        let sorted_total = if last_is_pad {
+            perf_align_up(sorted_off, max_align)
+        } else { sorted_off };
+        if sorted_total < t.size && p.nodes[first_pad].token >= 0 {
             seen_pad[dn.token] = true;
             perf_note(
                 p,
                 rows,
                 dn.token,
                 "struct-padding-hole",
-                "Field order leaves avoidable alignment holes and misaligned offsets. Ordering fields by descending natural alignment removes interior padding and reduces aligned size."
+                "Explicit alignment padding inflates this struct's packed size. Grouping fields by descending natural alignment reduces padding bytes and shrinks the struct's real size."
             );
             rows[rows.len - 1].evidence = PerfEvidence {
-                token: p.nodes[first_hole].token,
-                fact: "field introduces alignment gap; descending alignment order shrinks aligned layout"
+                token: p.nodes[first_pad].token,
+                fact: "alignment padding can be reduced by grouping fields by descending alignment"
             };
         }
     }
@@ -664,6 +847,11 @@ struct PerfLoopFrame {
     hi_const: i64 = -1,
 }
 
+struct PerfGuard {
+    cond: i64,
+    negated: bool = false,
+}
+
 fn perf_fn_uses_typed_index(p: const Program&, owner: i64) -> bool {
     let f: const Node& = p.nodes[owner];
     var param = f.first;
@@ -677,24 +865,271 @@ fn perf_fn_uses_typed_index(p: const Program&, owner: i64) -> bool {
     return false;
 }
 
-// Check if condition mentions seq.len (directly or inside &&/||/!).
-recursive fn perf_cond_guards_seq(
-    p: const Program&,
+// True if sequence place `seq` might change length in `owner`.
+fn perf_seq_len_changes_in_fn(p: const Program&, owner: i64, seq: i64) -> bool {
+    let root = perf_root_symbol(p, seq);
+    if root < 0 { return true; }
+    let s: const Symbol& = p.symbols[root];
+    if s.type_id >= 0 {
+        let st: const Type& = p.types[s.type_id];
+        if st.kind == TY_SLICE && (s.flags & S_MUTABLE) == 0 { return false; }
+        if st.kind == TY_ARRAY && st.array_kind == A_FIXED { return false; }
+        if st.kind == TY_REF && (st.flags & TF_CONST) != 0 { return false; }
+    }
+    if owner < 0 || p.nodes[owner].right < 0 { return true; }
+    return perf_mutated_in(p, p.nodes[owner].right, root);
+}
+
+// Resolve `seq.len`, `seq.len - k`, or an immutable `let n = seq.len` / `let n = seq.len - k`
+// when `seq`'s length is stable across `owner`.
+recursive fn perf_resolve_len_expr(
+    p: Program&,
+    c: Checker&,
+    owner: i64,
+    expr_id: i64,
+    depth: i64 = 0
+) -> bool, i64, i64 {
+    if expr_id < 0 || depth > 4 { return false, -1, 0; }
+    let n: const Node& = p.nodes[expr_id];
+    if perf_builtin(p, expr_id, 21) {
+        return true, n.first, 0;
+    }
+    if n.kind == N_BINARY && n.integer == T_MINUS {
+        let ok, seq, sub = perf_resolve_len_expr(p, c, owner, n.left, depth + 1);
+        if ok {
+            let k = perf_constant(p, c, n.right);
+            if k.valid && k.value >= 0 { return true, seq, sub + k.value; }
+        }
+    }
+    if n.kind == N_NAME && n.symbol >= 0 {
+        let s: const Symbol& = p.symbols[n.symbol];
+        if (s.flags & (S_MUTABLE | S_PARAMETER | S_GLOBAL)) == 0 &&
+            s.node >= 0 &&
+            p.nodes[s.node].kind == N_VARIABLE &&
+            p.nodes[s.node].first < 0 &&
+            p.nodes[s.node].right >= 0 &&
+            (p.nodes[s.node].flags & (F_VAR | F_REFERENCE | F_REUSABLE)) == 0 {
+            let ok, seq, sub = perf_resolve_len_expr(p, c, owner, p.nodes[s.node].right, depth + 1);
+            if ok && !perf_seq_len_changes_in_fn(p, owner, seq) {
+                return true, seq, sub;
+            }
+        }
+    }
+    return false, -1, 0;
+}
+
+// Check if two index expressions refer to the same base plus constant offset:
+// returns (true, a_off - b_off) when a == base + a_off and b == base + b_off.
+fn perf_same_expr_diff(
+    p: Program&,
+    c: Checker&,
+    a: i64,
+    b: i64
+) -> bool, i64 {
+    if a < 0 || b < 0 { return false, 0; }
+    if perf_equal_value(p, a, b) { return true, 0; }
+    var a_base = a;
+    var a_off = 0;
+    let na: const Node& = p.nodes[a];
+    if na.kind == N_BINARY && (na.integer == T_PLUS || na.integer == T_MINUS) {
+        let rc = perf_constant(p, c, na.right);
+        if rc.valid {
+            a_base = na.left;
+            a_off = if na.integer == T_PLUS { rc.value } else { -rc.value };
+        } else if na.integer == T_PLUS {
+            let lc = perf_constant(p, c, na.left);
+            if lc.valid {
+                a_base = na.right;
+                a_off = lc.value;
+            }
+        }
+    }
+    var b_base = b;
+    var b_off = 0;
+    let nb: const Node& = p.nodes[b];
+    if nb.kind == N_BINARY && (nb.integer == T_PLUS || nb.integer == T_MINUS) {
+        let rc = perf_constant(p, c, nb.right);
+        if rc.valid {
+            b_base = nb.left;
+            b_off = if nb.integer == T_PLUS { rc.value } else { -rc.value };
+        } else if nb.integer == T_PLUS {
+            let lc = perf_constant(p, c, nb.left);
+            if lc.valid {
+                b_base = nb.right;
+                b_off = lc.value;
+            }
+        }
+    }
+    if perf_equal_value(p, a_base, b_base) {
+        return true, a_off - b_off;
+    }
+    return false, 0;
+}
+
+fn perf_flip_cmp(op: i64) -> i64 {
+    if op == T_LT { return T_GTEQ; }
+    if op == T_LTEQ { return T_GT; }
+    if op == T_GT { return T_LTEQ; }
+    if op == T_GTEQ { return T_LT; }
+    if op == T_EQ { return T_NEQ; }
+    if op == T_NEQ { return T_EQ; }
+    return -1;
+}
+
+fn perf_swap_cmp(op: i64) -> i64 {
+    if op == T_LT { return T_GT; }
+    if op == T_LTEQ { return T_GTEQ; }
+    if op == T_GT { return T_LT; }
+    if op == T_GTEQ { return T_LTEQ; }
+    return op;
+}
+
+// Polarity-aware test: does guard prove `expr >= 0`?
+recursive fn perf_guard_proves_nonneg(
+    p: Program&,
+    c: Checker&,
     cond: i64,
-    seq: i64,
+    negated: bool,
+    expr: i64,
     depth: i64 = 0
 ) -> bool {
     if cond < 0 || depth > 12 { return false; }
     let n: const Node& = p.nodes[cond];
-    if n.kind == N_CALL && perf_builtin(p, cond, 21) {
-        return perf_same_place(p, n.first, seq);
-    }
-    if n.kind == N_UNARY {
-        return perf_cond_guards_seq(p, n.left, seq, depth + 1);
+    if n.kind == N_UNARY && n.integer == T_NOT {
+        return perf_guard_proves_nonneg(p, c, n.left, !negated, expr, depth + 1);
     }
     if n.kind == N_BINARY {
-        return perf_cond_guards_seq(p, n.left, seq, depth + 1) ||
-            perf_cond_guards_seq(p, n.right, seq, depth + 1);
+        if !negated && n.integer == T_ANDAND || negated && n.integer == T_OROR {
+            return perf_guard_proves_nonneg(p, c, n.left, negated, expr, depth + 1) ||
+                perf_guard_proves_nonneg(p, c, n.right, negated, expr, depth + 1);
+        }
+        var op = n.integer;
+        if negated { op = perf_flip_cmp(op); }
+        if op != T_LT && op != T_LTEQ && op != T_GT && op != T_GTEQ { return false; }
+        // Check `lhs op rhs` and swapped `rhs swap(op) lhs`.
+        for side in 0..2 {
+            let lhs = if side == 0 { n.left } else { n.right };
+            let rhs = if side == 0 { n.right } else { n.left };
+            let cur_op = if side == 0 { op } else { perf_swap_cmp(op) };
+            let kc = perf_constant(p, c, rhs);
+            if !kc.valid { continue; }
+            let same, diff = perf_same_expr_diff(p, c, expr, lhs);
+            if !same { continue; }
+            // expr == lhs + diff. Need lhs >= -diff.
+            if cur_op == T_GTEQ && kc.value + diff >= 0 { return true; }
+            if cur_op == T_GT && kc.value + 1 + diff >= 0 { return true; }
+        }
+    }
+    return false;
+}
+
+// Polarity-aware test: does guard prove `expr < seq.len` (strict=true)
+// or `expr <= seq.len` (strict=false)?
+recursive fn perf_guard_proves_upper(
+    p: Program&,
+    c: Checker&,
+    owner: i64,
+    cond: i64,
+    negated: bool,
+    seq: i64,
+    expr: i64,
+    strict: bool,
+    depth: i64 = 0
+) -> bool {
+    if cond < 0 || depth > 12 { return false; }
+    let n: const Node& = p.nodes[cond];
+    if n.kind == N_UNARY && n.integer == T_NOT {
+        return perf_guard_proves_upper(
+            p,
+            c,
+            owner,
+            n.left,
+            !negated,
+            seq,
+            expr,
+            strict,
+            depth + 1
+        );
+    }
+    if n.kind == N_BINARY {
+        if !negated && n.integer == T_ANDAND || negated && n.integer == T_OROR {
+            return perf_guard_proves_upper(
+                p,
+                c,
+                owner,
+                n.left,
+                negated,
+                seq,
+                expr,
+                strict,
+                depth + 1
+            ) ||
+                perf_guard_proves_upper(
+                    p,
+                    c,
+                    owner,
+                    n.right,
+                    negated,
+                    seq,
+                    expr,
+                    strict,
+                    depth + 1
+                );
+        }
+        var op = n.integer;
+        if negated { op = perf_flip_cmp(op); }
+        if op != T_LT && op != T_LTEQ && op != T_GT && op != T_GTEQ { return false; }
+        for side in 0..2 {
+            let lhs = if side == 0 { n.left } else { n.right };
+            let rhs = if side == 0 { n.right } else { n.left };
+            let cur_op = if side == 0 { op } else { perf_swap_cmp(op) };
+            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, rhs);
+            if !is_len || !perf_same_place(p, lseq, seq) { continue; }
+            let same, diff = perf_same_expr_diff(p, c, expr, lhs);
+            if !same { continue; }
+            // Guard states: lhs (< or <=) seq.len - lsub, and expr == lhs + diff.
+            // Thus expr <= seq.len - lsub + diff - (1 if cur_op == T_LT else 0).
+            let slack = lsub - diff + (if cur_op == T_LT { 1 } else { 0 });
+            if (cur_op == T_LT || cur_op == T_LTEQ) &&
+                slack >= (if strict { 1 } else { 0 }) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Polarity-aware test: does guard prove `lo <= hi`?
+recursive fn perf_guard_proves_le(
+    p: Program&,
+    c: Checker&,
+    cond: i64,
+    negated: bool,
+    lo: i64,
+    hi: i64,
+    depth: i64 = 0
+) -> bool {
+    if cond < 0 || depth > 12 { return false; }
+    let n: const Node& = p.nodes[cond];
+    if n.kind == N_UNARY && n.integer == T_NOT {
+        return perf_guard_proves_le(p, c, n.left, !negated, lo, hi, depth + 1);
+    }
+    if n.kind == N_BINARY {
+        if !negated && n.integer == T_ANDAND || negated && n.integer == T_OROR {
+            return perf_guard_proves_le(p, c, n.left, negated, lo, hi, depth + 1) ||
+                perf_guard_proves_le(p, c, n.right, negated, lo, hi, depth + 1);
+        }
+        var op = n.integer;
+        if negated { op = perf_flip_cmp(op); }
+        if op == T_LT || op == T_LTEQ {
+            if perf_equal_value(p, n.left, lo) && perf_equal_value(p, n.right, hi) {
+                return true;
+            }
+        } else if op == T_GT || op == T_GTEQ {
+            if perf_equal_value(p, n.left, hi) && perf_equal_value(p, n.right, lo) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -702,6 +1137,7 @@ recursive fn perf_cond_guards_seq(
 fn perf_parse_loop_frame(
     p: Program&,
     c: Checker&,
+    owner: i64,
     loop_id: i64
 ) -> PerfLoopFrame {
     var frame = PerfLoopFrame { loop_id: loop_id };
@@ -721,18 +1157,10 @@ fn perf_parse_loop_frame(
             if lo.valid && lo.value >= 0 { frame.lo_const = lo.value; }
         }
         if seq.right >= 0 {
-            let hi = p.nodes[seq.right];
-            if perf_builtin(p, seq.right, 21) {
-                frame.hi_len_seq = hi.first;
-                frame.hi_len_sub = if (seq.flags & F_INCLUSIVE) != 0 { -1 } else { 0 };
-            } else if hi.kind == N_BINARY &&
-                hi.integer == T_MINUS &&
-                perf_builtin(p, hi.left, 21) {
-                let k = perf_constant(p, c, hi.right);
-                if k.valid && k.value >= 0 {
-                    frame.hi_len_seq = p.nodes[hi.left].first;
-                    frame.hi_len_sub = k.value - (if (seq.flags & F_INCLUSIVE) != 0 { 1 } else { 0 });
-                }
+            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, seq.right);
+            if is_len {
+                frame.hi_len_seq = lseq;
+                frame.hi_len_sub = lsub - (if (seq.flags & F_INCLUSIVE) != 0 { 1 } else { 0 });
             } else {
                 let hc = perf_constant(p, c, seq.right);
                 if hc.valid && hc.value >= 0 {
@@ -752,17 +1180,10 @@ fn perf_parse_loop_frame(
         }
         if st.kind == TY_INT {
             frame.lo_const = 0;
-            if perf_builtin(p, n.left, 21) {
-                frame.hi_len_seq = seq.first;
-                frame.hi_len_sub = 0;
-            } else if seq.kind == N_BINARY &&
-                seq.integer == T_MINUS &&
-                perf_builtin(p, seq.left, 21) {
-                let k = perf_constant(p, c, seq.right);
-                if k.valid && k.value >= 0 {
-                    frame.hi_len_seq = p.nodes[seq.left].first;
-                    frame.hi_len_sub = k.value;
-                }
+            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, n.left);
+            if is_len {
+                frame.hi_len_seq = lseq;
+                frame.hi_len_sub = lsub;
             } else {
                 let hc = perf_constant(p, c, n.left);
                 if hc.valid && hc.value >= 0 { frame.hi_const = hc.value; }
@@ -799,12 +1220,91 @@ fn perf_expr_is_sym_offset(
     return false, 0;
 }
 
+fn perf_expr_proven_nonneg(
+    p: Program&,
+    c: Checker&,
+    expr: i64,
+    loops: const PerfLoopFrame[:],
+    guards: const PerfGuard[:]
+) -> bool {
+    if expr < 0 { return true; }
+    let n: const Node& = p.nodes[expr];
+    if n.type_id >= 0 &&
+        p.types[n.type_id].kind == TY_INT &&
+        (p.types[n.type_id].flags & TF_UNSIGNED) != 0 { return true; }
+    let kc = perf_constant(p, c, expr);
+    if kc.valid && kc.value >= 0 { return true; }
+    if perf_builtin(p, expr, 21) || perf_builtin(p, expr, 22) { return true; }
+    for frame in loops {
+        if frame.iter_is_seq && frame.index_sym >= 0 {
+            let ok, off = perf_expr_is_sym_offset(p, c, expr, frame.index_sym);
+            if ok && off >= 0 { return true; }
+        }
+        if !frame.iter_is_seq && frame.iter_sym >= 0 && frame.lo_const >= 0 {
+            let ok, off = perf_expr_is_sym_offset(p, c, expr, frame.iter_sym);
+            if ok && frame.lo_const + off >= 0 { return true; }
+        }
+    }
+    for g in guards {
+        if perf_guard_proves_nonneg(p, c, g.cond, g.negated, expr) { return true; }
+    }
+    return false;
+}
+
+fn perf_expr_proven_upper(
+    p: Program&,
+    c: Checker&,
+    owner: i64,
+    seq: i64,
+    fixed_len: i64,
+    expr: i64,
+    strict: bool,
+    loops: const PerfLoopFrame[:],
+    guards: const PerfGuard[:]
+) -> bool {
+    if expr < 0 { return !strict; }
+    let kc = perf_constant(p, c, expr);
+    if kc.valid && fixed_len >= 0 {
+        if strict && kc.value >= 0 && kc.value < fixed_len { return true; }
+        if !strict && kc.value >= 0 && kc.value <= fixed_len { return true; }
+    }
+    let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, expr);
+    if is_len && perf_same_place(p, lseq, seq) {
+        if !strict && lsub >= 0 { return true; }
+        if strict && lsub >= 1 { return true; }
+    }
+    let limit_slack = if strict { 0 } else { 1 };
+    for frame in loops {
+        let sym = if frame.iter_is_seq { frame.index_sym } else { frame.iter_sym };
+        if sym < 0 { continue; }
+        let ok, off = perf_expr_is_sym_offset(p, c, expr, sym);
+        if !ok { continue; }
+        if frame.hi_len_seq >= 0 &&
+            perf_same_place(p, frame.hi_len_seq, seq) &&
+            off <= frame.hi_len_sub + limit_slack {
+            return true;
+        }
+        if fixed_len > 0 &&
+            frame.hi_const >= 0 &&
+            frame.hi_const + off <= fixed_len + limit_slack {
+            return true;
+        }
+    }
+    for g in guards {
+        if perf_guard_proves_upper(p, c, owner, g.cond, g.negated, seq, expr, strict) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn perf_bounds_proven_locally(
     p: Program&,
     c: Checker&,
+    owner: i64,
     node_id: i64,
     loops: const PerfLoopFrame[:],
-    guards: const i64[:]
+    guards: const PerfGuard[:]
 ) -> bool {
     let n: const Node& = p.nodes[node_id];
     if (n.flags & F_BOUNDS_PROVEN) != 0 { return true; }
@@ -816,66 +1316,97 @@ fn perf_bounds_proven_locally(
         p.types[seq_ty].array_kind == A_FIXED {
         p.types[seq_ty].count
     } else { -1 };
-    for g in guards {
-        if perf_cond_guards_seq(p, g, seq) { return true; }
-    }
     if n.kind == N_INDEX {
         let idx = n.right;
         if idx < 0 { return true; }
         let idx_node: const Node& = p.nodes[idx];
-        if fixed_len > 0 {
-            let kc = perf_constant(p, c, idx);
-            if kc.valid && kc.value >= 0 && kc.value < fixed_len { return true; }
-            if idx_node.kind == N_BINARY {
-                let rc = perf_constant(p, c, idx_node.right);
-                if rc.valid {
-                    if idx_node.integer == T_BITAND && rc.value >= 0 && rc.value < fixed_len {
-                        return true;
-                    }
-                    if idx_node.integer == T_MOD && rc.value > 0 && rc.value <= fixed_len {
-                        return true;
-                    }
+        if fixed_len > 0 && idx_node.kind == N_BINARY {
+            let rc = perf_constant(p, c, idx_node.right);
+            if rc.valid {
+                if idx_node.integer == T_BITAND && rc.value >= 0 && rc.value < fixed_len {
+                    return true;
+                }
+                if idx_node.integer == T_MOD && rc.value > 0 && rc.value <= fixed_len {
+                    return true;
                 }
             }
         }
-        for frame in loops {
-            if frame.iter_is_seq &&
-                frame.index_sym >= 0 &&
-                frame.hi_len_seq >= 0 &&
-                perf_same_place(p, frame.hi_len_seq, seq) {
-                let ok, off = perf_expr_is_sym_offset(p, c, idx, frame.index_sym);
-                if ok && off == 0 { return true; }
-            }
-            if !frame.iter_is_seq && frame.iter_sym >= 0 {
-                let ok, off = perf_expr_is_sym_offset(p, c, idx, frame.iter_sym);
-                if ok && frame.lo_const >= 0 && frame.lo_const + off >= 0 {
-                    if frame.hi_len_seq >= 0 &&
-                        perf_same_place(p, frame.hi_len_seq, seq) &&
-                        off <= frame.hi_len_sub {
-                        return true;
-                    }
-                    if fixed_len > 0 &&
-                        frame.hi_const >= 0 &&
-                        frame.hi_const + off <= fixed_len {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
+        return perf_expr_proven_nonneg(p, c, idx, loops, guards) &&
+            perf_expr_proven_upper(
+                p,
+                c,
+                owner,
+                seq,
+                fixed_len,
+                idx,
+                true,
+                loops,
+                guards
+            );
     }
     if n.kind == N_SLICE {
-        if n.right < 0 && n.third < 0 { return true; }
-        if fixed_len >= 0 {
-            let lo_ok = n.right < 0 ||
-                (perf_constant(p, c, n.right).valid &&
-                    perf_constant(p, c, n.right).value >= 0 &&
-                    perf_constant(p, c, n.right).value <= fixed_len);
-            let hi_ok = n.third < 0 ||
-                (perf_constant(p, c, n.third).valid &&
-                    perf_constant(p, c, n.third).value >= 0 &&
-                    perf_constant(p, c, n.third).value <= fixed_len);
-            if lo_ok && hi_ok { return true; }
+        let lo = n.right;
+        let hi = n.third;
+        if lo < 0 && hi < 0 { return true; }
+        if lo >= 0 && !perf_expr_proven_nonneg(p, c, lo, loops, guards) { return false; }
+        if hi >= 0 &&
+            !perf_expr_proven_upper(
+                p,
+                c,
+                owner,
+                seq,
+                fixed_len,
+                hi,
+                false,
+                loops,
+                guards
+            ) {
+            return false;
+        }
+        if lo < 0 {
+            return perf_expr_proven_nonneg(p, c, hi, loops, guards);
+        }
+        if hi < 0 {
+            return perf_expr_proven_upper(
+                p,
+                c,
+                owner,
+                seq,
+                fixed_len,
+                lo,
+                false,
+                loops,
+                guards
+            );
+        }
+        // Both lo and hi present: also prove lo <= hi.
+        let same, diff = perf_same_expr_diff(p, c, hi, lo);
+        if same && diff >= 0 { return true; }
+        let lc = perf_constant(p, c, lo);
+        let hc = perf_constant(p, c, hi);
+        if lc.valid && hc.valid && lc.value <= hc.value { return true; }
+        if lc.valid && lc.value == 0 && perf_expr_proven_nonneg(p, c, hi, loops, guards) {
+            return true;
+        }
+        let hi_is_len, hi_lseq, hi_lsub = perf_resolve_len_expr(p, c, owner, hi);
+        if hi_is_len &&
+            hi_lsub == 0 &&
+            perf_same_place(p, hi_lseq, seq) &&
+            perf_expr_proven_upper(
+                p,
+                c,
+                owner,
+                seq,
+                fixed_len,
+                lo,
+                false,
+                loops,
+                guards
+            ) {
+            return true;
+        }
+        for g in guards {
+            if perf_guard_proves_le(p, c, g.cond, g.negated, lo, hi) { return true; }
         }
         return false;
     }
@@ -891,11 +1422,12 @@ fn perf_indirect_index(
     idx: i64,
     loops: const PerfLoopFrame[:]
 ) -> bool {
-    if idx < 0 { return false; }
-    let n: const Node& = p.nodes[idx];
-    if n.kind == N_CAST {
-        return perf_indirect_index(p, scopes, n.left, loops);
+    var cur = idx;
+    while cur >= 0 && p.nodes[cur].kind == N_CAST {
+        cur = p.nodes[cur].left;
     }
+    if cur < 0 { return false; }
+    let n: const Node& = p.nodes[cur];
     if n.kind == N_INDEX { return true; }
     if n.kind == N_MEMBER { return true; }
     if n.kind == N_NAME && n.symbol >= 0 {
@@ -918,7 +1450,9 @@ fn perf_indirect_index(
             }
             if inside {
                 var init = p.nodes[s.node].right;
-                if p.nodes[init].kind == N_CAST { init = p.nodes[init].left; }
+                while init >= 0 && p.nodes[init].kind == N_CAST {
+                    init = p.nodes[init].left;
+                }
                 if init >= 0 &&
                     (p.nodes[init].kind == N_INDEX || p.nodes[init].kind == N_MEMBER) {
                     return true;
@@ -933,9 +1467,10 @@ fn perf_indirect_index(
 recursive fn perf_callee_has_unproven(
     p: Program&,
     c: Checker&,
+    owner: i64,
     node_id: i64,
     loops: PerfLoopFrame[>..]&,
-    guards: i64[>..]&,
+    guards: PerfGuard[>..]&,
     depth: i64
 ) -> bool {
     if node_id < 0 || depth > 64 { return false; }
@@ -943,7 +1478,7 @@ recursive fn perf_callee_has_unproven(
     if n.kind == N_FUNCTION || n.kind == N_FUNCTION_VALUE { return false; }
     if (n.kind == N_INDEX || n.kind == N_SLICE) &&
         (n.flags & (F_CHECKED | F_SYNTHETIC | F_DISPATCH)) == F_CHECKED {
-        if !perf_bounds_proven_locally(p, c, node_id, loops[..], guards[..]) {
+        if !perf_bounds_proven_locally(p, c, owner, node_id, loops[..], guards[..]) {
             return true;
         }
     }
@@ -951,8 +1486,8 @@ recursive fn perf_callee_has_unproven(
         let mark = guards.len;
         var at = n.first;
         while at >= 0 {
-            if perf_callee_has_unproven(p, c, at, loops, guards, depth + 1) {
-                guards.resize(mark, -1);
+            if perf_callee_has_unproven(p, c, owner, at, loops, guards, depth + 1) {
+                guards.resize(mark, PerfGuard { cond: -1 });
                 return true;
             }
             let st: const Node& = p.nodes[at];
@@ -961,57 +1496,76 @@ recursive fn perf_callee_has_unproven(
                 st.third < 0 &&
                 st.right >= 0 &&
                 (p.nodes[st.right].flags & F_DIVERGES) != 0 {
-                guards.push(st.left);
+                guards.push(PerfGuard { cond: st.left, negated: true });
             }
             if perf_stops(p, c, at) { break; }
             at = st.next;
         }
         let hit = n.right >= 0 &&
-            perf_callee_has_unproven(p, c, n.right, loops, guards, depth + 1);
-        guards.resize(mark, -1);
+            perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
+        guards.resize(mark, PerfGuard { cond: -1 });
         return hit;
     }
     if n.kind == N_IF {
-        if perf_callee_has_unproven(p, c, n.left, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) { return true; }
         let truth = perf_truth(p, c, n.left);
         if truth != 0 && n.right >= 0 {
-            guards.push(n.left);
-            let hit = perf_callee_has_unproven(p, c, n.right, loops, guards, depth + 1);
+            guards.push(PerfGuard { cond: n.left, negated: false });
+            let hit = perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
             guards.pop();
             if hit { return true; }
         }
         if truth != 1 && n.third >= 0 {
-            if perf_callee_has_unproven(p, c, n.third, loops, guards, depth + 1) { return true; }
+            guards.push(PerfGuard { cond: n.left, negated: true });
+            let hit = perf_callee_has_unproven(p, c, owner, n.third, loops, guards, depth + 1);
+            guards.pop();
+            if hit { return true; }
         }
         return false;
     }
     if n.kind == N_FOR || n.kind == N_WHILE || n.kind == N_LOOP {
-        if perf_callee_has_unproven(p, c, n.left, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) { return true; }
         var visits = 2;
         if n.kind == N_FOR {
             visits = perf_trips(p, c, n.left);
         }
         if n.kind == N_WHILE && perf_truth(p, c, n.left) == 0 { visits = 0; }
         if visits == 0 || n.right < 0 { return false; }
-        loops.push(perf_parse_loop_frame(p, c, node_id));
-        if n.kind == N_WHILE && n.left >= 0 { guards.push(n.left); }
-        let hit = perf_callee_has_unproven(p, c, n.right, loops, guards, depth + 1);
+        loops.push(perf_parse_loop_frame(p, c, owner, node_id));
+        if n.kind == N_WHILE && n.left >= 0 {
+            guards.push(PerfGuard { cond: n.left, negated: false });
+        }
+        let hit = perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
         if n.kind == N_WHILE && n.left >= 0 { guards.pop(); }
         loops.pop();
         return hit;
     }
-    if n.left >= 0 && perf_callee_has_unproven(p, c, n.left, loops, guards, depth + 1) {
+    if n.kind == N_BINARY && (n.integer == T_ANDAND || n.integer == T_OROR) {
+        if perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) { return true; }
+        let truth = perf_truth(p, c, n.left);
+        if n.integer == T_ANDAND && truth == 0 || n.integer == T_OROR && truth == 1 {
+            return false;
+        }
+        guards.push(PerfGuard { cond: n.left, negated: n.integer == T_OROR });
+        let hit = perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
+        guards.pop();
+        return hit;
+    }
+    if n.left >= 0 &&
+        perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) {
         return true;
     }
-    if n.right >= 0 && perf_callee_has_unproven(p, c, n.right, loops, guards, depth + 1) {
+    if n.right >= 0 &&
+        perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1) {
         return true;
     }
-    if n.third >= 0 && perf_callee_has_unproven(p, c, n.third, loops, guards, depth + 1) {
+    if n.third >= 0 &&
+        perf_callee_has_unproven(p, c, owner, n.third, loops, guards, depth + 1) {
         return true;
     }
     var child = n.first;
     while child >= 0 {
-        if perf_callee_has_unproven(p, c, child, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, owner, child, loops, guards, depth + 1) { return true; }
         child = p.nodes[child].next;
     }
     return false;
@@ -1027,8 +1581,8 @@ fn perf_helper_keeps_bounds(p: Program&, c: Checker&, callee_fn: i64) -> bool {
         return false;
     }
     var loops: PerfLoopFrame[>..] = [];
-    var guards: i64[>..] = [];
-    return perf_callee_has_unproven(p, c, f.right, loops, guards, 0);
+    var guards: PerfGuard[>..] = [];
+    return perf_callee_has_unproven(p, c, callee_fn, f.right, loops, guards, 0);
 }
 
 recursive fn perf_walk_bounds(
@@ -1039,7 +1593,7 @@ recursive fn perf_walk_bounds(
     checkfree_mode: bool,
     node_id: i64,
     loops: PerfLoopFrame[>..]&,
-    guards: i64[>..]&,
+    guards: PerfGuard[>..]&,
     seen_tok: bool[>..]&,
     rows: LintRow[>..]&,
     depth: i64,
@@ -1073,7 +1627,7 @@ recursive fn perf_walk_bounds(
                 st.third < 0 &&
                 st.right >= 0 &&
                 (p.nodes[st.right].flags & F_DIVERGES) != 0 {
-                guards.push(st.left);
+                guards.push(PerfGuard { cond: st.left, negated: true });
             }
             if perf_stops(p, c, at) { break; }
             at = st.next;
@@ -1093,7 +1647,7 @@ recursive fn perf_walk_bounds(
                 depth + 1
             );
         }
-        guards.resize(mark, -1);
+        guards.resize(mark, PerfGuard { cond: -1 });
         return;
     }
 
@@ -1113,7 +1667,7 @@ recursive fn perf_walk_bounds(
         );
         let truth = perf_truth(p, c, n.left);
         if truth != 0 && n.right >= 0 {
-            guards.push(n.left);
+            guards.push(PerfGuard { cond: n.left, negated: false });
             perf_walk_bounds(
                 p,
                 c,
@@ -1130,6 +1684,7 @@ recursive fn perf_walk_bounds(
             guards.pop();
         }
         if truth != 1 && n.third >= 0 {
+            guards.push(PerfGuard { cond: n.left, negated: true });
             perf_walk_bounds(
                 p,
                 c,
@@ -1143,6 +1698,7 @@ recursive fn perf_walk_bounds(
                 rows,
                 depth + 1
             );
+            guards.pop();
         }
         return;
     }
@@ -1169,9 +1725,11 @@ recursive fn perf_walk_bounds(
         if visits == 0 || n.right < 0 { return; }
         let repeat = visits > 1 && (p.nodes[n.right].flags & F_DIVERGES) == 0;
         if repeat {
-            loops.push(perf_parse_loop_frame(p, c, node_id));
+            loops.push(perf_parse_loop_frame(p, c, owner, node_id));
         }
-        if n.kind == N_WHILE && n.left >= 0 { guards.push(n.left); }
+        if n.kind == N_WHILE && n.left >= 0 {
+            guards.push(PerfGuard { cond: n.left, negated: false });
+        }
         perf_walk_bounds(
             p,
             c,
@@ -1236,7 +1794,7 @@ recursive fn perf_walk_bounds(
     if ok_node &&
         (n.kind == N_INDEX || n.kind == N_SLICE) &&
         (n.flags & (F_FROM_END | F_TO_END)) == 0 {
-        let proven = perf_bounds_proven_locally(p, c, node_id, loops[..], guards[..]);
+        let proven = perf_bounds_proven_locally(p, c, owner, node_id, loops[..], guards[..]);
         if !proven {
             let ev_tok = if loops.len > 0 {
                 p.nodes[loops[loops.len - 1].loop_id].token
@@ -1345,7 +1903,7 @@ recursive fn perf_walk_bounds(
         if n.integer == T_ANDAND && truth == 0 || n.integer == T_OROR && truth == 1 {
             return;
         }
-        if n.integer == T_ANDAND { guards.push(n.left); }
+        guards.push(PerfGuard { cond: n.left, negated: n.integer == T_OROR });
         perf_walk_bounds(
             p,
             c,
@@ -1359,7 +1917,7 @@ recursive fn perf_walk_bounds(
             rows,
             depth + 1
         );
-        if n.integer == T_ANDAND { guards.pop(); }
+        guards.pop();
         return;
     }
 
@@ -1445,7 +2003,7 @@ fn perf_bounds_and_layout(
     var seen_bounds: bool[>..] = [];
     seen_bounds.resize(p.tokens.len, false);
     var loops: PerfLoopFrame[>..] = [];
-    var guards: i64[>..] = [];
+    var guards: PerfGuard[>..] = [];
     for &n, id in p.nodes {
         if n.kind != N_FUNCTION ||
             !walked[id] ||

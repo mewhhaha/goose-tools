@@ -1220,26 +1220,26 @@ never receive edits.
 | Rule | Evidence and alternative to measure |
 | --- | --- |
 | `large-value-param` | A read-only fixed-size struct parameter of at least 64 bytes is copied by value. Consider passing `const T&`. |
-| `struct-padding-hole` | Reordering a fixed-size struct’s fields by descending natural alignment removes interior alignment holes and shrinks the aligned layout. |
+| `struct-padding-hole` | Explicit alignment `pad` fields inflate a packed struct’s size. Grouping fields by descending natural alignment reduces padding bytes and shrinks the struct’s real size. |
 | `variable-layout-field` | A variable-size field makes a struct non-fixed while used as an array or slice element, disallowing constant-time indexing and `pop`. |
 
 ### Loop scratch and stdlib
 
 | Rule | Evidence and alternative to measure |
 | --- | --- |
-| `loop-scratch-buffer` | A local growable array is declared and grown inside a loop without escaping. Hoist it before the loop and call `clear()` each iteration. |
-| `loop-regex-compile` | `regex::compile` rebuilds the pattern automaton from a loop-invariant pattern every iteration. Compile once before the loop. |
+| `loop-scratch-buffer` | A local growable array is reinitialized and grown inside a loop without escaping. Hoist it before the loop and call `clear()` each iteration. |
+| `loop-regex-compile` | Single-argument `regex::compile` rebuilds the pattern automaton from a loop-invariant pattern every iteration. Compile once before the loop. |
 | `loop-json-parse` | `json::parse` reparses a loop-invariant byte slice every iteration. Parse once before the loop. |
 | `loop-csv-parse` | `csv::each_record` rescans a loop-invariant CSV slice every iteration. Parse once before the loop. |
-| `loop-pool-churn` | A fixed-size `slice_pool` or `slot_pool` allocation is freed in the same loop iteration. Hoist the allocation outside the loop. |
+| `loop-pool-churn` | A fixed-size `slice_pool` or `slot_pool` allocation is freed on every path in the same loop iteration. Hoist the allocation outside the loop and overwrite or reset reused elements. |
 
 ### Scalar, defer and coroutine cost
 
 | Rule | Evidence and alternative to measure |
 | --- | --- |
-| `loop-invariant-div` | Integer division or remainder inside a loop uses a loop-invariant non-power-of-two divisor. Hoist invariant work or avoid repeated runtime division. |
+| `loop-invariant-div` | Unconditional integer division or remainder inside a loop uses a loop-invariant non-power-of-two divisor. Hoist invariant work behind a non-empty loop guard, preserving zero-trip and divide-by-zero checks. |
 | `signed-pow2-div` | Signed integer division by a positive power of two inside a loop retains signed division fixup. For nonnegative values, unsigned conversion or shifting avoids division. |
-| `loop-defer-unwind` | A `defer` statement inside a loop body adds per-iteration cleanup and unwind bookkeeping. Move cleanup outside the loop or run it explicitly. |
+| `loop-defer-unwind` | A `defer` statement inside a multi-exit loop body duplicates cleanup across `continue`, `break`, `return` and fallthrough paths. Hoist cleanup or reset explicitly. |
 | `coro-yield-live-frame` | A local fixed array or struct of at least 64 bytes stays live across a `yield`, inflating the saved coroutine frame. |
 
 ## Limits and reproduction

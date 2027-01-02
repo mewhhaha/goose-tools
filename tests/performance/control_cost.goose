@@ -35,11 +35,15 @@ fn scalar_and_defer(
     for x in xs {
         total += x / 8;
     }
+    var buf: u8[>..] = [];
     for i in n {
         defer {
-            total += 1;
+            buf.clear();
         }
-        total += i;
+        buf.push(i as! u8);
+        if i == 1 { continue; }
+        if i > 2 { break; }
+        total += buf[0] + i;
     }
     return total;
 }
@@ -52,5 +56,5 @@ fn main() {
     var g2 = gen_struct { n: 7, .. };
     let b1, _ = g2.resume();
     let b2, _ = g2.resume();
-    print(scalar_and_defer(xs, 3, 21, 4), a1 + a2 + b1 + b2);
+    print(scalar_and_defer(xs, 3, 21, 5), a1 + a2 + b1 + b2);
 }

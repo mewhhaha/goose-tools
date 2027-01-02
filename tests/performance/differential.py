@@ -213,52 +213,90 @@ fn main() {
 """),
     "checkfree-blocker": (
         """var table: i64[>..] = [];
-fn pair(a: u32 in table, b: i64) -> i64 {
-    return table[a] + table[b];
+fn sum_pair(a: u32 in table, b: i64, n: i64) -> i64 {
+    var total = 0;
+    for i in n { total += table[a] + table[b]; }
+    return total;
 }
 fn main() {
     table.push(10); table.push(20); table.push(30);
     let a = 0 as u32 in table;
-    print(pair(a, 2));
+    print(sum_pair(a, 2, 16));
 }
 """,
         """var table: i64[>..] = [];
-checkfree fn pair(a: u32 in table, b: u32 in table) -> i64 {
-    return table[a] + table[b];
+checkfree fn sum_pair(a: u32 in table, b: u32 in table, n: i64) -> i64 {
+    var total = 0;
+    for i in n { total += table[a] + table[b]; }
+    return total;
 }
 fn main() {
     table.push(10); table.push(20); table.push(30);
     let a = 0 as u32 in table;
     let b = 2 as u32 in table;
-    print(pair(a, b));
+    print(sum_pair(a, b, 16));
 }
 """),
     "large-value-param": (
         """struct Big { id: i64, bytes: u8[64] }
-fn score(b: Big) -> i64 { return b.id + b.bytes[0]; }
+fn score(b: Big, step: i64) -> i64 {
+    var s = b.id;
+    for i in 64 { s += b.bytes[i] * step; }
+    return s;
+}
 fn main() {
-    let b = Big { id: 7, bytes: [3; 64] };
-    print(score(b));
+    var a = Big { id: 7, bytes: [3; 64] };
+    var b = Big { id: 9, bytes: [5; 64] };
+    var t = 0;
+    for i in 8 {
+        a.bytes[0] = i as! u8;
+        b.bytes[0] = (i + 1) as! u8;
+        t += score(a, i) + score(b, i + 1);
+    }
+    print(t);
 }
 """,
         """struct Big { id: i64, bytes: u8[64] }
-fn score(b: const Big&) -> i64 { return b.id + b.bytes[0]; }
+fn score(b: const Big&, step: i64) -> i64 {
+    var s = b.id;
+    for i in 64 { s += b.bytes[i] * step; }
+    return s;
+}
 fn main() {
-    let b = Big { id: 7, bytes: [3; 64] };
-    print(score(b));
+    var a = Big { id: 7, bytes: [3; 64] };
+    var b = Big { id: 9, bytes: [5; 64] };
+    var t = 0;
+    for i in 8 {
+        a.bytes[0] = i as! u8;
+        b.bytes[0] = (i + 1) as! u8;
+        t += score(a, i) + score(b, i + 1);
+    }
+    print(t);
 }
 """),
     "struct-padding-hole": (
-        """struct Padded { a: u8, b: i64, c: u8, d: i64 }
+        """struct Padded { a: u8, pad 7, b: i64, c: u8, pad 7 }
 fn main() {
-    let p = Padded { a: 1, b: 20, c: 3, d: 40 };
-    print(p.a + p.b + p.c + p.d);
+    var items: Padded[>..] = [];
+    for i in 16 {
+        items.push(Padded { a: i as! u8, b: i * 3, c: (i + 1) as! u8 });
+    }
+    let dup = copy(items);
+    var t = 0;
+    for p in dup { t += p.a + p.b + p.c; }
+    print(t);
 }
 """,
-        """struct Padded { b: i64, d: i64, a: u8, c: u8 }
+        """struct Padded { b: i64, a: u8, c: u8, pad 6 }
 fn main() {
-    let p = Padded { b: 20, d: 40, a: 1, c: 3 };
-    print(p.a + p.b + p.c + p.d);
+    var items: Padded[>..] = [];
+    for i in 16 {
+        items.push(Padded { b: i * 3, a: i as! u8, c: (i + 1) as! u8 });
+    }
+    let dup = copy(items);
+    var t = 0;
+    for p in dup { t += p.a + p.b + p.c; }
+    print(t);
 }
 """),
     "variable-layout-field": (
@@ -283,8 +321,31 @@ fn main() {
 }
 """),
     "loop-scratch-buffer": (
-        "var k = 0; for i in n { var tmp: u8[>..] = []; format(tmp, i, s); k += tmp.len; } print(k);",
-        "var k = 0; var tmp: u8[>..] = []; for i in n { tmp.clear(); format(tmp, i, s); k += tmp.len; } print(k);"),
+        """import std;
+fn run(s: const u8[:], n: i64) -> i64 {
+    var k = 0;
+    for i in n {
+        var tmp: u8[>..] = [];
+        format(tmp, i, s);
+        k += tmp.len;
+    }
+    return k;
+}
+fn main() { print(run("ab cd", 8)); }
+""",
+        """import std;
+fn run(s: const u8[:], n: i64) -> i64 {
+    var k = 0;
+    var tmp: u8[>..] = [];
+    for i in n {
+        tmp.clear();
+        format(tmp, i, s);
+        k += tmp.len;
+    }
+    return k;
+}
+fn main() { print(run("ab cd", 8)); }
+"""),
     "loop-regex-compile": (
         """import regex;
 fn run(text: const u8[:], n: i64) -> i64 {
@@ -435,25 +496,34 @@ fn main() {
 }
 """),
     "loop-defer-unwind": (
-        """fn run(n: i64) -> i64 {
+        """fn run(n: i64, skip: i64) -> i64 {
     var total = 0;
+    var buf: u8[>..] = [];
     for i in n {
-        defer { total += 1; }
-        total += i;
+        defer { buf.clear(); }
+        buf.push(i as! u8);
+        if i == skip { continue; }
+        if i > skip + 3 { break; }
+        total += buf[0] + i;
     }
     return total;
 }
-fn main() { print(run(5)); }
+fn main() { print(run(12, 3)); }
 """,
-        """fn run(n: i64) -> i64 {
+        """fn run(n: i64, skip: i64) -> i64 {
     var total = 0;
+    var buf: u8[>..] = [];
     for i in n {
-        total += i;
-        total += 1;
+        buf.clear();
+        buf.push(i as! u8);
+        if i == skip { continue; }
+        if i > skip + 3 { break; }
+        total += buf[0] + i;
     }
+    buf.clear();
     return total;
 }
-fn main() { print(run(5)); }
+fn main() { print(run(12, 3)); }
 """),
     "coro-yield-live-frame": (
         """coro fn gen(n: i64) yield i64 {
@@ -491,6 +561,7 @@ STANDALONE = {
     "large-value-param",
     "struct-padding-hole",
     "variable-layout-field",
+    "loop-scratch-buffer",
     "loop-regex-compile",
     "loop-json-parse",
     "loop-csv-parse",
