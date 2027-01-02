@@ -169,8 +169,8 @@ bin/goose-tools lint --json tests/performance/disjoint.goose
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte
 order and recheck the result.
 
-`--advice` enables 90 more rules for loop work, buffers, materialization, repeated passes and
-dictionaries. Some observations describe a cost without recommending a substitution. For example,
+`--advice` enables 104 more rules for loop work, buffers, materialization, repeated passes,
+dictionaries, bounds, layout, stdlib reuse and control cost. Some observations describe a cost without recommending a substitution. For example,
 pre-sizing a conversion loop can add an initialization pass even on large inputs. Advice never
 carries edits or affects the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from

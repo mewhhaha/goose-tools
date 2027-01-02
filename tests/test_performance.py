@@ -119,7 +119,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, sum(EDITS.values())))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 104, 30, sum(EDITS.values())))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -129,7 +129,7 @@ class Performance(unittest.TestCase):
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
-        documented = re.findall(r"^\| `([a-z-]+)` \|", guide, re.MULTILINE)
+        documented = re.findall(r"^\| `([a-z0-9-]+)` \|", guide, re.MULTILINE)
         self.assertCountEqual(documented, warnings | advice)
         # Compare actual dictionary keys, including duplicates, without importing
         # the differential runner or depending on any build tool being on PATH.
@@ -1945,6 +1945,40 @@ class Performance(unittest.TestCase):
                        [("truncate-loop", "pop")] * 2 +
                        [("bounded-truncate", "while b.data.len > 1 {\n        b.data.pop();\n    }",
                          "if b.data.len > 1 {\n        b.data.resize(1);\n    }")])
+
+    def test_new_advice_categories(self):
+        cases = [
+            ("bounds_checkfree",
+             ["unproven-loop-index"] * 4 + ["checkfree-blocker"] * 3),
+            ("layout_copies",
+             ["struct-padding-hole", "variable-layout-field", "variable-layout-field",
+              "large-value-param"]),
+            ("scratch_stdlib",
+             ["loop-scratch-buffer", "loop-regex-compile", "loop-json-parse",
+              "loop-csv-parse", "loop-pool-churn", "loop-pool-churn"]),
+            ("control_cost",
+             ["coro-yield-live-frame", "coro-yield-live-frame",
+              "loop-invariant-div", "loop-invariant-div", "loop-invariant-div",
+              "signed-pow2-div", "loop-defer-unwind"]),
+        ]
+        for stem, expected in cases:
+            with self.subTest(fixture=stem):
+                path = COSTS.with_name(stem + ".goose")
+                self.assertEqual(self.rows(path, 0), [])
+                rows = self.rows(path, 0, "--advice")
+                self.assertEqual([r["rule"] for r in rows], expected)
+                self.assertTrue(all(r["severity"] == "advice" and "fix" not in r for r in rows))
+                controls = COSTS.with_name(stem + "_controls.goose")
+                self.assertEqual(self.rows(controls, 0, "--advice"), [])
+        # Direct checkfree fn with an unproven index also reports checkfree-blocker.
+        self.entry.write_text(
+            "checkfree fn bad(a: const i64[:], i: i64) -> i64 { return a[i]; }\n"
+            "fn main() { let a: i64[2] = [1, 2]; print(bad(a, 0)); }\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "checkfree-blocker")
+        self.assertEqual(row["severity"], "advice")
+        self.assertNotIn("fix", row)
 
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
