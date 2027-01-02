@@ -234,7 +234,7 @@ class VerifyGainCLIValidation(unittest.TestCase):
             b"+++ fake header inside hunk\n"
             b" keep\n"
         )
-        self.assertEqual(gate._parse_patch_paths(p1), ([Path("sub/a.goose")], 1))
+        self.assertEqual(gate._parse_patch_paths(p1), ([Path("sub/a.goose")], 1, set()))
 
         # Unprefixed -p0 patch -> strip 0 (never misclassified as -p1).
         p0 = (
@@ -244,7 +244,7 @@ class VerifyGainCLIValidation(unittest.TestCase):
             b"-old\n"
             b"+new\n"
         )
-        self.assertEqual(gate._parse_patch_paths(p0), ([Path("sub/a.goose")], 0))
+        self.assertEqual(gate._parse_patch_paths(p0), ([Path("sub/a.goose")], 0, set()))
 
         # Unprefixed -p0 patch inside a directory literally named "a/".
         p0_dir_a = (
@@ -254,7 +254,57 @@ class VerifyGainCLIValidation(unittest.TestCase):
             b"-old\n"
             b"+new\n"
         )
-        self.assertEqual(gate._parse_patch_paths(p0_dir_a), ([Path("a/helper.goose")], 0))
+        self.assertEqual(gate._parse_patch_paths(p0_dir_a), ([Path("a/helper.goose")], 0, set()))
+
+        # Git binary patch with spaces in filename (no ---/+++ headers).
+        bin_spaces = (
+            b"diff --git a/assets/my seed.bin b/assets/my seed.bin\n"
+            b"index 1111111..2222222 100644\n"
+            b"GIT binary patch\n"
+            b"literal 2\n"
+            b"JcmZQz00031000^Q\n\n"
+            b"literal 0\n"
+            b"HcmV?d00001\n"
+        )
+        self.assertEqual(gate._parse_patch_paths(bin_spaces), ([Path("assets/my seed.bin")], 1, set()))
+
+        # Git binary deletion with spaces records deleted path.
+        bin_del = (
+            b"diff --git a/assets/old seed.bin b/assets/old seed.bin\n"
+            b"deleted file mode 100644\n"
+            b"index 1111111..0000000\n"
+            b"GIT binary patch\n"
+            b"literal 0\n"
+            b"HcmV?d00001\n\n"
+            b"literal 2\n"
+            b"JcmZQz00031000^Q\n"
+        )
+        self.assertEqual(
+            gate._parse_patch_paths(bin_del),
+            ([Path("assets/old seed.bin")], 1, {"assets/old seed.bin"}),
+        )
+
+        # Git binary rename with spaces uses rename from/to headers.
+        bin_rename = (
+            b"diff --git a/assets/old name.bin b/assets/new name.bin\n"
+            b"similarity index 100%\n"
+            b"rename from assets/old name.bin\n"
+            b"rename to assets/new name.bin\n"
+        )
+        self.assertEqual(
+            gate._parse_patch_paths(bin_rename),
+            ([Path("assets/old name.bin"), Path("assets/new name.bin")], 1, {"assets/old name.bin"}),
+        )
+
+        # Git --no-prefix binary patch with spaces.
+        bin_noprefix = (
+            b"diff --git assets/my seed.bin assets/my seed.bin\n"
+            b"index 1111111..2222222 100644\n"
+            b"GIT binary patch\n"
+            b"literal 2\n"
+            b"JcmZQz00031000^Q\n"
+        )
+        self.assertEqual(gate._parse_patch_paths(bin_noprefix), ([Path("assets/my seed.bin")], 0, set()))
 
         # Mixed a/b-prefixed and unprefixed headers must be rejected.
         mixed = (
@@ -1270,6 +1320,390 @@ fn main() {
         rep_args = json.loads(res_args.stdout)
         self.assertEqual(rep_args["args"], ["--tag", "hello"])
         self.assertNotEqual(rep_args["stdout_sha256"], rep_plain["stdout_sha256"])
+
+    def test_patch_preserves_asset_deletion(self):
+        # Regression for P1 #1: if a patch deletes an embedded asset, _stage_referenced_assets
+        # must NEVER resurrect it from project_root.
+        proj = self.root / "del_asset_proj"
+        (proj / "assets").mkdir(parents=True)
+        (proj / "assets/seed.txt").write_bytes(b"12345")
+        entry = proj / "main.goose"
+        src = """\
+const SEED: const u8[:] = embed_file("assets/seed.txt");
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, SEED.len);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        entry.write_text(src)
+        del_patch = self.root / "delete_asset.diff"
+        del_patch.write_text(
+            "diff --git a/assets/seed.txt b/assets/seed.txt\n"
+            "deleted file mode 100644\n"
+            "--- a/assets/seed.txt\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-12345\n"
+            "\\ No newline at end of file\n"
+        )
+        res = run_vg(
+            str(entry), "--patch", str(del_patch), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        # Compilation of tree_b MUST fail because assets/seed.txt was deleted by the patch.
+        self.assertEqual((res.returncode, res.stdout), (2, ""))
+        self.assertIn("cannot open embedded file", res.stderr)
+        # Original file on disk stays untouched.
+        self.assertTrue((proj / "assets/seed.txt").is_file())
+
+    def test_compare_git_head_ref_ignores_checkout_entry_symlink(self):
+        # Regression for P1 #2: when --head-ref is given, a symlink at the checked-out entry
+        # filename (main.goose -> other.goose or -> outside) must NOT redirect the archived path.
+        repo = self.root / "sym_entry_repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        main_p = repo / "main.goose"
+        other_p = repo / "other.goose"
+        main_p.write_text(BENCH_A)
+        other_p.write_text(BENCH_A.replace("print(work(2500));", "print(work(2500) + 99);"))
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v1")
+        git(repo, "tag", "v1")
+
+        main_p.write_text(BENCH_B)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "v2")
+        git(repo, "tag", "v2")
+
+        clean = run_vg(
+            "main.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((clean.returncode, clean.stderr), (0, ""), clean.stderr)
+        expected_sha = json.loads(clean.stdout)["stdout_sha256"]
+
+        # Replace checked-out main.goose with a symlink to other.goose (which prints a different value).
+        main_p.unlink()
+        os.symlink("other.goose", main_p)
+        sym_res = run_vg(
+            "main.goose", "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((sym_res.returncode, sym_res.stderr), (0, ""), sym_res.stderr)
+        sym_rep = json.loads(sym_res.stdout)
+        self.assertEqual(sym_rep["file"], "main.goose")
+        self.assertEqual(sym_rep["stdout_sha256"], expected_sha)
+        self.assertEqual(sym_rep["checks"][0]["identical"], [])
+
+        # Even a symlink pointing outside the repo must still compare archived main.goose!
+        outside = self.root / "outside_target.goose"
+        outside.write_text("fn main() { print(1); }\n")
+        main_p.unlink()
+        os.symlink(str(outside), main_p)
+        ext_sym = run_vg(
+            str(main_p), "--compare-git", "v1", "--head-ref", "v2",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((ext_sym.returncode, ext_sym.stderr), (0, ""), ext_sym.stderr)
+        ext_rep = json.loads(ext_sym.stdout)
+        self.assertEqual(ext_rep["file"], "main.goose")
+        self.assertEqual(ext_rep["stdout_sha256"], expected_sha)
+
+    def test_compare_file_external_after_preserves_project_dir_import_context(self):
+        # Regression for P2 #3: when before is inside --project-dir (src/main.goose) and
+        # after is outside --project-dir, stage after at src/main.goose so sibling imports resolve.
+        proj = self.root / "ext_replace_proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src/helper.goose").write_text("""\
+fn step(x: i64) -> i64 { return (x * 5 + 1) % 251; }
+""")
+        before_file = proj / "src/main.goose"
+        before_file.write_text("""\
+import helper;
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, 3);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = step(it);
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+""")
+        # Place replacement OUTSIDE proj!
+        ext_dir = self.root / "external_candidates"
+        ext_dir.mkdir()
+        after_file = ext_dir / "candidate.goose"
+        after_file.write_text("""\
+import helper;
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, 3);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = step(it);
+        var acc = 0;
+        for i in 512 { acc += a[i]; }
+        total += acc;
+    }
+    print(total);
+}
+""")
+        res = run_vg(
+            "--compare-file", str(before_file), str(after_file),
+            "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["checks"][0]["identical"], [])
+
+    def test_patch_embedded_asset_scan_ignores_unrelated_goose_files(self):
+        # Regression for P2 #4: unrelated .goose files with escaping embed_file() literals
+        # must NOT break --patch on a benchmark that does not import them.
+        proj = self.root / "unrelated_scan_proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "unused").mkdir(parents=True)
+        (proj / "unused/other.goose").write_text(
+            'const ESCAPE: const u8[:] = embed_file("../../nonexistent_outside.txt");\n'
+            'fn main() { print(ESCAPE.len); }\n'
+        )
+        entry = proj / "src/main.goose"
+        entry.write_text(BENCH_A)
+        p_file = self.root / "bench_opt.diff"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "src").mkdir()
+            git(t, "init", "-q")
+            (t / "src/main.goose").write_text(BENCH_A)
+            git(t, "add", ".")
+            git(t, "commit", "-q", "-m", "v1")
+            (t / "src/main.goose").write_text(BENCH_B)
+            p_file.write_text(git(t, "diff").stdout)
+
+        res = run_vg(
+            str(entry), "--patch", str(p_file), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        self.assertEqual(json.loads(res.stdout)["checks"][0]["identical"], [])
+
+    def test_patch_and_working_tree_handle_embed_file_expressions(self):
+        # Regression for P2 #5: parenthesized expressions, trailing commas, and chained const
+        # aliases in embed_file(...) must be staged in --patch AND in --compare-git working tree.
+        proj = self.root / "expr_embed_proj"
+        (proj / "assets").mkdir(parents=True)
+        (proj / "assets/seed.txt").write_bytes(b"12345")
+        entry = proj / "main.goose"
+        v1 = """\
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, 5);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        v2 = """\
+const A = "assets/seed.txt";
+const B = (A);
+const S1: const u8[:] = embed_file(("assets/seed.txt"));
+const S2: const u8[:] = embed_file("assets/seed.txt",);
+const S3: const u8[:] = embed_file((B),);
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, (S1.len + S2.len + S3.len) / 3);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        entry.write_text(v1)
+        p_file = self.root / "expr_embed.diff"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            git(t, "init", "-q")
+            (t / "main.goose").write_text(v1)
+            git(t, "add", ".")
+            git(t, "commit", "-q", "-m", "v1")
+            (t / "main.goose").write_text(v2)
+            p_file.write_text(git(t, "diff").stdout)
+
+        res = run_vg(
+            str(entry), "--patch", str(p_file), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        self.assertEqual(json.loads(res.stdout)["checks"][0]["identical"], [])
+
+        # Also test --compare-git working tree where assets/seed.txt is git-ignored.
+        repo = self.root / "expr_git_repo"
+        (repo / "assets").mkdir(parents=True)
+        git(repo, "init", "-q")
+        (repo / ".gitignore").write_text("assets/seed.txt\n")
+        (repo / "main.goose").write_text(v1)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "base")
+        git(repo, "tag", "base")
+        (repo / "assets/seed.txt").write_bytes(b"12345")
+        (repo / "main.goose").write_text(v2)
+
+        res_git = run_vg(
+            "main.goose", "--compare-git", "base",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((res_git.returncode, res_git.stderr), (0, ""), res_git.stderr)
+        self.assertEqual(json.loads(res_git.stdout)["checks"][0]["identical"], [])
+
+    def test_patch_applies_git_binary_patch_with_spaces(self):
+        # Regression for P2 #6: real `git diff --binary` modifying a binary file whose path
+        # contains spaces must be parsed, staged, and applied cleanly.
+        proj = self.root / "bin_space_proj"
+        (proj / "assets").mkdir(parents=True)
+        bin_asset = proj / "assets/my seed.bin"
+        bin_v1 = bytes([0, 1, 2, 3, 5])
+        bin_v2 = bytes([0, 1, 2, 3, 4, 5])
+        bin_asset.write_bytes(bin_v1)
+        src_v1 = """\
+const DATA: const u8[:] = embed_file("assets/my seed.bin");
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, DATA[4] as i64);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = ((it * 5 + 1) + (DATA[it % DATA.len] as i64)) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        src_v2 = """\
+const DATA: const u8[:] = embed_file("assets/my seed.bin");
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, DATA[5] as i64);
+    var total = 0;
+    for it in 2500 {
+        let idx = if it % 5 == 4 { 5 } else { it % 5 };
+        a[it % 512] = ((it * 5 + 1) + (DATA[idx] as i64)) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        entry = proj / "main.goose"
+        entry.write_text(src_v1)
+
+        p_file = self.root / "bin_space.diff"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "assets").mkdir()
+            git(t, "init", "-q")
+            (t / "assets/my seed.bin").write_bytes(bin_v1)
+            (t / "main.goose").write_text(src_v1)
+            git(t, "add", ".")
+            git(t, "commit", "-q", "-m", "v1")
+            (t / "assets/my seed.bin").write_bytes(bin_v2)
+            (t / "main.goose").write_text(src_v2)
+            p_file.write_text(git(t, "diff", "--binary").stdout)
+
+        res = run_vg(
+            str(entry), "--patch", str(p_file), "--project-dir", str(proj),
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=self.root,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["patched_files"], ["assets/my seed.bin", "main.goose"])
+        self.assertEqual(rep["checks"][0]["identical"], [])
+        self.assertEqual(bin_asset.read_bytes(), bin_v1)
+
+    def test_compare_git_stages_ignored_target_of_referenced_asset_symlink(self):
+        # Regression for P2 #7: a tracked asset symlink `assets/ref.txt -> seed.txt` whose
+        # target is git-ignored must stage `assets/seed.txt` for working-tree comparisons,
+        # while still refusing ignored `.goose` symlink targets when allow_source=False.
+        repo = self.root / "asset_sym_repo"
+        (repo / "assets").mkdir(parents=True)
+        git(repo, "init", "-q")
+        (repo / ".gitignore").write_text("assets/seed.txt\nsrc/std.goose\n")
+        v1 = """\
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, 5);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        v2 = """\
+const SEED: const u8[:] = embed_file("assets/ref.txt");
+fn main() {
+    var a: i64[>..] = [];
+    a.resize(512, SEED.len);
+    var total = 0;
+    for it in 2500 {
+        a[it % 512] = (it * 5 + 1) % 251;
+        for i in 512 { total += a[i]; }
+    }
+    print(total);
+}
+"""
+        os.symlink("seed.txt", repo / "assets/ref.txt")
+        (repo / "main.goose").write_text(v1)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "base")
+        git(repo, "tag", "base")
+
+        # Create the git-ignored target assets/seed.txt and update main.goose in working tree.
+        (repo / "assets/seed.txt").write_bytes(b"12345")
+        (repo / "main.goose").write_text(v2)
+
+        res = run_vg(
+            "main.goose", "--compare-git", "base",
+            "--profiles", "-O2", "--allow-regression-report", "--json",
+            cwd=repo,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+        self.assertEqual(json.loads(res.stdout)["checks"][0]["identical"], [])
+
+        # Unit check: allow_source=False must NOT stage an ignored `.goose` symlink target.
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_root = Path(tmp) / "stage"
+            (stage_root / "assets").mkdir(parents=True)
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "src/std.goose").write_text("fn bogus() {}\n")
+            os.symlink("../src/std.goose", stage_root / "assets/src_link.txt")
+            staged = {}
+            gate._ensure_asset_and_symlink_targets(
+                repo, stage_root, Path("assets/src_link.txt"),
+                allow_source=False, deleted_paths=set(), staged_sources=staged,
+            )
+            self.assertFalse((stage_root / "src/std.goose").exists())
+            self.assertEqual(staged, {})
 
 
 if __name__ == "__main__":
