@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -55,6 +56,7 @@ TY_SLICE = 6
 TY_REF = 7
 TY_STRUCT = 8
 TY_ENUM = 9
+TY_FN = 10
 A_FIXED = 0
 A_VAR = 1
 A_LIMITED = 2
@@ -582,17 +584,44 @@ def ir_type_name(types, nodes, tokens, tid, depth=0):
     return f"type#{tid}"
 
 
+def ir_type_has_pointers(types, nodes, tid, depth=0):
+    """Return True if a type's elements contain pointers/slices whose size doubles in Wasm64."""
+    if tid < 0 or tid >= len(types) or depth > 12:
+        return False
+    t = types[tid]
+    k = t["kind"]
+    if k in (TY_SLICE, TY_REF, TY_FN):
+        return True
+    if k == TY_ARRAY:
+        # Outer array storage holds elements; nested nonfixed arrays store pointer headers.
+        if depth > 0 and (
+            t["array_kind"] in (A_VAR, A_GROW, A_GROWSHRINK)
+            or (t["array_kind"] == A_LIMITED and t["count"] < 0)
+        ):
+            return True
+        return ir_type_has_pointers(types, nodes, t["element"], depth + 1)
+    if k in (TY_STRUCT, TY_ENUM):
+        decl = t["declaration"]
+        if 0 <= decl < len(nodes):
+            fld = nodes[decl]["first"]
+            while fld != -1:
+                fn = nodes[fld]
+                if ir_type_has_pointers(types, nodes, fn["type_id"], depth + 1):
+                    return True
+                fld = fn["next"]
+    return False
+
+
 def ir_owned_regions(types, nodes, tokens, tid, prefix="", depth=0):
-    """Return list of (name_path, type_str) for each data region owned by a Goose value."""
+    """Return list of (name_path, type_str, has_pointers) for each data region owned by a Goose value."""
     if tid < 0 or tid >= len(types) or depth > 12:
         return []
     t = types[tid]
     k = t["kind"]
     if k == TY_ARRAY:
-        if t["array_kind"] in (A_VAR, A_GROW, A_GROWSHRINK):
-            return [(prefix, ir_type_name(types, nodes, tokens, tid))]
-        if t["array_kind"] == A_LIMITED and t["count"] < 0:
-            return [(prefix, ir_type_name(types, nodes, tokens, tid))]
+        if t["array_kind"] in (A_VAR, A_GROW, A_GROWSHRINK) or (t["array_kind"] == A_LIMITED and t["count"] < 0):
+            has_ptrs = ir_type_has_pointers(types, nodes, t["element"], depth=1)
+            return [(prefix, ir_type_name(types, nodes, tokens, tid), has_ptrs)]
         return []
     if k == TY_STRUCT:
         decl = t["declaration"]
@@ -610,7 +639,7 @@ def ir_owned_regions(types, nodes, tokens, tid, prefix="", depth=0):
                 fld = fn["next"]
             if not is_root and out:
                 # Non-root struct with a single resizable tail owns one region.
-                return [(prefix, ir_type_name(types, nodes, tokens, tid))]
+                return [(prefix, ir_type_name(types, nodes, tokens, tid), any(p for _, _, p in out))]
             return out
     return []
 
@@ -661,12 +690,13 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
         src_real = real_source(tk["source"])
         line = tk["line"]
         if flags & S_GLOBAL:
-            for path_name, tstr in ir_owned_regions(types, nodes, tokens, tid, name):
+            for path_name, tstr, has_ptrs in ir_owned_regions(types, nodes, tokens, tid, name):
                 ir_globals.append({
                     "label": path_name,
                     "type": tstr,
                     "source": src_name,
                     "line": line,
+                    "has_pointers": has_ptrs,
                 })
         elif not (flags & (S_FUNCTION | S_TYPE | S_EXTERN | S_BUILTIN)):
             owner = sym["owner"]
@@ -682,7 +712,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                         owners_by_source_fn[(fn_src_real, fn_name)].append(owner)
                     if owner not in line_owners.setdefault(line, []):
                         line_owners[line].append(owner)
-                for path_name, tstr in owned:
+                for path_name, tstr, has_ptrs in owned:
                     rec = {
                         "function": fn_name,
                         "label": f"{fn_name}::{path_name}",
@@ -690,6 +720,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                         "type": tstr,
                         "source": src_name,
                         "line": line,
+                        "has_pointers": has_ptrs,
                     }
                     owner_locals.setdefault((owner, line), []).append(rec)
 
@@ -824,6 +855,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                 "type": g["type"],
                 "location": f"{g['source']}:{g['line']}",
                 "holders": [],
+                "has_pointers": g["has_pointers"],
             }
         else:
             attribution[rid] = {
@@ -832,6 +864,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                 "type": "unknown",
                 "location": f"line {line}" if line is not None else "",
                 "holders": [],
+                "has_pointers": False,
             }
 
     # Propagate dynamic call-stack depths from _start / main to map scoped slots.
@@ -884,12 +917,14 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                         "label": c["label"],
                         "type": c["type"],
                         "location": f"{c['source']}:{c['line']}",
+                        "has_pointers": c["has_pointers"],
                     })
             if not holders_for_acq:
                 holders_for_acq.append({
                     "label": f"{fn_name}::<temp>",
                     "type": "nonfixed",
                     "location": f"line {line}" if line is not None else "",
+                    "has_pointers": False,
                 })
             resolved.append((rel_off, holders_for_acq))
         resolved_fn_acqs[fidx] = resolved
@@ -936,10 +971,16 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                 "type": "unknown",
                 "location": "",
                 "holders": [],
+                "has_pointers": False,
             }
         else:
             depth = rid - gcount
-            holders = slot_holders.get(rid, [])
+            raw_holders = slot_holders.get(rid, [])
+            has_ptrs = any(h.get("has_pointers", False) for h in raw_holders)
+            holders = [
+                {"label": h["label"], "type": h["type"], "location": h["location"]}
+                for h in raw_holders
+            ]
             if len(holders) == 1:
                 h = holders[0]
                 attribution[rid] = {
@@ -948,6 +989,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                     "type": h["type"],
                     "location": h["location"],
                     "holders": holders,
+                    "has_pointers": has_ptrs,
                 }
             elif len(holders) > 1:
                 unique_types = list(dict.fromkeys(h["type"] for h in holders))
@@ -961,6 +1003,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                     "type": type_str,
                     "location": holders[0]["location"],
                     "holders": holders,
+                    "has_pointers": has_ptrs,
                 }
             else:
                 attribution[rid] = {
@@ -969,6 +1012,7 @@ def map_regions_to_ir(wasm_bytes, wasm_info, ir_data, entry_path, wasm_stats=Non
                     "type": "nonfixed",
                     "location": "",
                     "holders": [],
+                    "has_pointers": False,
                 }
 
     return attribution
@@ -2022,8 +2066,35 @@ def measure_instrumented(goosew, wtime, src, opt, extra_flags, cases, guest_args
     return (wasm_bytes, info, runs, wasm_stats) if capture_stats else (wasm_bytes, info, runs)
 
 
+_RUNTIME_EXHAUSTION_RE = re.compile(
+    r"(?:"
+    r"goose runtime error: (?:"
+    r"data region exhausted"
+    r"|data stack overflow"
+    r"|linear memory exhausted"
+    r"|activation stack exhausted"
+    r"|activation/scratch arena exhausted"
+    r"|data-region count exhausted"
+    r"|fixed value region exhausted"
+    r"|image region exhausted"
+    r"|multi-memory bank pool exhausted"
+    r")(?:\s*\(line\s+\d+\))?"
+    r"|ResourceLimit: memory (?:"
+    r"too large"
+    r"|allocation overflow"
+    r"|limit"
+    r"|allocation failed"
+    r")"
+    r")\s*$"
+)
+
+
 def is_region_overflow_error(stderr_bytes, returncode=None):
-    """Match only exact Goose / wtime-aot runtime exhaustion diagnostics, never app stderr."""
+    """Match exact Goose / wtime-aot runtime exhaustion diagnostics at the end of stderr.
+
+    Handles guests that wrote unterminated output to stderr immediately before aborting,
+    while rejecting ordinary application exits and non-runtime stderr text.
+    """
     if returncode is not None and returncode == 0:
         return False
     # Goose runtime aborts via goose.abort exit with code 1 (or trap signals < 0); ordinary
@@ -2031,30 +2102,7 @@ def is_region_overflow_error(stderr_bytes, returncode=None):
     if returncode is not None and returncode > 1:
         return False
     text = stderr_bytes.decode("utf-8", "replace")
-    goose_aborts = (
-        "goose runtime error: data region exhausted",
-        "goose runtime error: data stack overflow",
-        "goose runtime error: linear memory exhausted",
-        "goose runtime error: activation stack exhausted",
-        "goose runtime error: activation/scratch arena exhausted",
-        "goose runtime error: data-region count exhausted",
-        "goose runtime error: fixed value region exhausted",
-        "goose runtime error: image region exhausted",
-        "goose runtime error: multi-memory bank pool exhausted",
-    )
-    wtime_limits = (
-        "ResourceLimit: memory too large",
-        "ResourceLimit: memory allocation overflow",
-        "ResourceLimit: memory limit",
-        "ResourceLimit: memory allocation failed",
-    )
-    for line in text.splitlines():
-        s = line.strip()
-        if any(s.startswith(prefix) for prefix in goose_aborts):
-            return True
-        if any(s.startswith(prefix) for prefix in wtime_limits):
-            return True
-    return False
+    return _RUNTIME_EXHAUSTION_RE.search(text) is not None
 
 
 def _check_run_failures(runs):
@@ -2322,12 +2370,17 @@ def analyze_program(
                     f"program failed sparse-stack measurement even at max reserve: {last_sparse_err}"
                 )
 
-        # 3b. If equal-partition Wasm32 fixed regions overflowed even at MAX_WASM32_PAGES (e.g. a
-        #     heavily skewed multi-region workload), seed a weighted Wasm32 profile from the Wasm64
-        #     sparse peaks and re-measure Wasm32 before declaring exceeds-wasm32!
+        # 3b. Build static region attribution early (needed both for reporting and for Wasm32
+        #     pointer-width adjustment if raw sparse-seeded weighted measurement overflows).
+        attribution = map_regions_to_ir(fixed_wasm, fixed_info, ir_data, src, wasm_stats=fixed_wasm_stats)
+
+        # 3c. If equal-partition Wasm32 fixed regions overflowed even at MAX_WASM32_PAGES (e.g. a
+        #     heavily skewed multi-region workload), try weighted Wasm32 measurement seeded from
+        #     Wasm64 sparse peaks (and if mixed pointer-bearing/scalar regions overflow under raw
+        #     Wasm64 ratios, also try a Wasm32-adjusted seed halving pointer-bearing weights).
         if fixed_info["has_regions"] and not fixed_measurement_ok and sparse_active_runs is not None:
             rcount_seed = fixed_info["region_count"]
-            seed_regions = []
+            raw_seed_regions = []
             for rid in range(rcount_seed):
                 sp_peak = 0
                 sp_touched = False
@@ -2338,44 +2391,66 @@ def analyze_program(
                         if rstat["touched"]:
                             sp_touched = True
                         sp_peak = max(sp_peak, rstat["peak_bytes"])
-                seed_regions.append({"id": rid, "peak_bytes": sp_peak, "touched": sp_touched})
-            _, seed_weights = compute_profile_weights(seed_regions, 25.0)
-            for sr, sw in zip(seed_regions, seed_weights):
-                sr["profile_weight"] = sw
-            seed_prof = tmpdir / "seed_weighted.region-profile"
-            seed_prof.write_text(render_profile_text(src.name, opt, 25.0, seed_regions), encoding="utf-8")
+                raw_seed_regions.append({
+                    "id": rid,
+                    "peak_bytes": sp_peak,
+                    "touched": sp_touched,
+                    "has_pointers": attribution.get(rid, {}).get("has_pointers", False),
+                })
 
-            for max_pages in FIXED_MAX_PAGES_LADDER:
-                _, _, w_runs = measure_instrumented(
-                    goosew,
-                    wtime,
-                    src,
-                    opt,
-                    [
-                        "--wasm-fixed-regions",
-                        "--wasm-region-profile",
-                        str(seed_prof),
-                        "--wasm-max-pages",
-                        str(max_pages),
-                    ],
-                    cases,
-                    guest_args,
-                    tmpdir,
-                    f"fixed_weighted_p{max_pages}",
-                    runner,
-                )
-                wst, wmsg = _check_run_failures(w_runs)
-                if wst == "error":
-                    raise RuntimeError(wmsg)
-                if wst == "ok" and all(item["stats"] is not None for item in w_runs):
-                    fixed_measurement_ok = True
-                    fixed_measurement_pages = max_pages
-                    fixed_active_runs = w_runs
-                    measurement_mode = "fixed-regions-weighted"
+            seed_candidates = [("raw", raw_seed_regions)]
+            ptr_flags = [sr["has_pointers"] for sr in raw_seed_regions if sr["peak_bytes"] > 0]
+            if any(ptr_flags) and not all(ptr_flags):
+                adj_seed_regions = []
+                for sr in raw_seed_regions:
+                    adj_peak = max(1, sr["peak_bytes"] // 2) if (sr["has_pointers"] and sr["peak_bytes"] > 0) else sr["peak_bytes"]
+                    adj_seed_regions.append({
+                        "id": sr["id"],
+                        "peak_bytes": adj_peak,
+                        "touched": sr["touched"],
+                    })
+                seed_candidates.append(("wasm32_adj", adj_seed_regions))
+
+            for seed_tag, seed_regs in seed_candidates:
+                if fixed_measurement_ok:
                     break
+                _, seed_weights = compute_profile_weights(seed_regs, 25.0)
+                for sr, sw in zip(seed_regs, seed_weights):
+                    sr["profile_weight"] = sw
+                seed_prof = tmpdir / f"seed_weighted_{seed_tag}.region-profile"
+                seed_prof.write_text(render_profile_text(src.name, opt, 25.0, seed_regs), encoding="utf-8")
+
+                for max_pages in FIXED_MAX_PAGES_LADDER:
+                    _, _, w_runs = measure_instrumented(
+                        goosew,
+                        wtime,
+                        src,
+                        opt,
+                        [
+                            "--wasm-fixed-regions",
+                            "--wasm-region-profile",
+                            str(seed_prof),
+                            "--wasm-max-pages",
+                            str(max_pages),
+                        ],
+                        cases,
+                        guest_args,
+                        tmpdir,
+                        f"fixed_weighted_{seed_tag}_p{max_pages}",
+                        runner,
+                    )
+                    wst, wmsg = _check_run_failures(w_runs)
+                    if wst == "error":
+                        raise RuntimeError(wmsg)
+                    if wst == "ok" and all(item["stats"] is not None for item in w_runs):
+                        fixed_measurement_ok = True
+                        fixed_measurement_pages = max_pages
+                        fixed_active_runs = w_runs
+                        measurement_mode = "fixed-regions-weighted"
+                        break
             if not fixed_measurement_ok:
                 fixed_measurement_pages = None
-                measurement_mode = "exceeds-wasm32"
+                measurement_mode = "wasm32-unmeasured"
 
         # Baseline outputs: use Wasm32 fixed runs when available, else Wasm64 sparse runs;
         # when both succeeded, require identical stdout AND stderr between Wasm32 and Wasm64!
@@ -2406,8 +2481,7 @@ def analyze_program(
                 "peak_rss_bytes": item["run"]["peak_rss_bytes"],
             })
 
-        # 4. Build static region map + aggregate dynamic Wasm32 and Wasm64 high-water marks.
-        attribution = map_regions_to_ir(fixed_wasm, fixed_info, ir_data, src, wasm_stats=fixed_wasm_stats)
+        # 4. Aggregate dynamic Wasm32 and Wasm64 high-water marks onto static region map.
         rcount = fixed_info["region_count"]
         gcount = fixed_info["global_region_count"]
 
@@ -2495,6 +2569,8 @@ def analyze_program(
         fixed_max_pages = DEFAULT_FIXED_MAX_PAGES
         fixed_flags = [*CLASSIC_COMPILER_FLAGS, "--wasm-fixed-regions"]
         fixed_validated = False
+        headroom_satisfied = True
+        headroom_shortfalls = []
         sparse_flags = [*CLASSIC_COMPILER_FLAGS, "--wasm-sparse-stacks", "--wasm-stack-reserve", sparse_reserve_str]
         sparse_validated = False
         profile_tmp = tmpdir / "tuned.region-profile"
@@ -2543,6 +2619,22 @@ def analyze_program(
                 tcap = tuned_info["regions"][r["id"]]["capacity_bytes"]
                 r["tuned_capacity_bytes"] = tcap
                 r["tuned_utilization_pct"] = round(100.0 * r["peak_bytes"] / tcap, 2) if tcap > 0 else 0.0
+                if r["target_bytes"] > tcap:
+                    achieved_pct = (
+                        round(100.0 * (tcap / r["peak_bytes"] - 1.0), 2)
+                        if r["peak_bytes"] > 0
+                        else 0.0
+                    )
+                    headroom_shortfalls.append({
+                        "region_id": r["id"],
+                        "label": r["label"],
+                        "peak_bytes": r["peak_bytes"],
+                        "target_bytes": r["target_bytes"],
+                        "tuned_capacity_bytes": tcap,
+                        "shortfall_bytes": r["target_bytes"] - tcap,
+                        "achieved_headroom_pct": achieved_pct,
+                    })
+            headroom_satisfied = len(headroom_shortfalls) == 0
 
             # Validate real uninstrumented production build with --compiler classic --wasm-fixed-regions --wasm-region-profile!
             val_fixed_flags = ["--wasm-fixed-regions", "--wasm-region-profile", str(profile_tmp)]
@@ -2571,9 +2663,10 @@ def analyze_program(
                 write_profile.parent.mkdir(parents=True, exist_ok=True)
                 write_profile.write_text(profile_text, encoding="utf-8")
         elif rcount > 0:
-            # Workload exceeded Wasm32 4 GiB fixed-region limits; leave tuned capacities unset.
+            # Wasm32 fixed-region measurement did not complete within 65535 pages; leave tuned capacities unset.
             fixed_max_pages = None
             fixed_flags = []
+            headroom_satisfied = False
             for r in regions_out:
                 r["target_bytes"] = None
                 r["profile_weight"] = None
@@ -2581,8 +2674,8 @@ def analyze_program(
                 r["tuned_utilization_pct"] = None
             if write_profile is not None:
                 raise RuntimeError(
-                    "refusing to write fixed-region profile: workload exceeds Wasm32 4 GiB fixed-region limit; "
-                    "use --wasm-sparse-stacks instead"
+                    "refusing to write fixed-region profile: Wasm32 fixed-region measurement did not "
+                    "complete within 65535 pages; use --wasm-sparse-stacks instead"
                 )
         else:
             if write_profile is not None:
@@ -2628,6 +2721,13 @@ def analyze_program(
                     f"region {r['id']} ({r['label']}): unused (0 B peak) with "
                     f"{format_bytes_human(r['capacity_bytes'])} reserved"
                 )
+        for sf in headroom_shortfalls:
+            warnings.append(
+                f"region {sf['region_id']} ({sf['label']}): {MAX_WASM32_PAGES}-page Wasm32 cap "
+                f"cannot satisfy requested {headroom_pct:g}% headroom "
+                f"(tuned {format_bytes_human(sf['tuned_capacity_bytes'])} vs target "
+                f"{format_bytes_human(sf['target_bytes'])}, achieved {sf['achieved_headroom_pct']:.1f}%)"
+            )
 
         # 7. Optional --compare-modes across classic fixed, fixed-tuned, sparse-stacks, multi-memory.
         modes_report = None
@@ -2715,6 +2815,8 @@ def analyze_program(
                 "fixed_regions_flags": fixed_flags,
                 "fixed_regions_max_pages": fixed_max_pages,
                 "fixed_regions_validated": fixed_validated,
+                "headroom_satisfied": headroom_satisfied,
+                "headroom_shortfalls": headroom_shortfalls,
                 "sparse_stack_reserve": sparse_reserve_str,
                 "sparse_stack_reserve_bytes": sparse_reserve_bytes,
                 "sparse_stacks_flags": sparse_flags,
@@ -2786,13 +2888,25 @@ def render_text_report(report):
         if rec["fixed_regions_flags"]:
             v_fixed = "validated" if rec["fixed_regions_validated"] else "validation failed"
             lines.append(f"  Fixed regions ({v_fixed}): {' '.join(rec['fixed_regions_flags'])}")
+            if not rec.get("headroom_satisfied", True) and rec.get("headroom_shortfalls"):
+                short_desc = ", ".join(
+                    f"region {sf['region_id']} ({sf['label']}: {sf['achieved_headroom_pct']:.1f}% achieved)"
+                    for sf in rec["headroom_shortfalls"][:3]
+                )
+                lines.append(
+                    f"  Warning: {MAX_WASM32_PAGES}-page Wasm32 cap could not satisfy requested "
+                    f"{report['headroom_pct']:g}% headroom for {short_desc}."
+                )
             if rec["region_profile_path"]:
                 lines.append(f"  Wrote region profile: {rec['region_profile_path']}")
             else:
                 compact = ", ".join(f"{r['id']}:{r['profile_weight']}" for r in report["regions"])
                 lines.append(f"  Region weights (use --write-profile FILE to save): {compact}")
         else:
-            lines.append("  Fixed regions: workload exceeds Wasm32 4 GiB limit; use sparse stacks.")
+            lines.append(
+                f"  Fixed regions: Wasm32 fixed-region measurement did not complete within "
+                f"{MAX_WASM32_PAGES} pages; use sparse stacks."
+            )
     v_sparse = "validated" if rec["sparse_stacks_validated"] else "validation failed"
     lines.append(f"  Sparse stacks ({v_sparse}): {' '.join(rec['sparse_stacks_flags'])}")
 

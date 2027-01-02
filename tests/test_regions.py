@@ -381,10 +381,14 @@ fn main() {
         self.assertEqual(dep.read_bytes(), dep_orig)
 
         # Fail closed when dependency discovery fails or returns unverifiable paths and target exists.
+        # Mock get_goosew_version so this unit test never depends on a globally installed goosew on PATH.
         existing_prof = self.root / "existing.prof"
         existing_prof.write_text("keep-existing\n", encoding="utf-8")
         for bad_ir in (None, {"sources": []}, {"sources": [str(self.root / "no_such_dep.goose")]}):
-            with mock.patch.object(regions_mod, "dump_ir", return_value=bad_ir):
+            with (
+                mock.patch.object(regions_mod, "get_goosew_version", return_value="mock-goosew"),
+                mock.patch.object(regions_mod, "dump_ir", return_value=bad_ir),
+            ):
                 with self.assertRaises(RuntimeError) as ctx:
                     regions_mod.analyze_program(entry, write_profile=existing_prof)
             self.assertIn("cannot verify imported source dependencies", str(ctx.exception))
@@ -584,14 +588,45 @@ fn main() {
         self.assertEqual(len(slot1["holders"]), 1)
 
     def test_app_stderr_memory_limit_not_misclassified_as_capacity_overflow(self):
-        # Unit checks on is_region_overflow_error.
+        # Unit checks on is_region_overflow_error, including unterminated guest stderr before abort.
         self.assertTrue(regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted (line 6)\n", 1))
+        self.assertTrue(regions_mod.is_region_overflow_error(b"working...goose runtime error: data region exhausted (line 5)\n", 1))
         self.assertTrue(regions_mod.is_region_overflow_error(b"goose runtime error: data stack overflow (line 3)\n", 1))
-        self.assertTrue(regions_mod.is_region_overflow_error(b"ResourceLimit: memory limit\n", 1))
+        self.assertTrue(regions_mod.is_region_overflow_error(b"progress: 50%ResourceLimit: memory limit\n", 1))
         self.assertFalse(regions_mod.is_region_overflow_error(b"memory limit argument invalid\n", 7))
         self.assertFalse(regions_mod.is_region_overflow_error(b"memory limit argument invalid\n", 1))
         self.assertFalse(regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted\n", 7))
         self.assertFalse(regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted\n", 0))
+        self.assertFalse(
+            regions_mod.is_region_overflow_error(b"goose runtime error: data region exhausted\nlater app line\n", 1)
+        )
+
+        # End-to-end: guest writing unterminated stderr BEFORE overflowing a default fixed region
+        # must still be recognized as capacity exhaustion and recovered cleanly!
+        unterm_src = self.write_src(
+            "unterm_ovf.goose",
+            """
+import os;
+var big: i64[>..] = [];
+var a: u8[>..] = [];
+var b: u8[>..] = [];
+var c: u8[>..] = [];
+fn main() {
+    write_stderr("working...");
+    for i in 0..550000 { big.push(i); }
+    a.push(1);
+    b.push(2);
+    c.push(3);
+    print(big.len + a.len + b.len + c.len);
+}
+""".lstrip(),
+        )
+        code_u, out_u, err_u = run_regions("--json", unterm_src)
+        self.assertEqual(code_u, 0, err_u)
+        rep_u = json.loads(out_u)
+        self.assertTrue(rep_u["summary"]["default_fixed_overflowed"])
+        self.assertEqual(rep_u["summary"]["measurement_mode"], "fixed-regions-expanded")
+        self.assertTrue(rep_u["recommendations"]["fixed_regions_validated"])
 
         # End-to-end: app printing "memory limit ..." and exiting 7 must fail immediately (no retry).
         src = self.write_src(
@@ -610,6 +645,112 @@ fn main() {
         self.assertEqual(code, 2)
         self.assertIn("exited 7", err)
         self.assertIn("memory limit argument invalid", err)
+
+    def test_unmet_headroom_at_65535_page_cap_is_reported(self):
+        # Asking for huge headroom (1000000%) on a 1 MiB region pushes target (~10 GiB) past
+        # the 65535-page (4 GiB) Wasm32 cap. Verify headroom_satisfied=False, shortfall details,
+        # and clear warning in both JSON and text output.
+        src = self.write_src(
+            "huge_headroom.goose",
+            """
+var buf: i64[>..] = [];
+var tiny: u8[>..] = [];
+fn main() {
+    for i in 0..131072 { buf.push(i); }
+    tiny.push(1);
+    print(buf.len + tiny.len);
+}
+""".lstrip(),
+        )
+        code, out, err = run_regions("--headroom", "1000000", "--json", src)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        rec = report["recommendations"]
+        self.assertEqual(rec["fixed_regions_max_pages"], 65535)
+        self.assertTrue(rec["fixed_regions_validated"])
+        self.assertFalse(rec["headroom_satisfied"])
+        self.assertEqual(len(rec["headroom_shortfalls"]), 1)
+        sf = rec["headroom_shortfalls"][0]
+        self.assertEqual(sf["label"], "buf")
+        self.assertEqual(sf["peak_bytes"], 131072 * 8)
+        self.assertGreater(sf["target_bytes"], sf["tuned_capacity_bytes"])
+        self.assertGreater(sf["shortfall_bytes"], 0)
+        self.assertTrue(any("65535-page Wasm32 cap" in w for w in report["warnings"]))
+
+        # Verify text report also prints the unmet-headroom warning clearly.
+        text_report = regions_mod.render_text_report(report)
+        self.assertIn("65535-page Wasm32 cap could not satisfy requested 1e+06% headroom", text_report)
+
+    def test_wasm32_unmeasured_mode_and_pointer_adjusted_retry(self):
+        # Verify pointer-bearing IR detection on mixed pointer-bearing vs scalar regions,
+        # and verify wasm32-unmeasured mode when even adjusted weighted Wasm32 retries overflow.
+        src = self.write_src(
+            "mixed_ptrs.goose",
+            """
+const TAG: const u8[:] = "x";
+var ptrs: const u8[:][>..] = [];
+var scalars: i64[>..] = [];
+fn main() {
+    for i in 0..200 {
+        ptrs.push(TAG);
+        scalars.push(i);
+    }
+    print(ptrs.len + scalars.len);
+}
+""".lstrip(),
+        )
+        # Resolve cached compilers via toolchain.sh so this test works on clean PATH=/usr/bin:/bin.
+        stage = self.root / "stage_unm"
+        stage.mkdir()
+        resolve_cmd = (
+            "set -euo pipefail\n"
+            "source ./toolchain.sh\n"
+            "goose_tools_compilers \"$1\" cached >&2\n"
+            "printf '%s\\n%s\\n' \"$goosew_bin\" \"$wtime_bin\"\n"
+        )
+        r = subprocess.run(["bash", "-c", resolve_cmd, "res", str(stage)], cwd=ROOT, capture_output=True, text=True, check=True)
+        goosew_bin, wtime_bin = r.stdout.strip().splitlines()
+
+        real_measure = regions_mod.measure_instrumented
+        seen_tags = []
+
+        def fake_measure(gw, wt, s, opt, extra_flags, cases, gargs, tmpdir, tag, runner, **kw):
+            seen_tags.append(tag)
+            if tag.startswith("fixed_"):
+                # Compile real wasm for static info, but simulate runtime exhaustion on every fixed pass.
+                wb, info, runs, *rest = real_measure(gw, wt, s, opt, extra_flags, cases, gargs, tmpdir, tag, runner, **kw)
+                ovf_runs = [{
+                    "run": {
+                        "returncode": 1,
+                        "stdout": b"",
+                        "stderr": b"goose runtime error: data region exhausted (line 5)\n",
+                        "elapsed_ms": 1.0,
+                        "cpu_ms": 0.5,
+                        "peak_rss_bytes": 512 * 1024,
+                    },
+                    "clean_stdout": b"",
+                    "stats": None,
+                }]
+                return (wb, info, ovf_runs, *rest) if rest else (wb, info, ovf_runs)
+            return real_measure(gw, wt, s, opt, extra_flags, cases, gargs, tmpdir, tag, runner, **kw)
+
+        with (
+            mock.patch.object(regions_mod, "GOOSEW", goosew_bin),
+            mock.patch.object(regions_mod, "WTIME", wtime_bin),
+            mock.patch.object(regions_mod, "measure_instrumented", side_effect=fake_measure),
+        ):
+            report = regions_mod.analyze_program(src)
+
+        # Must have tried BOTH raw sparse-seeded weighted retry AND wasm32_adj pointer-adjusted retry!
+        self.assertTrue(any(t.startswith("fixed_weighted_raw_") for t in seen_tags), seen_tags)
+        self.assertTrue(any(t.startswith("fixed_weighted_wasm32_adj_") for t in seen_tags), seen_tags)
+        # Must report neutral "wasm32-unmeasured" (not falsely asserting exceeds-wasm32!).
+        self.assertEqual(report["summary"]["measurement_mode"], "wasm32-unmeasured")
+        self.assertFalse(report["recommendations"]["headroom_satisfied"])
+        self.assertTrue(report["recommendations"]["sparse_stacks_validated"])
+        self.assertIsNone(report["regions"][0]["peak_bytes"])
+        self.assertEqual(report["regions"][0]["sparse_peak_bytes"], 200 * 16)
+        self.assertEqual(report["regions"][1]["sparse_peak_bytes"], 200 * 8)
 
     def test_progressive_capacity_growth_beyond_64m_and_4096_pages(self):
         # 9,000,000 i64s = 72,000,000 B: overflows default 64M sparse stacks AND 4096-page fixed regions.
