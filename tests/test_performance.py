@@ -1949,7 +1949,7 @@ class Performance(unittest.TestCase):
     def test_new_advice_categories(self):
         cases = [
             ("bounds_checkfree",
-             ["unproven-loop-index"] * 4 + ["checkfree-blocker"] * 4),
+             ["unproven-loop-index"] * 4 + ["checkfree-blocker"] * 6),
             ("layout_copies",
              ["struct-padding-hole", "struct-padding-hole",
               "variable-layout-field", "variable-layout-field",
@@ -1983,6 +1983,84 @@ class Performance(unittest.TestCase):
         self.assertEqual(row["rule"], "checkfree-blocker")
         self.assertEqual(row["severity"], "advice")
         self.assertNotIn("fix", row)
+        # Guard invalidated inside else branch when index is mutated.
+        self.entry.write_text(
+            "checkfree fn bad_else(a: const i64[:], i: i64) -> i64 {\n"
+            "    var idx = i;\n"
+            "    if idx < 0 || idx >= a.len { return 0; } else {\n"
+            "        idx += 1;\n"
+            "        return a[idx];\n"
+            "    }\n"
+            "}\n"
+            "fn main() { let a: i64[2] = [1, 2]; print(bad_else(a, 0)); }\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "checkfree-blocker")
+        # Guard on order[i] invalidated when order is mutated before the indexed read.
+        self.entry.write_text(
+            "fn bad_mut_order(data: const i64[:], order: i64[:]) -> i64 {\n"
+            "    var total = 0;\n"
+            "    for i in order.len {\n"
+            "        if order[i] >= 0 && order[i] < data.len {\n"
+            "            order[i] = 99;\n"
+            "            total += data[order[i]];\n"
+            "        }\n"
+            "    }\n"
+            "    return total;\n"
+            "}\n"
+            "fn main() {\n"
+            "    let data: i64[2] = [1, 2];\n"
+            "    var order: i64[2] = [0, 1];\n"
+            "    print(bad_mut_order(data, order));\n"
+            "}\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "unproven-loop-index")
+        # Global coroutine frame resumed from main must trigger coro-yield-live-frame,
+        # while one only resumed behind `if false` must stay suppressed.
+        self.entry.write_text(
+            "coro fn live_global(n: i64) yield i64 {\n"
+            "    var big: u8[128] = [0; 128];\n"
+            "    big[0] = n as! u8;\n"
+            "    yield 1;\n"
+            "    yield big[0];\n"
+            "}\n"
+            "coro fn dead_global(n: i64) yield i64 {\n"
+            "    var big: u8[128] = [0; 128];\n"
+            "    big[0] = n as! u8;\n"
+            "    yield 1;\n"
+            "    yield big[0];\n"
+            "}\n"
+            "var g_live = live_global { n: 5, .. };\n"
+            "var g_dead = dead_global { n: 6, .. };\n"
+            "fn main() {\n"
+            "    let a, _ = g_live.resume();\n"
+            "    let b, _ = g_live.resume();\n"
+            "    if false { let c, _ = g_dead.resume(); print(c); }\n"
+            "    print(a + b);\n"
+            "}\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "coro-yield-live-frame")
+        # Unreachable exit before free_slice must not suppress loop-pool-churn.
+        self.entry.write_text(
+            "import slice_pool;\n"
+            "fn run(n: i64) -> i64 {\n"
+            "    var sp = slice_pool<u8> {};\n"
+            "    var total = 0;\n"
+            "    for i in n {\n"
+            "        let buf = alloc_slice(sp, 16);\n"
+            "        buf[0] = i as! u8;\n"
+            "        if false { continue; }\n"
+            "        total += buf[0];\n"
+            "        free_slice(sp, buf);\n"
+            "    }\n"
+            "    return total;\n"
+            "}\n"
+            "fn main() { print(run(4)); }\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "loop-pool-churn")
         # Modified stdlib module with the same filename must not inherit stdlib contracts.
         stdlib_dir = self.entry.parent / "custom_stdlib"
         stdlib_dir.mkdir(exist_ok=True)

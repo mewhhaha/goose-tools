@@ -4,9 +4,16 @@ struct Edge {
 }
 
 var table: i64[>..] = [];
+var scratch_arr: i64[>..] = [];
 
 fn helper_load(a: const i64[:], raw: i64) -> i64 {
     return a[raw];
+}
+
+fn shrink_scratch() {
+    if scratch_arr.len > 8 {
+        scratch_arr.pop();
+    }
 }
 
 fn indirect_reads(
@@ -45,6 +52,23 @@ fn checkfree_unrelated_guard(a: u32 in table, raw: i64) -> i64 {
     return table[a] + table[raw];
 }
 
+fn checkfree_mutated_guard(a: u32 in table, raw: i64) -> i64 {
+    var idx = raw;
+    if idx < 0 || idx >= table.len { return 0; }
+    idx += 1;
+    return table[a] + table[idx];
+}
+
+fn checkfree_stale_saved_len(a: u32 in table) -> i64 {
+    let n = scratch_arr.len;
+    var total = table[a];
+    for i in n {
+        shrink_scratch();
+        total += scratch_arr[i];
+    }
+    return total;
+}
+
 fn checkfree_call_blocker(a: u32 in table, raw: i64) -> i64 {
     return table[a] + helper_load(table, raw);
 }
@@ -59,6 +83,8 @@ fn main() {
     table.push(20);
     table.push(30);
     table.push(40);
+    scratch_arr.push(1);
+    scratch_arr.push(2);
     let data: i64[4] = [3, 5, 7, 11];
     let order: i64[3] = [0, 2, 1];
     let edges: Edge[2] = [Edge { to: 1, weight: 2 }, Edge { to: 3, weight: 4 }];
@@ -68,6 +94,8 @@ fn main() {
         dynamic_slice_loop("abcdefgh", 3, 2),
         checkfree_candidate(idx, 2),
         checkfree_unrelated_guard(idx, 2),
+        checkfree_mutated_guard(idx, 1),
+        checkfree_stale_saved_len(idx),
         checkfree_call_blocker(idx, 0),
         checkfree_slice_blocker(idx, 0, 2)
     );

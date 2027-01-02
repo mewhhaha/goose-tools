@@ -149,12 +149,27 @@ recursive fn perf_scratch_scan_node(
     }
     if n.kind == N_MATCH {
         perf_scratch_scan_node(p, c, n.left, sym, grown, escaped, steps, depth + 1);
-        if perf_constant(p, c, n.left).valid { return; }
+        let const_scrut = perf_constant(p, c, n.left).valid;
         var a = n.first;
         while a >= 0 && !escaped {
             let arm: const Node& = p.nodes[a];
-            if arm.kind == N_ARM && arm.third < 0 {
-                perf_scratch_scan_node(p, c, arm.right, sym, grown, escaped, steps, depth + 1);
+            if arm.kind == N_ARM {
+                if arm.third >= 0 {
+                    perf_scratch_scan_node(p, c, arm.third, sym, grown, escaped, steps, depth + 1);
+                    if escaped { return; }
+                    if perf_truth(p, c, arm.third) == 0 {
+                        a = arm.next;
+                        continue;
+                    }
+                }
+                if const_scrut {
+                    if perf_contains_sym(p, arm.right, sym) {
+                        escaped = true;
+                        return;
+                    }
+                } else {
+                    perf_scratch_scan_node(p, c, arm.right, sym, grown, escaped, steps, depth + 1);
+                }
             }
             a = arm.next;
         }
@@ -271,10 +286,11 @@ fn perf_scratch_usage(p: Program&, c: Checker&, decl_id: i64, sym: i64) -> bool,
     return grown, escaped;
 }
 
-// Check whether any node inside `node_id` contains an early exit targeting
-// the enclosing loop (`continue`, `break` at loop_depth==0, or `return`).
+// Check whether any reachable node inside `node_id` contains an early exit
+// targeting the enclosing loop (`continue`, `break` at loop_depth==0, or `return`).
 recursive fn perf_has_early_loop_exit(
-    p: const Program&,
+    p: Program&,
+    c: Checker&,
     node_id: i64,
     inner_loop_depth: i64,
     depth: i64 = 0
@@ -286,21 +302,96 @@ recursive fn perf_has_early_loop_exit(
     if (n.kind == N_CONTINUE || n.kind == N_BREAK) && inner_loop_depth == 0 {
         return true;
     }
-    let next_ld = if n.kind == N_FOR || n.kind == N_WHILE || n.kind == N_LOOP {
-        inner_loop_depth + 1
-    } else { inner_loop_depth };
-    if n.left >= 0 && perf_has_early_loop_exit(p, n.left, inner_loop_depth, depth + 1) {
+    if n.kind == N_BLOCK {
+        var at = n.first;
+        while at >= 0 {
+            if perf_has_early_loop_exit(
+                p,
+                c,
+                perf_statement(p, at),
+                inner_loop_depth,
+                depth + 1
+            ) {
+                return true;
+            }
+            if perf_stops(p, c, at) { return false; }
+            at = p.nodes[at].next;
+        }
+        return n.right >= 0 &&
+            perf_has_early_loop_exit(p, c, n.right, inner_loop_depth, depth + 1);
+    }
+    if n.kind == N_IF {
+        if perf_has_early_loop_exit(p, c, n.left, inner_loop_depth, depth + 1) { return true; }
+        let truth = perf_truth(p, c, n.left);
+        if truth != 0 &&
+            n.right >= 0 &&
+            perf_has_early_loop_exit(p, c, n.right, inner_loop_depth, depth + 1) {
+            return true;
+        }
+        if truth != 1 &&
+            n.third >= 0 &&
+            perf_has_early_loop_exit(p, c, n.third, inner_loop_depth, depth + 1) {
+            return true;
+        }
+        return false;
+    }
+    if n.kind == N_FOR || n.kind == N_WHILE || n.kind == N_LOOP {
+        if perf_has_early_loop_exit(p, c, n.left, inner_loop_depth, depth + 1) { return true; }
+        var visits = 2;
+        if n.kind == N_FOR {
+            visits = perf_trips(p, c, n.left);
+        }
+        if n.kind == N_WHILE && perf_truth(p, c, n.left) == 0 { visits = 0; }
+        if visits != 0 &&
+            n.right >= 0 &&
+            perf_has_early_loop_exit(p, c, n.right, inner_loop_depth + 1, depth + 1) {
+            return true;
+        }
+        return false;
+    }
+    if n.kind == N_BINARY && (n.integer == T_ANDAND || n.integer == T_OROR) {
+        if perf_has_early_loop_exit(p, c, n.left, inner_loop_depth, depth + 1) { return true; }
+        let truth = perf_truth(p, c, n.left);
+        if n.integer == T_ANDAND && truth == 0 || n.integer == T_OROR && truth == 1 {
+            return false;
+        }
+        return perf_has_early_loop_exit(p, c, n.right, inner_loop_depth, depth + 1);
+    }
+    if n.kind == N_MATCH {
+        if perf_has_early_loop_exit(p, c, n.left, inner_loop_depth, depth + 1) { return true; }
+        var a = n.first;
+        while a >= 0 {
+            let arm: const Node& = p.nodes[a];
+            if arm.kind == N_ARM {
+                if arm.third >= 0 {
+                    if perf_has_early_loop_exit(p, c, arm.third, inner_loop_depth, depth + 1) {
+                        return true;
+                    }
+                    if perf_truth(p, c, arm.third) == 0 {
+                        a = arm.next;
+                        continue;
+                    }
+                }
+                if perf_has_early_loop_exit(p, c, arm.right, inner_loop_depth, depth + 1) {
+                    return true;
+                }
+            }
+            a = arm.next;
+        }
+        return false;
+    }
+    if n.left >= 0 && perf_has_early_loop_exit(p, c, n.left, inner_loop_depth, depth + 1) {
         return true;
     }
-    if n.right >= 0 && perf_has_early_loop_exit(p, n.right, next_ld, depth + 1) {
+    if n.right >= 0 && perf_has_early_loop_exit(p, c, n.right, inner_loop_depth, depth + 1) {
         return true;
     }
-    if n.third >= 0 && perf_has_early_loop_exit(p, n.third, inner_loop_depth, depth + 1) {
+    if n.third >= 0 && perf_has_early_loop_exit(p, c, n.third, inner_loop_depth, depth + 1) {
         return true;
     }
     var child = n.first;
     while child >= 0 {
-        if perf_has_early_loop_exit(p, child, inner_loop_depth, depth + 1) { return true; }
+        if perf_has_early_loop_exit(p, c, child, inner_loop_depth, depth + 1) { return true; }
         child = p.nodes[child].next;
     }
     return false;
@@ -530,7 +621,7 @@ fn perf_find_pool_free(
                 break;
             }
         }
-        if perf_has_early_loop_exit(p, stmt, 0) { return -1; }
+        if perf_has_early_loop_exit(p, c, perf_statement(p, stmt), 0) { return -1; }
         if perf_pool_handle_escapes(p, stmt, sym) { return -1; }
         stmt = st.next;
     }

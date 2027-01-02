@@ -37,12 +37,13 @@ fn perf_is_nonneg_for_counter(
 
 // A single-fallthrough defer inside a loop lowers identically to placing its
 // body at the end of the block. Only flag defer inside a loop when later
-// statements in its block introduce early exits (continue/break/return) that
-// duplicate cleanup across multiple exit paths.
-fn perf_defer_has_multi_exit(p: const Program&, defer_id: i64) -> bool {
+// reachable statements in its block introduce early exits (continue/break/return)
+// that duplicate cleanup across multiple exit paths.
+fn perf_defer_has_multi_exit(p: Program&, c: Checker&, defer_id: i64) -> bool {
     var stmt = p.nodes[defer_id].next;
     while stmt >= 0 {
-        if perf_has_early_loop_exit(p, stmt, 0) { return true; }
+        if perf_has_early_loop_exit(p, c, perf_statement(p, stmt), 0) { return true; }
+        if perf_stops(p, c, stmt) { break; }
         stmt = p.nodes[stmt].next;
     }
     return false;
@@ -78,7 +79,7 @@ recursive fn perf_walk_control_cost(
                 st.token >= 0 &&
                 !seen_tok[st.token] &&
                 !p.sources[p.tokens[st.token].source].library &&
-                perf_defer_has_multi_exit(p, cur) {
+                perf_defer_has_multi_exit(p, c, cur) {
                 let loop_id = loops[loops.len - 1];
                 if p.nodes[loop_id].token >= 0 {
                     seen_tok[st.token] = true;
@@ -434,9 +435,23 @@ fn perf_coro_yield_inst(p: const Program&, frame_sym: i64) -> i64 {
     return p.types[tid].coro_inst;
 }
 
+fn perf_mark_coro_type(p: const Program&, tid_in: i64, live_inst: bool[>..]&) {
+    var tid = tid_in;
+    while tid >= 0 && tid < p.types.len && p.types[tid].kind == TY_REF {
+        tid = p.types[tid].element;
+    }
+    if tid >= 0 && tid < p.types.len {
+        let inst = p.types[tid].coro_inst;
+        if inst >= 0 && inst < live_inst.len {
+            live_inst[inst] = true;
+        }
+    }
+}
+
 // Rule: coro-yield-live-frame
 // Filter p.coro.kept records by coroutine instances actually reached from live
-// walked code (excluding coroutines only constructed behind constant-false guards).
+// walked code (including global coroutine frames resumed/iterated from live code,
+// while excluding coroutines only constructed or resumed behind dead guards).
 fn perf_coro_live_frames(
     p: const Program&,
     walked: const bool[:],
@@ -449,16 +464,32 @@ fn perf_coro_live_frames(
         for i in live_inst.len { live_inst[i] = true; }
     } else {
         for &n, id in p.nodes {
-            if !walked[id] || n.type_id < 0 { continue; }
-            var tid: i64 = n.type_id;
-            while tid >= 0 && tid < p.types.len && p.types[tid].kind == TY_REF {
-                tid = p.types[tid].element;
+            if !walked[id] { continue; }
+            if n.type_id >= 0 {
+                perf_mark_coro_type(p, n.type_id, live_inst);
             }
-            if tid >= 0 && tid < p.types.len {
-                let inst = p.types[tid].coro_inst;
-                if inst >= 0 && inst < live_inst.len {
-                    live_inst[inst] = true;
+            if n.kind == N_CALL {
+                var arg = n.first;
+                while arg >= 0 {
+                    if p.nodes[arg].type_id >= 0 {
+                        perf_mark_coro_type(p, p.nodes[arg].type_id, live_inst);
+                    }
+                    arg = p.nodes[arg].next;
                 }
+                if n.symbol >= 0 && (p.symbols[n.symbol].flags & S_FUNCTION) != 0 {
+                    let cfn = p.symbols[n.symbol].node;
+                    if cfn >= 0 &&
+                        (p.nodes[cfn].flags & F_CORO_RESUME_FN) != 0 &&
+                        p.nodes[cfn].first >= 0 {
+                        perf_mark_coro_type(p, p.nodes[p.nodes[cfn].first].type_id, live_inst);
+                    }
+                }
+            } else if n.kind == N_FUNCTION &&
+                (n.flags & F_CORO_RESUME_FN) != 0 &&
+                n.first >= 0 {
+                perf_mark_coro_type(p, p.nodes[n.first].type_id, live_inst);
+            } else if n.kind == N_FOR && n.left >= 0 && p.nodes[n.left].type_id >= 0 {
+                perf_mark_coro_type(p, p.nodes[n.left].type_id, live_inst);
             }
         }
         // Propagate to nested coroutines called directly from live coroutines.

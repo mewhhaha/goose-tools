@@ -14,6 +14,34 @@ fn make_buf(n: i64) -> u8[>..] {
     return [];
 }
 
+fn make_buf_const_match(n: i64) -> u8[>..] {
+    for i in n {
+        var out: u8[>..] = [];
+        out.push(i as! u8);
+        match 1 {
+            1 => {
+                return out;
+            },
+            _ => {}
+        }
+    }
+    return [];
+}
+
+fn make_buf_runtime_match(n: i64) -> u8[>..] {
+    for i in n {
+        var out: u8[>..] = [];
+        out.push(i as! u8);
+        match i {
+            0 => {
+                return out;
+            },
+            _ => {}
+        }
+    }
+    return [];
+}
+
 fn run(
     patterns: const (const u8[:])[:],
     json_docs: const (const u8[:])[:],
@@ -123,7 +151,9 @@ fn run(
         let re = regex::compile("[a-z]+");
         if regex::matches(re, text) { total += 1; }
     }
-    total += make_buf(n).len;
+    total += make_buf(n).len +
+        make_buf_const_match(n).len +
+        make_buf_runtime_match(n).len;
     return total;
 }
 

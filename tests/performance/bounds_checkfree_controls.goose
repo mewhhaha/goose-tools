@@ -47,6 +47,15 @@ checkfree fn checkfree_saved_len(a: const i64[:]) -> i64 {
     return total;
 }
 
+checkfree fn checkfree_min_len(a: const i64[:]) -> i64 {
+    if a.len < 4 { return 0; }
+    var total = a[0] + a[1] + a[2] + a[3];
+    if a.len >= 2 {
+        total += a[1];
+    }
+    return total;
+}
+
 fn proven_loop_patterns(
     data: const i64[:],
     order: const i64[:],
@@ -66,6 +75,11 @@ fn proven_loop_patterns(
     for idx in order {
         if idx >= 0 && idx < data.len {
             total += data[idx];
+        }
+    }
+    for i in order.len {
+        if order[i] >= 0 && order[i] < data.len {
+            total += data[order[i]];
         }
     }
     for i in n {
@@ -107,6 +121,7 @@ fn main() {
         checkfree_slice_step(data),
         slice_step_with_typed_idx(data, a),
         checkfree_saved_len(data),
+        checkfree_min_len(data),
         proven_loop_patterns(data, order, typed, 2)
     );
 }

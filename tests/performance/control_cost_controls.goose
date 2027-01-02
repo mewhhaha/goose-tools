@@ -53,6 +53,14 @@ fn clean_scalar_and_defer(
         }
         total += i;
     }
+    // Unreachable exit after defer must not trigger loop-defer-unwind.
+    for i in n {
+        defer {
+            total += 1;
+        }
+        if false { continue; }
+        total += i;
+    }
     // Guarded divisions must not be hoisted past zero-divisor checks.
     for x in xs {
         if maybe_zero != 0 {

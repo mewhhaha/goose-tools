@@ -261,8 +261,9 @@ fn perf_sym_exposed_in_fn(p: const Program&, owner: i64, sym: i64) -> bool {
     return steps >= 4096;
 }
 
-// Conservative check: true if root_id performs any write through a reference/slice
-// or any call that may have side effects (mutations / global writes).
+// Conservative check: true if root_id performs any write through a reference/slice,
+// mutates a global (including via array builtins like pop/clear/resize), or calls
+// any function that may do so.
 fn perf_has_indirect_write(
     p: const Program&,
     scopes: const Scopes&,
@@ -290,7 +291,18 @@ fn perf_has_indirect_write(
                 return true;
             }
         } else if n.kind == N_MULTI_ASSIGN {
-            return true;
+            var a = n.left;
+            while a >= 0 {
+                let root = perf_root_symbol(p, a);
+                if root < 0 { return true; }
+                let s: const Symbol& = p.symbols[root];
+                if (s.flags & S_GLOBAL) != 0 { return true; }
+                if s.type_id >= 0 {
+                    let rt: const Type& = p.types[s.type_id];
+                    if rt.kind == TY_REF || rt.kind == TY_SLICE { return true; }
+                }
+                a = p.nodes[a].next;
+            }
         } else if n.kind == N_UNARY && (n.integer == T_INC || n.integer == T_DEC) {
             let root = perf_root_symbol(p, n.left);
             if root >= 0 {
@@ -305,7 +317,25 @@ fn perf_has_indirect_write(
             let callee: const Symbol& = p.symbols[n.symbol];
             if (callee.flags & S_BUILTIN) != 0 {
                 let bi = callee.index;
-                if bi != 21 &&
+                if bi == 2 ||
+                    bi == 24 ||
+                    bi == 25 ||
+                    bi == 26 ||
+                    bi == 27 ||
+                    bi == 28 ||
+                    bi == 29 ||
+                    bi == 40 ||
+                    bi == 41 ||
+                    bi == 42 {
+                    let root = perf_root_symbol(p, n.first);
+                    if root < 0 { return true; }
+                    let s: const Symbol& = p.symbols[root];
+                    if (s.flags & S_GLOBAL) != 0 { return true; }
+                    if s.type_id >= 0 {
+                        let rt: const Type& = p.types[s.type_id];
+                        if rt.kind == TY_REF || rt.kind == TY_SLICE { return true; }
+                    }
+                } else if bi != 21 &&
                     bi != 22 &&
                     bi != 36 &&
                     bi != 37 &&
@@ -317,6 +347,11 @@ fn perf_has_indirect_write(
                 if callee.node >= scopes.effects.len || scopes.effects[callee.node] {
                     return true;
                 }
+                let fn_node: const Node& = p.nodes[callee.node];
+                if (fn_node.flags & F_EXTERN) != 0 || fn_node.right < 0 { return true; }
+                // checker.effects does not record array builtin mutations (pop/clear/resize)
+                // on globals or refs, so inspect the callee body inline within our step budget.
+                stack.push(fn_node.right);
             } else {
                 return true;
             }
@@ -850,6 +885,7 @@ struct PerfLoopFrame {
 struct PerfGuard {
     cond: i64,
     negated: bool = false,
+    disabled_depth: i64 = -1,
 }
 
 fn perf_fn_uses_typed_index(p: const Program&, owner: i64) -> bool {
@@ -866,18 +902,33 @@ fn perf_fn_uses_typed_index(p: const Program&, owner: i64) -> bool {
 }
 
 // True if sequence place `seq` might change length in `owner`.
-fn perf_seq_len_changes_in_fn(p: const Program&, owner: i64, seq: i64) -> bool {
+fn perf_seq_len_changes_in_fn(
+    p: const Program&,
+    scopes: const Scopes&,
+    owner: i64,
+    seq: i64
+) -> bool {
+    let seq_ty = perf_receiver(p, seq);
+    if seq_ty >= 0 &&
+        p.types[seq_ty].kind == TY_ARRAY &&
+        p.types[seq_ty].array_kind == A_FIXED { return false; }
     let root = perf_root_symbol(p, seq);
     if root < 0 { return true; }
     let s: const Symbol& = p.symbols[root];
-    if s.type_id >= 0 {
+    if p.nodes[seq].kind == N_NAME && s.type_id >= 0 {
         let st: const Type& = p.types[s.type_id];
         if st.kind == TY_SLICE && (s.flags & S_MUTABLE) == 0 { return false; }
         if st.kind == TY_ARRAY && st.array_kind == A_FIXED { return false; }
-        if st.kind == TY_REF && (st.flags & TF_CONST) != 0 { return false; }
     }
     if owner < 0 || p.nodes[owner].right < 0 { return true; }
-    return perf_mutated_in(p, p.nodes[owner].right, root);
+    let body = p.nodes[owner].right;
+    if perf_mutated_in(p, body, root) { return true; }
+    let is_ref = s.type_id >= 0 && p.types[s.type_id].kind == TY_REF;
+    if (is_ref || perf_sym_exposed_in_fn(p, owner, root)) &&
+        perf_has_indirect_write(p, scopes, body) {
+        return true;
+    }
+    return false;
 }
 
 // Resolve `seq.len`, `seq.len - k`, or an immutable `let n = seq.len` / `let n = seq.len - k`
@@ -885,6 +936,7 @@ fn perf_seq_len_changes_in_fn(p: const Program&, owner: i64, seq: i64) -> bool {
 recursive fn perf_resolve_len_expr(
     p: Program&,
     c: Checker&,
+    scopes: const Scopes&,
     owner: i64,
     expr_id: i64,
     depth: i64 = 0
@@ -895,7 +947,7 @@ recursive fn perf_resolve_len_expr(
         return true, n.first, 0;
     }
     if n.kind == N_BINARY && n.integer == T_MINUS {
-        let ok, seq, sub = perf_resolve_len_expr(p, c, owner, n.left, depth + 1);
+        let ok, seq, sub = perf_resolve_len_expr(p, c, scopes, owner, n.left, depth + 1);
         if ok {
             let k = perf_constant(p, c, n.right);
             if k.valid && k.value >= 0 { return true, seq, sub + k.value; }
@@ -909,13 +961,48 @@ recursive fn perf_resolve_len_expr(
             p.nodes[s.node].first < 0 &&
             p.nodes[s.node].right >= 0 &&
             (p.nodes[s.node].flags & (F_VAR | F_REFERENCE | F_REUSABLE)) == 0 {
-            let ok, seq, sub = perf_resolve_len_expr(p, c, owner, p.nodes[s.node].right, depth + 1);
-            if ok && !perf_seq_len_changes_in_fn(p, owner, seq) {
+            let ok, seq, sub = perf_resolve_len_expr(
+                p,
+                c,
+                scopes,
+                owner,
+                p.nodes[s.node].right,
+                depth + 1
+            );
+            if ok && !perf_seq_len_changes_in_fn(p, scopes, owner, seq) {
                 return true, seq, sub;
             }
         }
     }
     return false, -1, 0;
+}
+
+// Structural equality for stable expressions including repeated indexed reads
+// such as `order[i]` (guard invalidation handles any intervening mutation).
+recursive fn perf_same_stable_expr(
+    p: const Program&,
+    a: i64,
+    b: i64,
+    depth: i64 = 0
+) -> bool {
+    if a < 0 || b < 0 || depth > 8 { return false; }
+    if perf_equal_value(p, a, b) { return true; }
+    let na: const Node& = p.nodes[a];
+    let nb: const Node& = p.nodes[b];
+    if na.kind != nb.kind || na.type_id < 0 || na.type_id != nb.type_id {
+        return false;
+    }
+    if na.kind == N_INDEX {
+        return perf_same_stable_expr(p, na.left, nb.left, depth + 1) &&
+            perf_same_stable_expr(p, na.right, nb.right, depth + 1);
+    }
+    if na.kind == N_MEMBER && na.symbol == nb.symbol {
+        return perf_same_stable_expr(p, na.left, nb.left, depth + 1);
+    }
+    if na.kind == N_CAST {
+        return perf_same_stable_expr(p, na.left, nb.left, depth + 1);
+    }
+    return false;
 }
 
 // Check if two index expressions refer to the same base plus constant offset:
@@ -927,7 +1014,7 @@ fn perf_same_expr_diff(
     b: i64
 ) -> bool, i64 {
     if a < 0 || b < 0 { return false, 0; }
-    if perf_equal_value(p, a, b) { return true, 0; }
+    if perf_same_stable_expr(p, a, b) { return true, 0; }
     var a_base = a;
     var a_off = 0;
     let na: const Node& = p.nodes[a];
@@ -960,7 +1047,7 @@ fn perf_same_expr_diff(
             }
         }
     }
-    if perf_equal_value(p, a_base, b_base) {
+    if perf_same_stable_expr(p, a_base, b_base) {
         return true, a_off - b_off;
     }
     return false, 0;
@@ -1028,6 +1115,7 @@ recursive fn perf_guard_proves_nonneg(
 recursive fn perf_guard_proves_upper(
     p: Program&,
     c: Checker&,
+    scopes: const Scopes&,
     owner: i64,
     cond: i64,
     negated: bool,
@@ -1042,6 +1130,7 @@ recursive fn perf_guard_proves_upper(
         return perf_guard_proves_upper(
             p,
             c,
+            scopes,
             owner,
             n.left,
             !negated,
@@ -1056,6 +1145,7 @@ recursive fn perf_guard_proves_upper(
             return perf_guard_proves_upper(
                 p,
                 c,
+                scopes,
                 owner,
                 n.left,
                 negated,
@@ -1067,6 +1157,7 @@ recursive fn perf_guard_proves_upper(
                 perf_guard_proves_upper(
                     p,
                     c,
+                    scopes,
                     owner,
                     n.right,
                     negated,
@@ -1078,20 +1169,48 @@ recursive fn perf_guard_proves_upper(
         }
         var op = n.integer;
         if negated { op = perf_flip_cmp(op); }
-        if op != T_LT && op != T_LTEQ && op != T_GT && op != T_GTEQ { return false; }
+        if op != T_LT &&
+            op != T_LTEQ &&
+            op != T_GT &&
+            op != T_GTEQ &&
+            op != T_EQ &&
+            op != T_NEQ { return false; }
+        let ec = perf_constant(p, c, expr);
         for side in 0..2 {
             let lhs = if side == 0 { n.left } else { n.right };
             let rhs = if side == 0 { n.right } else { n.left };
             let cur_op = if side == 0 { op } else { perf_swap_cmp(op) };
-            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, rhs);
+            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, scopes, owner, rhs);
             if !is_len || !perf_same_place(p, lseq, seq) { continue; }
+            // Constant minimum-length guards: `a.len >= 4`, `!(a.len < 4)`, `a.len != 0`, etc.
+            if ec.valid && ec.value >= 0 {
+                let lc = perf_constant(p, c, lhs);
+                if lc.valid {
+                    var has_min = false;
+                    var min_len = 0;
+                    if cur_op == T_LT {
+                        has_min = true;
+                        min_len = lc.value + lsub + 1;
+                    } else if cur_op == T_LTEQ || cur_op == T_EQ {
+                        has_min = true;
+                        min_len = lc.value + lsub;
+                    } else if cur_op == T_NEQ && lc.value == 0 && lsub == 0 {
+                        has_min = true;
+                        min_len = 1;
+                    }
+                    if has_min {
+                        if strict && ec.value < min_len { return true; }
+                        if !strict && ec.value <= min_len { return true; }
+                    }
+                }
+            }
+            if cur_op != T_LT && cur_op != T_LTEQ && cur_op != T_EQ { continue; }
             let same, diff = perf_same_expr_diff(p, c, expr, lhs);
             if !same { continue; }
-            // Guard states: lhs (< or <=) seq.len - lsub, and expr == lhs + diff.
+            // Guard states: lhs (<, <=, or ==) seq.len - lsub, and expr == lhs + diff.
             // Thus expr <= seq.len - lsub + diff - (1 if cur_op == T_LT else 0).
             let slack = lsub - diff + (if cur_op == T_LT { 1 } else { 0 });
-            if (cur_op == T_LT || cur_op == T_LTEQ) &&
-                slack >= (if strict { 1 } else { 0 }) {
+            if slack >= (if strict { 1 } else { 0 }) {
                 return true;
             }
         }
@@ -1122,11 +1241,11 @@ recursive fn perf_guard_proves_le(
         var op = n.integer;
         if negated { op = perf_flip_cmp(op); }
         if op == T_LT || op == T_LTEQ {
-            if perf_equal_value(p, n.left, lo) && perf_equal_value(p, n.right, hi) {
+            if perf_same_stable_expr(p, n.left, lo) && perf_same_stable_expr(p, n.right, hi) {
                 return true;
             }
         } else if op == T_GT || op == T_GTEQ {
-            if perf_equal_value(p, n.left, hi) && perf_equal_value(p, n.right, lo) {
+            if perf_same_stable_expr(p, n.left, hi) && perf_same_stable_expr(p, n.right, lo) {
                 return true;
             }
         }
@@ -1134,9 +1253,96 @@ recursive fn perf_guard_proves_le(
     return false;
 }
 
+// True if `stmt` may mutate any index, sequence, or indexed base referenced by `cond`.
+fn perf_guard_invalidated_by(
+    p: const Program&,
+    scopes: const Scopes&,
+    owner: i64,
+    cond: i64,
+    stmt: i64
+) -> bool {
+    if cond < 0 || stmt < 0 { return false; }
+    var checked_indirect = false;
+    var has_indirect = false;
+    var stack: i64[>..] = [cond];
+    var steps = 0;
+    while stack.len > 0 && steps < 256 {
+        steps++;
+        let id = stack.pop();
+        if id < 0 { continue; }
+        let n: const Node& = p.nodes[id];
+        if n.kind == N_INDEX && n.left >= 0 {
+            let base = perf_root_symbol(p, n.left);
+            if base < 0 {
+                if !checked_indirect {
+                    checked_indirect = true;
+                    has_indirect = perf_has_indirect_write(p, scopes, stmt);
+                }
+                if has_indirect { return true; }
+            } else {
+                let bs: const Symbol& = p.symbols[base];
+                let may_alias = perf_sym_exposed_in_fn(p, owner, base) ||
+                    bs.type_id >= 0 &&
+                    (p.types[bs.type_id].kind == TY_SLICE || p.types[bs.type_id].kind == TY_REF);
+                if may_alias {
+                    if !checked_indirect {
+                        checked_indirect = true;
+                        has_indirect = perf_has_indirect_write(p, scopes, stmt);
+                    }
+                    if has_indirect { return true; }
+                }
+            }
+        }
+        if n.kind == N_NAME && n.symbol >= 0 {
+            let sym = n.symbol;
+            if perf_mutated_in(p, stmt, sym) { return true; }
+            let s: const Symbol& = p.symbols[sym];
+            let is_ref = s.type_id >= 0 && p.types[s.type_id].kind == TY_REF;
+            if is_ref || perf_sym_exposed_in_fn(p, owner, sym) {
+                if !checked_indirect {
+                    checked_indirect = true;
+                    has_indirect = perf_has_indirect_write(p, scopes, stmt);
+                }
+                if has_indirect { return true; }
+            }
+        }
+        perf_push_all_children(p, id, stack);
+    }
+    return steps >= 256;
+}
+
+fn perf_filter_guards(
+    p: const Program&,
+    scopes: const Scopes&,
+    owner: i64,
+    guards: PerfGuard[>..]&,
+    stmt: i64,
+    depth: i64
+) {
+    if guards.len == 0 || stmt < 0 { return; }
+    for i in guards.len {
+        if guards[i].disabled_depth < 0 &&
+            perf_guard_invalidated_by(p, scopes, owner, guards[i].cond, stmt) {
+            guards[i].disabled_depth = depth;
+        }
+    }
+}
+
+fn perf_restore_guards(guards: PerfGuard[>..]&, mark: i64, depth: i64) {
+    if guards.len > mark {
+        guards.resize(mark, PerfGuard { cond: -1 });
+    }
+    for i in guards.len {
+        if guards[i].disabled_depth == depth {
+            guards[i].disabled_depth = -1;
+        }
+    }
+}
+
 fn perf_parse_loop_frame(
     p: Program&,
     c: Checker&,
+    scopes: const Scopes&,
     owner: i64,
     loop_id: i64
 ) -> PerfLoopFrame {
@@ -1157,7 +1363,7 @@ fn perf_parse_loop_frame(
             if lo.valid && lo.value >= 0 { frame.lo_const = lo.value; }
         }
         if seq.right >= 0 {
-            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, seq.right);
+            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, scopes, owner, seq.right);
             if is_len {
                 frame.hi_len_seq = lseq;
                 frame.hi_len_sub = lsub - (if (seq.flags & F_INCLUSIVE) != 0 { 1 } else { 0 });
@@ -1180,7 +1386,7 @@ fn perf_parse_loop_frame(
         }
         if st.kind == TY_INT {
             frame.lo_const = 0;
-            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, n.left);
+            let is_len, lseq, lsub = perf_resolve_len_expr(p, c, scopes, owner, n.left);
             if is_len {
                 frame.hi_len_seq = lseq;
                 frame.hi_len_sub = lsub;
@@ -1246,6 +1452,7 @@ fn perf_expr_proven_nonneg(
         }
     }
     for g in guards {
+        if g.disabled_depth >= 0 { continue; }
         if perf_guard_proves_nonneg(p, c, g.cond, g.negated, expr) { return true; }
     }
     return false;
@@ -1254,6 +1461,7 @@ fn perf_expr_proven_nonneg(
 fn perf_expr_proven_upper(
     p: Program&,
     c: Checker&,
+    scopes: const Scopes&,
     owner: i64,
     seq: i64,
     fixed_len: i64,
@@ -1268,7 +1476,7 @@ fn perf_expr_proven_upper(
         if strict && kc.value >= 0 && kc.value < fixed_len { return true; }
         if !strict && kc.value >= 0 && kc.value <= fixed_len { return true; }
     }
-    let is_len, lseq, lsub = perf_resolve_len_expr(p, c, owner, expr);
+    let is_len, lseq, lsub = perf_resolve_len_expr(p, c, scopes, owner, expr);
     if is_len && perf_same_place(p, lseq, seq) {
         if !strict && lsub >= 0 { return true; }
         if strict && lsub >= 1 { return true; }
@@ -1291,7 +1499,18 @@ fn perf_expr_proven_upper(
         }
     }
     for g in guards {
-        if perf_guard_proves_upper(p, c, owner, g.cond, g.negated, seq, expr, strict) {
+        if g.disabled_depth >= 0 { continue; }
+        if perf_guard_proves_upper(
+            p,
+            c,
+            scopes,
+            owner,
+            g.cond,
+            g.negated,
+            seq,
+            expr,
+            strict
+        ) {
             return true;
         }
     }
@@ -1301,6 +1520,7 @@ fn perf_expr_proven_upper(
 fn perf_bounds_proven_locally(
     p: Program&,
     c: Checker&,
+    scopes: const Scopes&,
     owner: i64,
     node_id: i64,
     loops: const PerfLoopFrame[:],
@@ -1335,6 +1555,7 @@ fn perf_bounds_proven_locally(
             perf_expr_proven_upper(
                 p,
                 c,
+                scopes,
                 owner,
                 seq,
                 fixed_len,
@@ -1353,6 +1574,7 @@ fn perf_bounds_proven_locally(
             !perf_expr_proven_upper(
                 p,
                 c,
+                scopes,
                 owner,
                 seq,
                 fixed_len,
@@ -1370,6 +1592,7 @@ fn perf_bounds_proven_locally(
             return perf_expr_proven_upper(
                 p,
                 c,
+                scopes,
                 owner,
                 seq,
                 fixed_len,
@@ -1388,13 +1611,14 @@ fn perf_bounds_proven_locally(
         if lc.valid && lc.value == 0 && perf_expr_proven_nonneg(p, c, hi, loops, guards) {
             return true;
         }
-        let hi_is_len, hi_lseq, hi_lsub = perf_resolve_len_expr(p, c, owner, hi);
+        let hi_is_len, hi_lseq, hi_lsub = perf_resolve_len_expr(p, c, scopes, owner, hi);
         if hi_is_len &&
             hi_lsub == 0 &&
             perf_same_place(p, hi_lseq, seq) &&
             perf_expr_proven_upper(
                 p,
                 c,
+                scopes,
                 owner,
                 seq,
                 fixed_len,
@@ -1406,6 +1630,7 @@ fn perf_bounds_proven_locally(
             return true;
         }
         for g in guards {
+            if g.disabled_depth >= 0 { continue; }
             if perf_guard_proves_le(p, c, g.cond, g.negated, lo, hi) { return true; }
         }
         return false;
@@ -1467,6 +1692,7 @@ fn perf_indirect_index(
 recursive fn perf_callee_has_unproven(
     p: Program&,
     c: Checker&,
+    scopes: const Scopes&,
     owner: i64,
     node_id: i64,
     loops: PerfLoopFrame[>..]&,
@@ -1478,7 +1704,7 @@ recursive fn perf_callee_has_unproven(
     if n.kind == N_FUNCTION || n.kind == N_FUNCTION_VALUE { return false; }
     if (n.kind == N_INDEX || n.kind == N_SLICE) &&
         (n.flags & (F_CHECKED | F_SYNTHETIC | F_DISPATCH)) == F_CHECKED {
-        if !perf_bounds_proven_locally(p, c, owner, node_id, loops[..], guards[..]) {
+        if !perf_bounds_proven_locally(p, c, scopes, owner, node_id, loops[..], guards[..]) {
             return true;
         }
     }
@@ -1486,92 +1712,130 @@ recursive fn perf_callee_has_unproven(
         let mark = guards.len;
         var at = n.first;
         while at >= 0 {
-            if perf_callee_has_unproven(p, c, owner, at, loops, guards, depth + 1) {
-                guards.resize(mark, PerfGuard { cond: -1 });
+            if perf_callee_has_unproven(p, c, scopes, owner, at, loops, guards, depth + 1) {
+                perf_restore_guards(guards, mark, depth);
                 return true;
             }
+            perf_filter_guards(p, scopes, owner, guards, at, depth);
             let st: const Node& = p.nodes[at];
             if st.kind == N_IF &&
                 st.left >= 0 &&
                 st.third < 0 &&
                 st.right >= 0 &&
-                (p.nodes[st.right].flags & F_DIVERGES) != 0 {
+                (p.nodes[st.right].flags & F_DIVERGES) != 0 &&
+                !perf_guard_invalidated_by(p, scopes, owner, st.left, st.left) {
                 guards.push(PerfGuard { cond: st.left, negated: true });
             }
             if perf_stops(p, c, at) { break; }
             at = st.next;
         }
         let hit = n.right >= 0 &&
-            perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
-        guards.resize(mark, PerfGuard { cond: -1 });
+            perf_callee_has_unproven(p, c, scopes, owner, n.right, loops, guards, depth + 1);
+        perf_restore_guards(guards, mark, depth);
         return hit;
     }
     if n.kind == N_IF {
-        if perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, scopes, owner, n.left, loops, guards, depth + 1) {
+            return true;
+        }
         let truth = perf_truth(p, c, n.left);
         if truth != 0 && n.right >= 0 {
             guards.push(PerfGuard { cond: n.left, negated: false });
-            let hit = perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
+            let hit = perf_callee_has_unproven(
+                p,
+                c,
+                scopes,
+                owner,
+                n.right,
+                loops,
+                guards,
+                depth + 1
+            );
             guards.pop();
             if hit { return true; }
         }
         if truth != 1 && n.third >= 0 {
             guards.push(PerfGuard { cond: n.left, negated: true });
-            let hit = perf_callee_has_unproven(p, c, owner, n.third, loops, guards, depth + 1);
+            let hit = perf_callee_has_unproven(
+                p,
+                c,
+                scopes,
+                owner,
+                n.third,
+                loops,
+                guards,
+                depth + 1
+            );
             guards.pop();
             if hit { return true; }
         }
         return false;
     }
     if n.kind == N_FOR || n.kind == N_WHILE || n.kind == N_LOOP {
-        if perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, scopes, owner, n.left, loops, guards, depth + 1) {
+            return true;
+        }
         var visits = 2;
         if n.kind == N_FOR {
             visits = perf_trips(p, c, n.left);
         }
         if n.kind == N_WHILE && perf_truth(p, c, n.left) == 0 { visits = 0; }
         if visits == 0 || n.right < 0 { return false; }
-        loops.push(perf_parse_loop_frame(p, c, owner, node_id));
+        let mark = guards.len;
+        perf_filter_guards(p, scopes, owner, guards, n.right, depth);
+        if n.kind == N_WHILE && n.left >= 0 {
+            perf_filter_guards(p, scopes, owner, guards, n.left, depth);
+        }
+        loops.push(perf_parse_loop_frame(p, c, scopes, owner, node_id));
         if n.kind == N_WHILE && n.left >= 0 {
             guards.push(PerfGuard { cond: n.left, negated: false });
         }
-        let hit = perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
-        if n.kind == N_WHILE && n.left >= 0 { guards.pop(); }
+        let hit = perf_callee_has_unproven(p, c, scopes, owner, n.right, loops, guards, depth + 1);
         loops.pop();
+        perf_restore_guards(guards, mark, depth);
         return hit;
     }
     if n.kind == N_BINARY && (n.integer == T_ANDAND || n.integer == T_OROR) {
-        if perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, scopes, owner, n.left, loops, guards, depth + 1) {
+            return true;
+        }
         let truth = perf_truth(p, c, n.left);
         if n.integer == T_ANDAND && truth == 0 || n.integer == T_OROR && truth == 1 {
             return false;
         }
         guards.push(PerfGuard { cond: n.left, negated: n.integer == T_OROR });
-        let hit = perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1);
+        let hit = perf_callee_has_unproven(p, c, scopes, owner, n.right, loops, guards, depth + 1);
         guards.pop();
         return hit;
     }
     if n.left >= 0 &&
-        perf_callee_has_unproven(p, c, owner, n.left, loops, guards, depth + 1) {
+        perf_callee_has_unproven(p, c, scopes, owner, n.left, loops, guards, depth + 1) {
         return true;
     }
     if n.right >= 0 &&
-        perf_callee_has_unproven(p, c, owner, n.right, loops, guards, depth + 1) {
+        perf_callee_has_unproven(p, c, scopes, owner, n.right, loops, guards, depth + 1) {
         return true;
     }
     if n.third >= 0 &&
-        perf_callee_has_unproven(p, c, owner, n.third, loops, guards, depth + 1) {
+        perf_callee_has_unproven(p, c, scopes, owner, n.third, loops, guards, depth + 1) {
         return true;
     }
     var child = n.first;
     while child >= 0 {
-        if perf_callee_has_unproven(p, c, owner, child, loops, guards, depth + 1) { return true; }
+        if perf_callee_has_unproven(p, c, scopes, owner, child, loops, guards, depth + 1) {
+            return true;
+        }
         child = p.nodes[child].next;
     }
     return false;
 }
 
-fn perf_helper_keeps_bounds(p: Program&, c: Checker&, callee_fn: i64) -> bool {
+fn perf_helper_keeps_bounds(
+    p: Program&,
+    c: Checker&,
+    scopes: const Scopes&,
+    callee_fn: i64
+) -> bool {
     if callee_fn < 0 { return false; }
     let f: const Node& = p.nodes[callee_fn];
     if f.kind != N_FUNCTION ||
@@ -1582,7 +1846,7 @@ fn perf_helper_keeps_bounds(p: Program&, c: Checker&, callee_fn: i64) -> bool {
     }
     var loops: PerfLoopFrame[>..] = [];
     var guards: PerfGuard[>..] = [];
-    return perf_callee_has_unproven(p, c, callee_fn, f.right, loops, guards, 0);
+    return perf_callee_has_unproven(p, c, scopes, callee_fn, f.right, loops, guards, 0);
 }
 
 recursive fn perf_walk_bounds(
@@ -1621,12 +1885,14 @@ recursive fn perf_walk_bounds(
                 rows,
                 depth + 1
             );
+            perf_filter_guards(p, scopes, owner, guards, at, depth);
             let st: const Node& = p.nodes[at];
             if st.kind == N_IF &&
                 st.left >= 0 &&
                 st.third < 0 &&
                 st.right >= 0 &&
-                (p.nodes[st.right].flags & F_DIVERGES) != 0 {
+                (p.nodes[st.right].flags & F_DIVERGES) != 0 &&
+                !perf_guard_invalidated_by(p, scopes, owner, st.left, st.left) {
                 guards.push(PerfGuard { cond: st.left, negated: true });
             }
             if perf_stops(p, c, at) { break; }
@@ -1647,7 +1913,7 @@ recursive fn perf_walk_bounds(
                 depth + 1
             );
         }
-        guards.resize(mark, PerfGuard { cond: -1 });
+        perf_restore_guards(guards, mark, depth);
         return;
     }
 
@@ -1723,9 +1989,14 @@ recursive fn perf_walk_bounds(
         }
         if n.kind == N_WHILE && perf_truth(p, c, n.left) == 0 { visits = 0; }
         if visits == 0 || n.right < 0 { return; }
+        let mark = guards.len;
+        perf_filter_guards(p, scopes, owner, guards, n.right, depth);
+        if n.kind == N_WHILE && n.left >= 0 {
+            perf_filter_guards(p, scopes, owner, guards, n.left, depth);
+        }
         let repeat = visits > 1 && (p.nodes[n.right].flags & F_DIVERGES) == 0;
         if repeat {
-            loops.push(perf_parse_loop_frame(p, c, owner, node_id));
+            loops.push(perf_parse_loop_frame(p, c, scopes, owner, node_id));
         }
         if n.kind == N_WHILE && n.left >= 0 {
             guards.push(PerfGuard { cond: n.left, negated: false });
@@ -1743,8 +2014,8 @@ recursive fn perf_walk_bounds(
             rows,
             depth + 1
         );
-        if n.kind == N_WHILE && n.left >= 0 { guards.pop(); }
         if repeat { loops.pop(); }
+        perf_restore_guards(guards, mark, depth);
         return;
     }
 
@@ -1794,7 +2065,15 @@ recursive fn perf_walk_bounds(
     if ok_node &&
         (n.kind == N_INDEX || n.kind == N_SLICE) &&
         (n.flags & (F_FROM_END | F_TO_END)) == 0 {
-        let proven = perf_bounds_proven_locally(p, c, owner, node_id, loops[..], guards[..]);
+        let proven = perf_bounds_proven_locally(
+            p,
+            c,
+            scopes,
+            owner,
+            node_id,
+            loops[..],
+            guards[..]
+        );
         if !proven {
             let ev_tok = if loops.len > 0 {
                 p.nodes[loops[loops.len - 1].loop_id].token
@@ -1862,7 +2141,7 @@ recursive fn perf_walk_bounds(
         if (callee.flags & (S_FUNCTION | S_BUILTIN | S_EXTERN)) == S_FUNCTION &&
             callee.node >= 0 &&
             callee.node != owner &&
-            perf_helper_keeps_bounds(p, c, callee.node) {
+            perf_helper_keeps_bounds(p, c, scopes, callee.node) {
             let ev_tok = if loops.len > 0 {
                 p.nodes[loops[loops.len - 1].loop_id].token
             } else {
