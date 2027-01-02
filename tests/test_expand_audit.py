@@ -1,15 +1,86 @@
 """Tests for `goose-tools expand` and `goose-tools audit`."""
+import atexit
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 from client import ROOT, TOOL
 
-GOOSEW = shutil.which("goosew") or str(Path(ROOT) / "build" / "goosew")
+_GOOSEW_CACHE = None
+_GOOSEW_STAGE = None
+
+
+def resolve_goosew():
+    global _GOOSEW_CACHE, _GOOSEW_STAGE
+    if _GOOSEW_CACHE is not None:
+        return _GOOSEW_CACHE
+
+    env_gw = os.environ.get("GOOSEW")
+    if env_gw and os.path.isfile(env_gw) and os.access(env_gw, os.X_OK):
+        _GOOSEW_CACHE = env_gw
+        return _GOOSEW_CACHE
+
+    tc_path = Path(ROOT) / "toolchain.sh"
+    pkg = ""
+    sha = ""
+    if tc_path.is_file():
+        tc = tc_path.read_text(encoding="utf-8")
+        m_pkg = re.search(r"^\s*pkg=(\S+)", tc, re.M)
+        m_sha = re.search(r"goose-to-wasm/releases/download/[^\n]*\\\s*\n\s*([0-9a-f]{64})", tc)
+        if m_pkg:
+            pkg = m_pkg.group(1)
+        if m_sha:
+            sha = m_sha.group(1)
+
+    if pkg:
+        home_gw = Path.home() / ".local" / "opt" / pkg / "bin" / "goosew"
+        if home_gw.is_file() and os.access(home_gw, os.X_OK):
+            _GOOSEW_CACHE = str(home_gw)
+            return _GOOSEW_CACHE
+
+    if pkg and sha:
+        archive = Path(ROOT) / "build" / f"{sha}.tar.gz"
+        if archive.is_file():
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            if digest == sha:
+                stage = tempfile.TemporaryDirectory()
+                _GOOSEW_STAGE = stage
+                atexit.register(stage.cleanup)
+                with tarfile.open(archive, "r:gz") as tf:
+                    tf.extractall(stage.name)
+                cand = Path(stage.name) / pkg / "bin" / "goosew"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    _GOOSEW_CACHE = str(cand)
+                    return _GOOSEW_CACHE
+
+    which_gw = shutil.which("goosew")
+    if which_gw:
+        _GOOSEW_CACHE = which_gw
+        return _GOOSEW_CACHE
+
+    _GOOSEW_CACHE = ""
+    return _GOOSEW_CACHE
+
+
+def run_goosew(*args, cwd):
+    goosew = resolve_goosew()
+    assert goosew and os.path.isfile(goosew), "pinned goosew compiler not found"
+    env = dict(os.environ, GOOSEW_DAEMON="0")
+    return subprocess.run(
+        [goosew, *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 def make_custom_stdlib(base_dir):
@@ -811,12 +882,12 @@ fn main() {
         wh_code = by_name["with_helper"]
         self.assertLess(wh_code.index("fn double("), wh_code.index("match frame.coro_state.tag"))
 
-        # Runtime equivalence check: compile and run the expanded state machines with goosew!
-        if os.path.exists(GOOSEW):
-            expanded_src = (
-                "import std;\n\n"
-                + "\n\n".join(it["code"] for it in items)
-                + """
+        # Runtime equivalence check: compile and run the expanded state machines with pinned goosew!
+        self.assertTrue(resolve_goosew(), "pinned goosew compiler must be available")
+        expanded_src = (
+            "import std;\n\n"
+            + "\n\n".join(it["code"] for it in items)
+            + """
 
 fn main() {
     var c1 = two_yields_in_loop_frame { n: 2, coro_state: default<two_yields_in_loop_state>() };
@@ -850,15 +921,15 @@ fn main() {
     print("c4_res:", with_helper_result(c4));
 }
 """
-            )
-            exp_file = self.root / "expanded_coros.goose"
-            exp_file.write_text(expanded_src, encoding="utf-8")
-            env = dict(os.environ, GOOSEW_DAEMON="0")
-            orig_run = subprocess.run([GOOSEW, "--run", str(entry)], env=env, capture_output=True, text=True, timeout=30)
-            exp_run = subprocess.run([GOOSEW, "--run", str(exp_file)], env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual((orig_run.returncode, orig_run.stderr), (0, ""))
-            self.assertEqual((exp_run.returncode, exp_run.stderr), (0, ""))
-            self.assertEqual(exp_run.stdout, orig_run.stdout)
+        )
+        exp_file = self.root / "expanded_coros.goose"
+        exp_file.write_text(expanded_src, encoding="utf-8")
+        orig_run = run_goosew("--run", str(entry), cwd=self.root)
+        exp_run = run_goosew("--run", str(exp_file), cwd=self.root)
+        self.assertEqual((orig_run.returncode, orig_run.stderr), (0, ""))
+        self.assertEqual((exp_run.returncode, exp_run.stderr), (0, ""))
+        self.assertEqual(exp_run.stdout, orig_run.stdout)
+        self.assertFalse((Path(ROOT) / "out.wasm").exists())
 
     def test_callback_helper_preserves_colliding_caller_captures(self):
         entry = self.write("""
@@ -881,13 +952,15 @@ fn main() {
         items = json.loads(out)
         self.assertEqual(len(items), 2)
         codes = "\n".join(it["code"] for it in items)
+        self.assertIn("fn apply(x: i64, __cap_x: i64) -> i64", codes)
+        self.assertIn("fn apply(x: i64, __cap_acc: i64&) -> i64", codes)
         self.assertIn("fn __callback_0(v: i64, __cap_x: i64) -> i64", codes)
         self.assertIn("return v + __cap_x;", codes)
         self.assertIn("return __callback_0(x, __cap_x);", codes)
         self.assertIn("fn __callback_0(v: i64, __cap_acc: i64&) -> i64", codes)
         self.assertIn("return __callback_0(x, __cap_acc);", codes)
         self.assertNotIn("return v + x;", codes)
-        for it in items:
+        for idx, it in enumerate(items):
             fmt_res = subprocess.run(
                 [TOOL, "fmt"],
                 input=it["code"],
@@ -897,6 +970,555 @@ fn main() {
                 timeout=30,
             )
             self.assertEqual(fmt_res.returncode, 0, fmt_res.stderr)
+            # Expanded specialization with captured caller bindings must type-check standalone.
+            chk = self.root / f"expanded_cb_{idx}.goose"
+            chk.write_text("import std;\n\n" + it["code"] + "\nfn main() {}\n", encoding="utf-8")
+            chk_res = run_goosew("--check", str(chk), cwd=self.root)
+            self.assertEqual((chk_res.returncode, chk_res.stderr), (0, ""), it["code"])
+
+    def test_coro_yields_in_control_flow_conditions_and_tail_match(self):
+        entry = self.write("""
+import std;
+
+coro fn cond_if(n: i64) -> i64 yield i64 resume bool {
+    if (yield n) {
+        return 7;
+    }
+    return 9;
+}
+
+coro fn cond_if_cmp(n: i64) -> i64 yield i64 resume i64 {
+    if (yield n) > 0 {
+        yield 100;
+        return 7;
+    }
+    return 9;
+}
+
+coro fn else_if_yield(a: i64) -> i64 yield i64 resume bool {
+    if a > 0 {
+        yield 1;
+        return 10;
+    } else if (yield 2) {
+        yield 3;
+        return 20;
+    } else {
+        yield 4;
+        return 30;
+    }
+}
+
+coro fn cond_while(n: i64) -> i64 yield i64 resume bool {
+    var acc = 0;
+    while (yield n + acc) {
+        acc += 1;
+        yield acc * 10;
+    }
+    return acc;
+}
+
+coro fn while_cmp_yield(n: i64) -> i64 yield i64 resume i64 {
+    var sum = 0;
+    while (yield n + sum) > 0 {
+        sum += 1;
+        yield sum * 100;
+    }
+    return sum;
+}
+
+coro fn cond_match(n: i64) -> i64 yield i64 resume i64 {
+    match (yield n) {
+        1 => {
+            yield 11;
+            return 101;
+        },
+        2 => {
+            yield 22;
+            return 202;
+        },
+        _ => {
+            yield 33;
+            return 303;
+        },
+    }
+}
+
+coro fn match_expr_yield(n: i64) -> i64 yield i64 resume i64 {
+    match (yield n) + 1 {
+        2 => {
+            yield 20;
+            return 200;
+        },
+        _ => {
+            yield 30;
+            return 300;
+        },
+    }
+}
+
+fn main() {
+    var c1a = cond_if { n: 5 };
+    let v1a, ok1a = resume(c1a, false);
+    let _, ok1a2 = resume(c1a, true);
+    print("1a:", v1a, ok1a, ok1a2, result(c1a));
+
+    var c1af = cond_if { n: 6 };
+    let v1af, _ = resume(c1af, false);
+    let _, _ = resume(c1af, false);
+    print("1af:", v1af, result(c1af));
+
+    var c1b = cond_if_cmp { n: 3 };
+    let v1b1, _ = resume(c1b, 0);
+    let v1b2, _ = resume(c1b, 5);
+    let _, ok1b3 = resume(c1b, 0);
+    print("1b:", v1b1, v1b2, ok1b3, result(c1b));
+
+    for a in [1, 0] {
+        for r in [true, false] {
+            var ce = else_if_yield { a: a };
+            loop {
+                let v, ok = resume(ce, r);
+                if !ok { break; }
+                print("ei:", a, r, v);
+            }
+            print("eir:", a, r, result(ce));
+        }
+    }
+
+    var c1c = cond_while { n: 1 };
+    let w1, _ = resume(c1c, false);
+    let w2, _ = resume(c1c, true);
+    let w3, _ = resume(c1c, false);
+    let w4, _ = resume(c1c, true);
+    let w5, _ = resume(c1c, false);
+    let _, wok = resume(c1c, false);
+    print("1c:", w1, w2, w3, w4, w5, wok, result(c1c));
+
+    var cw = while_cmp_yield { n: 1 };
+    let a1, _ = resume(cw, 0);
+    let a2, _ = resume(cw, 5);
+    let a3, _ = resume(cw, 0);
+    let _, aok = resume(cw, -1);
+    print("wc:", a1, a2, a3, aok, result(cw));
+
+    var c1d = cond_match { n: 4 };
+    let m1, _ = resume(c1d, 0);
+    let m2, _ = resume(c1d, 2);
+    let _, mok = resume(c1d, 0);
+    print("1d:", m1, m2, mok, result(c1d));
+
+    var cm = match_expr_yield { n: 8 };
+    let me1, _ = resume(cm, 0);
+    let me2, _ = resume(cm, 1);
+    let _, _ = resume(cm, 0);
+    print("me:", me1, me2, result(cm));
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "coro", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        exp_src = (
+            "import std;\n\n"
+            + "\n\n".join(it["code"] for it in items)
+            + """
+
+fn main() {
+    var c1a = cond_if_frame { n: 5, coro_state: default<cond_if_state>() };
+    let v1a, ok1a = cond_if_resume(c1a, false);
+    let _, ok1a2 = cond_if_resume(c1a, true);
+    print("1a:", v1a, ok1a, ok1a2, cond_if_result(c1a));
+
+    var c1af = cond_if_frame { n: 6, coro_state: default<cond_if_state>() };
+    let v1af, _ = cond_if_resume(c1af, false);
+    let _, _ = cond_if_resume(c1af, false);
+    print("1af:", v1af, cond_if_result(c1af));
+
+    var c1b = cond_if_cmp_frame { n: 3, coro_state: default<cond_if_cmp_state>() };
+    let v1b1, _ = cond_if_cmp_resume(c1b, 0);
+    let v1b2, _ = cond_if_cmp_resume(c1b, 5);
+    let _, ok1b3 = cond_if_cmp_resume(c1b, 0);
+    print("1b:", v1b1, v1b2, ok1b3, cond_if_cmp_result(c1b));
+
+    for a in [1, 0] {
+        for r in [true, false] {
+            var ce = else_if_yield_frame { a: a, coro_state: default<else_if_yield_state>() };
+            loop {
+                let v, ok = else_if_yield_resume(ce, r);
+                if !ok { break; }
+                print("ei:", a, r, v);
+            }
+            print("eir:", a, r, else_if_yield_result(ce));
+        }
+    }
+
+    var c1c = cond_while_frame { n: 1, coro_state: default<cond_while_state>() };
+    let w1, _ = cond_while_resume(c1c, false);
+    let w2, _ = cond_while_resume(c1c, true);
+    let w3, _ = cond_while_resume(c1c, false);
+    let w4, _ = cond_while_resume(c1c, true);
+    let w5, _ = cond_while_resume(c1c, false);
+    let _, wok = cond_while_resume(c1c, false);
+    print("1c:", w1, w2, w3, w4, w5, wok, cond_while_result(c1c));
+
+    var cw = while_cmp_yield_frame { n: 1, coro_state: default<while_cmp_yield_state>() };
+    let a1, _ = while_cmp_yield_resume(cw, 0);
+    let a2, _ = while_cmp_yield_resume(cw, 5);
+    let a3, _ = while_cmp_yield_resume(cw, 0);
+    let _, aok = while_cmp_yield_resume(cw, -1);
+    print("wc:", a1, a2, a3, aok, while_cmp_yield_result(cw));
+
+    var c1d = cond_match_frame { n: 4, coro_state: default<cond_match_state>() };
+    let m1, _ = cond_match_resume(c1d, 0);
+    let m2, _ = cond_match_resume(c1d, 2);
+    let _, mok = cond_match_resume(c1d, 0);
+    print("1d:", m1, m2, mok, cond_match_result(c1d));
+
+    var cm = match_expr_yield_frame { n: 8, coro_state: default<match_expr_yield_state>() };
+    let me1, _ = match_expr_yield_resume(cm, 0);
+    let me2, _ = match_expr_yield_resume(cm, 1);
+    let _, _ = match_expr_yield_resume(cm, 0);
+    print("me:", me1, me2, match_expr_yield_result(cm));
+}
+"""
+        )
+        exp_file = self.root / "expanded_conds.goose"
+        exp_file.write_text(exp_src, encoding="utf-8")
+        orig_run = run_goosew("--run", str(entry), cwd=self.root)
+        exp_run = run_goosew("--run", str(exp_file), cwd=self.root)
+        self.assertEqual((orig_run.returncode, orig_run.stderr), (0, ""))
+        self.assertEqual((exp_run.returncode, exp_run.stderr), (0, ""))
+        self.assertEqual(exp_run.stdout, orig_run.stdout)
+
+    def test_coro_scope_multi_bind_shadowing_helpers_breakable_block_and_linear_match(self):
+        entry = self.write("""
+import std;
+
+enum Op {
+    Add { delta: i64 },
+    Mul { factor: i64 },
+}
+
+fn pair() -> i64, i64 {
+    return 30, 40;
+}
+
+coro fn guard_scope(n: i64) -> i64 yield i64 {
+    let flag = n > 0;
+    if flag {
+        yield 1;
+    }
+    if flag {
+        return 10;
+    }
+    return 20;
+}
+
+coro fn multi_bind(n: i64) -> i64 yield i64 {
+    let x, y = n + 10, n + 20;
+    if n > 0 {
+        yield x;
+    }
+    let a, b = pair();
+    if n > 1 {
+        yield a;
+    }
+    return x + y + a + b;
+}
+
+coro fn shadow_resumed(n: i64) -> i64 yield i64 resume i64 {
+    if n > 0 {
+        let n = yield n;
+        return n + 1;
+    }
+    return 0;
+}
+
+coro fn shadow_seq(n: i64) -> i64 yield i64 {
+    let x = n;
+    yield x;
+    var x = n + 1;
+    yield x;
+    let x = n + 2;
+    yield x;
+    return x;
+}
+
+coro fn helper_arm_local(n: i64) -> i64 yield i64 {
+    let a = n + 4;
+    fn add(x: i64) -> i64 {
+        return a + x;
+    }
+    yield add(1);
+    return 0;
+}
+
+coro fn helper_slot_both(n: i64) -> i64 yield i64 {
+    let a = n + 4;
+    fn add(x: i64) -> i64 {
+        return a + x;
+    }
+    yield add(1);
+    return add(2) + a;
+}
+
+coro fn break_blk(n: i64) yield i64 {
+    block {
+        if n > 0 {
+            break;
+        }
+        yield 10;
+    }
+    yield 20;
+}
+
+coro fn deep_match(a: i64, b: i64, c: i64, d: i64, op: Op) -> i64 yield i64 {
+    var total = 0;
+    match a {
+        0 => {
+            match b {
+                0 => {
+                    match c {
+                        0 => {
+                            match d {
+                                0 => {
+                                    yield 1000;
+                                    total += 1;
+                                },
+                                _ => {
+                                    yield 1001;
+                                    total += 2;
+                                },
+                            }
+                        },
+                        _ => {
+                            yield 2000;
+                            total += 3;
+                        },
+                    }
+                },
+                _ => {
+                    yield 3000;
+                    total += 4;
+                },
+            }
+        },
+        _ => {
+            yield 4000;
+            total += 5;
+        },
+    }
+    match op {
+        Add item => {
+            yield item.delta;
+            total += item.delta;
+        },
+        Mul item => {
+            yield item.factor;
+            total *= item.factor;
+        },
+    }
+    return total;
+}
+
+fn main() {
+    for n in [0, 1] {
+        var cg = guard_scope { n: n };
+        loop {
+            let v, ok = resume(cg);
+            if !ok { break; }
+            print("2:", n, v);
+        }
+        print("2r:", n, result(cg));
+    }
+
+    var c8 = multi_bind { n: 2 };
+    loop {
+        let v, ok = resume(c8);
+        if !ok { break; }
+        print("8:", v);
+    }
+    print("8r:", result(c8));
+
+    for n in [0, 3] {
+        var c9 = shadow_resumed { n: n };
+        let v, ok = resume(c9, 0);
+        if ok {
+            let _, _ = resume(c9, 50);
+            print("9:", n, v, result(c9));
+        } else {
+            print("9:", n, "done", result(c9));
+        }
+    }
+
+    var c10 = shadow_seq { n: 7 };
+    loop {
+        let v, ok = resume(c10);
+        if !ok { break; }
+        print("10:", v);
+    }
+    print("10r:", result(c10));
+
+    var c11a = helper_arm_local { n: 3 };
+    loop {
+        let v, ok = resume(c11a);
+        if !ok { break; }
+        print("11a:", v);
+    }
+    print("11ar:", result(c11a));
+
+    var c11b = helper_slot_both { n: 3 };
+    loop {
+        let v, ok = resume(c11b);
+        if !ok { break; }
+        print("11b:", v);
+    }
+    print("11br:", result(c11b));
+
+    for n in [0, 1] {
+        var c12 = break_blk { n: n };
+        loop {
+            let v, ok = resume(c12);
+            if !ok { break; }
+            print("12:", n, v);
+        }
+    }
+
+    var c13 = deep_match { a: 0, b: 0, c: 0, d: 1, op: Op.Add { delta: 7 } };
+    loop {
+        let v, ok = resume(c13);
+        if !ok { break; }
+        print("13:", v);
+    }
+    print("13r:", result(c13));
+}
+""")
+        code, out, err = run_tool("expand", "--kind", "coro", "--json", entry)
+        self.assertEqual((code, err), (0, ""), out)
+        items = json.loads(out)
+        by_name = {it["name"]: it["code"] for it in items}
+
+        # #9: Hoisted resumed binding must not shadow outer parameter `n`.
+        self.assertIn("var __local_n_1: i64 = default<i64>();", by_name["shadow_resumed"])
+        # #10: Sequential shadowed slot declarations use disambiguated names matching saves.
+        self.assertIn("var x_2 = n + 1;", by_name["shadow_seq"])
+        self.assertIn("frame.coro_state.x_2 = x_2;", by_name["shadow_seq"])
+        self.assertIn("let x_3 = n + 2;", by_name["shadow_seq"])
+        self.assertIn("frame.coro_state.x_3 = x_3;", by_name["shadow_seq"])
+        # #11: Arm-local helper stays in arm 0 (not hoisted above match); slot helper hoists after `var a`.
+        self.assertGreater(
+            by_name["helper_arm_local"].index("fn add("),
+            by_name["helper_arm_local"].index("match frame.coro_state.tag"),
+        )
+        self.assertLess(
+            by_name["helper_slot_both"].index("var a: i64"),
+            by_name["helper_slot_both"].index("fn add("),
+        )
+        # #12: Breakable block preserves `block {`.
+        self.assertIn("block {", by_name["break_blk"])
+        # #13: 4-deep nested match is emitted linearly (each leaf arm body appears exactly once).
+        self.assertEqual(by_name["deep_match"].count("total += 1;"), 1)
+        self.assertEqual(by_name["deep_match"].count("total += 2;"), 1)
+        self.assertEqual(by_name["deep_match"].count("total += 3;"), 1)
+        self.assertEqual(by_name["deep_match"].count("total += 4;"), 1)
+
+        exp_src = (
+            """
+import std;
+
+enum Op {
+    Add { delta: i64 },
+    Mul { factor: i64 },
+}
+
+fn pair() -> i64, i64 {
+    return 30, 40;
+}
+
+"""
+            + "\n\n".join(it["code"] for it in items)
+            + """
+
+fn main() {
+    for n in [0, 1] {
+        var cg = guard_scope_frame { n: n, coro_state: default<guard_scope_state>() };
+        loop {
+            let v, ok = guard_scope_resume(cg);
+            if !ok { break; }
+            print("2:", n, v);
+        }
+        print("2r:", n, guard_scope_result(cg));
+    }
+
+    var c8 = multi_bind_frame { n: 2, coro_state: default<multi_bind_state>() };
+    loop {
+        let v, ok = multi_bind_resume(c8);
+        if !ok { break; }
+        print("8:", v);
+    }
+    print("8r:", multi_bind_result(c8));
+
+    for n in [0, 3] {
+        var c9 = shadow_resumed_frame { n: n, coro_state: default<shadow_resumed_state>() };
+        let v, ok = shadow_resumed_resume(c9, 0);
+        if ok {
+            let _, _ = shadow_resumed_resume(c9, 50);
+            print("9:", n, v, shadow_resumed_result(c9));
+        } else {
+            print("9:", n, "done", shadow_resumed_result(c9));
+        }
+    }
+
+    var c10 = shadow_seq_frame { n: 7, coro_state: default<shadow_seq_state>() };
+    loop {
+        let v, ok = shadow_seq_resume(c10);
+        if !ok { break; }
+        print("10:", v);
+    }
+    print("10r:", shadow_seq_result(c10));
+
+    var c11a = helper_arm_local_frame { n: 3, coro_state: default<helper_arm_local_state>() };
+    loop {
+        let v, ok = helper_arm_local_resume(c11a);
+        if !ok { break; }
+        print("11a:", v);
+    }
+    print("11ar:", helper_arm_local_result(c11a));
+
+    var c11b = helper_slot_both_frame { n: 3, coro_state: default<helper_slot_both_state>() };
+    loop {
+        let v, ok = helper_slot_both_resume(c11b);
+        if !ok { break; }
+        print("11b:", v);
+    }
+    print("11br:", helper_slot_both_result(c11b));
+
+    for n in [0, 1] {
+        var c12 = break_blk_frame { n: n, coro_state: default<break_blk_state>() };
+        loop {
+            let v, ok = break_blk_resume(c12);
+            if !ok { break; }
+            print("12:", n, v);
+        }
+    }
+
+    var c13 = deep_match_frame { a: 0, b: 0, c: 0, d: 1, op: Op.Add { delta: 7 }, coro_state: default<deep_match_state>() };
+    loop {
+        let v, ok = deep_match_resume(c13);
+        if !ok { break; }
+        print("13:", v);
+    }
+    print("13r:", deep_match_result(c13));
+}
+"""
+        )
+        exp_file = self.root / "expanded_misc_coros.goose"
+        exp_file.write_text(exp_src, encoding="utf-8")
+        orig_run = run_goosew("--run", str(entry), cwd=self.root)
+        exp_run = run_goosew("--run", str(exp_file), cwd=self.root)
+        self.assertEqual((orig_run.returncode, orig_run.stderr), (0, ""))
+        self.assertEqual((exp_run.returncode, exp_run.stderr), (0, ""))
+        self.assertEqual(exp_run.stdout, orig_run.stdout)
+        self.assertFalse((Path(ROOT) / "out.wasm").exists())
 
 
 class AuditTests(unittest.TestCase):
@@ -1592,6 +2214,184 @@ fn main() {}
                 ("embed_file", str(sub / "a.txt"), "", 7),
                 ("embed_shader", str(sub / "u.frag"), "frag", 25),
                 ("embed_shader", "<inline:vert>", "vert", 22),
+            ],
+        )
+
+    def test_embed_overload_applicability_and_self_initializer(self):
+        (self.root / "real.txt").write_text("hello world\n", encoding="utf-8")
+
+        # Non-callable global, incompatible param type, incompatible arity, and
+        # mutable `u8[:]` overloads must NOT suppress builtin `embed_file("real.txt")`.
+        cases = [
+            (
+                "non_callable_const",
+                """
+import std;
+const embed_file: i64 = 1;
+fn unused<T>(x: T) {
+    let b = embed_file("real.txt");
+    print(b.len, x);
+}
+fn main() { print(embed_file); }
+""",
+            ),
+            (
+                "wrong_param_type",
+                """
+import std;
+fn embed_file(x: i64) -> i64 { return x; }
+fn unused<T>(x: T) {
+    let b = embed_file("real.txt");
+    print(b.len, x);
+}
+fn main() { print(embed_file(1)); }
+""",
+            ),
+            (
+                "wrong_arity",
+                """
+import std;
+fn embed_file(a: const u8[:], b: const u8[:]) -> const u8[:] { return a; }
+fn unused<T>(x: T) {
+    let b = embed_file("real.txt");
+    print(b.len, x);
+}
+fn main() { print(embed_file("a", "b").len); }
+""",
+            ),
+            (
+                "mutable_u8_slice",
+                """
+import std;
+fn embed_file(p: u8[:]) -> u8[:] { return p; }
+fn unused<T>(x: T) {
+    let b = embed_file("real.txt");
+    print(b.len, x);
+}
+fn main() {}
+""",
+            ),
+            (
+                "self_initializer",
+                """
+import std;
+fn unused<T>(x: T) {
+    let embed_file = embed_file("real.txt");
+    print(embed_file.len, x);
+}
+fn main() {}
+""",
+            ),
+        ]
+        for label, src in cases:
+            with self.subTest(case=label):
+                entry = self.write(src)
+                code, out, err = run_tool("audit", "--fail-on", "embed", "--json", entry)
+                self.assertEqual((code, err), (1, ""), out)
+                embeds = json.loads(out)["embeds"]
+                self.assertEqual(len(embeds), 1, embeds)
+                self.assertEqual(embeds[0]["asset"], str(self.root / "real.txt"))
+                self.assertEqual(embeds[0]["bytes"], 12)
+
+        # An applicable `const u8[:]` overload DOES shadow builtin `embed_file`.
+        shadow = self.write("""
+import std;
+fn embed_file(p: const u8[:]) -> const u8[:] { return p; }
+fn unused<T>(x: T) {
+    let b = embed_file("real.txt");
+    print(b.len, x);
+}
+fn main() { print(embed_file("a").len); }
+""")
+        sc, sout, serr = run_tool("audit", "--fail-on", "embed", "--json", shadow)
+        self.assertEqual((sc, serr), (0, ""), sout)
+        self.assertEqual(json.loads(sout)["embeds"], [])
+
+    def test_embed_ufcs_member_syntax(self):
+        (self.root / "real.txt").write_text("hello world\n", encoding="utf-8")
+        (self.root / "real.frag").write_text("void main() {}\n", encoding="utf-8")
+        entry = self.write("""
+import std;
+
+const PATH: const u8[:] = "real.frag";
+
+fn unused<T>(x: T) {
+    let a = "real.txt".embed_file();
+    let b = PATH.embed_shader();
+    let c = "vert".embed_shader("void main() {}");
+    print(a.len, b.len, c.len, x);
+}
+
+fn main() {
+    let a = "real.txt".embed_file();
+    let b = PATH.embed_shader();
+    let c = "vert".embed_shader("void main() {}");
+    print(a.len, b.len, c.len);
+}
+""")
+        code, out, err = run_tool("audit", "--fail-on", "embed", "--json", entry)
+        self.assertEqual((code, err), (1, ""), out)
+        embeds = json.loads(out)["embeds"]
+        expected = [
+            ("embed_file", "", str(self.root / "real.txt"), 12),
+            ("embed_shader", "frag", str(self.root / "real.frag"), 25),
+            ("embed_shader", "vert", "<inline:vert>", 24),
+        ]
+        self.assertEqual(
+            [(e["kind"], e.get("stage", ""), e["asset"], e["bytes"]) for e in embeds],
+            expected + expected,
+        )
+
+        # Matching user function still suppresses UFCS embed_file.
+        shadow = self.write("""
+import std;
+fn embed_file(p: const u8[:]) -> const u8[:] { return p; }
+fn unused<T>(x: T) {
+    let a = "real.txt".embed_file();
+    print(a.len, x);
+}
+fn main() {
+    print("real.txt".embed_file().len);
+}
+""")
+        sc, sout, serr = run_tool("audit", "--fail-on", "embed", "--json", shadow)
+        self.assertEqual((sc, serr), (0, ""), sout)
+        self.assertEqual(json.loads(sout)["embeds"], [])
+
+    def test_explicit_declaration_namespace_qualifiers(self):
+        (self.root / "real.txt").write_text("hello world\n", encoding="utf-8")
+        (self.root / "real.frag").write_text("void main() {}\n", encoding="utf-8")
+        (self.root / "wrong.frag").write_text("WRONG\n", encoding="utf-8")
+        entry = self.write("""
+import std;
+
+fn lib::embed_file(p: const u8[:]) -> const u8[:] {
+    return p;
+}
+
+const lib::PATH: const u8[:] = "wrong.frag";
+const PATH: const u8[:] = "real.frag";
+
+fn unused<T>(x: T) {
+    let a = embed_file("real.txt");
+    let b = embed_shader(PATH);
+    print(a.len, b.len, x);
+}
+
+fn main() {
+    let c = embed_shader(PATH);
+    print(lib::embed_file("x").len, lib::PATH.len, c.len);
+}
+""")
+        code, out, err = run_tool("audit", "--fail-on", "embed", "--json", entry)
+        self.assertEqual((code, err), (1, ""), out)
+        embeds = json.loads(out)["embeds"]
+        self.assertEqual(
+            [(e["kind"], e.get("stage", ""), e["asset"], e["bytes"]) for e in embeds],
+            [
+                ("embed_file", "", str(self.root / "real.txt"), 12),
+                ("embed_shader", "frag", str(self.root / "real.frag"), 25),
+                ("embed_shader", "frag", str(self.root / "real.frag"), 25),
             ],
         )
 
