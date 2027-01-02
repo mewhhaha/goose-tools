@@ -75,6 +75,35 @@ fn clear_program(p: Program&) {
     coro_reset(p.coro);
 }
 
+// Snapshot records retained optionally by `expand` during `analyze`.
+struct ConstSite {
+    node: i64 = -1,
+    kind: i32 = 0,
+    context: i64 = 0,
+    owner_fn: i64 = -1,
+    owner_var: i64 = -1,
+    parent: i64 = -1,
+    parent_token: i64 = -1,
+    token: i64 = -1,
+    end_token: i64 = -1,
+    branch_start: i64 = 0,
+    branch_len: i64 = 0,
+    is_stdlib: bool = false,
+}
+
+struct SavedSpec {
+    original: i64 = -1,
+    symbol: i64 = -1,
+    binding_start: i64 = 0,
+    binding_count: i64 = 0,
+    layout_only: bool = false,
+}
+
+struct SavedBinding {
+    parameter: i64 = -1,
+    value: i64 = -1,
+}
+
 // What checking a program's lifetimes needs from checking its types.
 root struct Scopes {
     parents: i64[>..] = [],
@@ -84,7 +113,176 @@ root struct Scopes {
     // The CLI can retain a conservative veto per function node. Empty in
     // the editor. Absence of a recorded effect does not establish purity.
     effects: bool[>..] = [],
+    // Retained only when `retain_specs` is true (for `goose-tools expand`).
+    const_sites: ConstSite[>..] = [],
+    branch_tokens: i64[>..] = [],
+    specs: SavedSpec[>..] = [],
+    bindings: SavedBinding[>..] = [],
     due: bool = false, // The types are fine, the lifetimes unchecked.
+}
+
+fn analysis_brace_end(p: const Program&, open_tok: i64) -> i64 {
+    if open_tok < 0 || open_tok >= p.tokens.len { return open_tok; }
+    let src = p.tokens[open_tok].source as i64;
+    if src < 0 || src >= p.sources.len { return open_tok; }
+    let limit = p.sources[src].token_end;
+    var depth = 0;
+    var at = open_tok;
+    while at < limit {
+        let k = p.tokens[at].kind as i64;
+        if k == T_LCURLY || k == T_LAZY_BODY {
+            if k == T_LAZY_BODY && depth == 0 { return at; }
+            depth++;
+        } else if k == T_RCURLY {
+            depth--;
+            if depth <= 0 { return at; }
+        }
+        at++;
+    }
+    return max(open_tok, limit - 1);
+}
+
+recursive fn analysis_snapshot_const_walk(
+    p: const Program&,
+    node: i64,
+    parent: i64,
+    owner_fn: i64,
+    owner_var: i64,
+    is_stdlib: bool,
+    scopes: Scopes&
+) {
+    if node < 0 || node >= p.nodes.len { return; }
+    let n: const Node& = p.nodes[node];
+    if n.kind == N_IMPORT || n.kind == N_EMPTY { return; }
+
+    if n.kind == N_CONST_IF {
+        let bstart = scopes.branch_tokens.len;
+        var at = node;
+        var last_branch = -1;
+        while at >= 0 && p.nodes[at].kind == N_CONST_IF {
+            let br = p.nodes[at].right as i64;
+            if br >= 0 {
+                scopes.branch_tokens.push(p.nodes[br].token);
+                last_branch = br;
+            }
+            at = p.nodes[at].third;
+        }
+        if at >= 0 {
+            scopes.branch_tokens.push(p.nodes[at].token);
+            last_branch = at;
+        }
+        let end_tok = if last_branch >= 0 {
+            analysis_brace_end(p, p.nodes[last_branch].token)
+        } else { n.token };
+        let ptok = if parent >= 0 { p.nodes[parent].token as i64 } else { -1 };
+        scopes.const_sites.push(ConstSite {
+            node: node,
+            kind: N_CONST_IF,
+            context: n.integer,
+            owner_fn: owner_fn,
+            owner_var: owner_var,
+            parent: parent,
+            parent_token: ptok,
+            token: n.token,
+            end_token: end_tok,
+            branch_start: bstart,
+            branch_len: scopes.branch_tokens.len - bstart,
+            is_stdlib: is_stdlib,
+        });
+        return;
+    }
+
+    if n.kind == N_CONST_FOR {
+        let br = n.right as i64;
+        let end_tok = if br >= 0 {
+            analysis_brace_end(p, p.nodes[br].token)
+        } else { n.token };
+        let ptok = if parent >= 0 { p.nodes[parent].token as i64 } else { -1 };
+        scopes.const_sites.push(ConstSite {
+            node: node,
+            kind: N_CONST_FOR,
+            context: if br >= 0 && p.nodes[br].kind == N_RECORD { 1 } else if br >= 0 &&
+                p.nodes[br].kind == N_MATCH { 2 } else { 0 },
+            owner_fn: owner_fn,
+            owner_var: owner_var,
+            parent: parent,
+            parent_token: ptok,
+            token: n.token,
+            end_token: end_tok,
+            is_stdlib: is_stdlib,
+        });
+        return;
+    }
+
+    var next_fn = owner_fn;
+    var next_var = owner_var;
+    if n.kind == N_FUNCTION {
+        if (n.flags & F_CORO_RESUME_FN) != 0 { return; }
+        next_fn = node;
+    } else if n.kind == N_VARIABLE && owner_fn < 0 {
+        next_var = node;
+    }
+
+    var child = n.first as i64;
+    while child >= 0 {
+        analysis_snapshot_const_walk(
+            p,
+            child,
+            node,
+            next_fn,
+            next_var,
+            is_stdlib,
+            scopes
+        );
+        child = p.nodes[child].next;
+    }
+    if n.kind != N_FUNCTION && n.kind != N_STRUCT && n.kind != N_ENUM && n.kind != N_ALIAS {
+        analysis_snapshot_const_walk(
+            p,
+            n.left,
+            node,
+            next_fn,
+            next_var,
+            is_stdlib,
+            scopes
+        );
+    }
+    if n.kind == N_VARIABLE {
+        var init = n.right as i64;
+        while init >= 0 {
+            analysis_snapshot_const_walk(
+                p,
+                init,
+                node,
+                next_fn,
+                next_var,
+                is_stdlib,
+                scopes
+            );
+            init = p.nodes[init].next;
+        }
+    } else {
+        analysis_snapshot_const_walk(
+            p,
+            n.right,
+            node,
+            next_fn,
+            next_var,
+            is_stdlib,
+            scopes
+        );
+    }
+    if n.kind != N_FUNCTION && n.kind != N_STRUCT && n.kind != N_ENUM && n.kind != N_ALIAS {
+        analysis_snapshot_const_walk(
+            p,
+            n.third,
+            node,
+            next_fn,
+            next_var,
+            is_stdlib,
+            scopes
+        );
+    }
 }
 
 // Loads the program of `root` and checks its types. What it finds is in `p`.
@@ -93,7 +291,8 @@ fn analyze(
     p: Program&,
     root: const u8[:],
     scopes: Scopes&,
-    retain_effects: bool = false
+    retain_effects: bool = false,
+    retain_specs: bool = false
 ) -> bool {
     clear_program(p);
     p.check_only = true;
@@ -106,6 +305,24 @@ fn analyze(
     scopes.depths.clear();
     scopes.functions.clear();
     scopes.pools.clear();
+    scopes.const_sites.clear();
+    scopes.branch_tokens.clear();
+    scopes.specs.clear();
+    scopes.bindings.clear();
+    if retain_specs {
+        for s in p.sources {
+            if s.root < 0 { continue; }
+            analysis_snapshot_const_walk(
+                p,
+                s.root,
+                -1,
+                -1,
+                -1,
+                s.library,
+                scopes
+            );
+        }
+    }
     // Use goosew's serial table layout from check_program_types.
     var tables = CheckTables {};
     var records = CheckReplay {};
@@ -168,6 +385,23 @@ fn analyze(
             if head >= 0 && id < scopes.effects.len {
                 scopes.effects[id] = true;
             }
+        }
+    }
+    if retain_specs && scopes.due {
+        for b in tables.bindings {
+            scopes.bindings.push(SavedBinding {
+                parameter: b.parameter,
+                value: b.value,
+            });
+        }
+        for s in tables.specializations {
+            scopes.specs.push(SavedSpec {
+                original: s.original,
+                symbol: s.symbol,
+                binding_start: s.binding_start,
+                binding_count: s.binding_count,
+                layout_only: s.layout_only,
+            });
         }
     }
     return true;

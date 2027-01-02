@@ -9,8 +9,10 @@ them without an upstream Goose installation.
 bin/goose-tools fmt src             # rewrite files in the project layout
 bin/goose-tools fmt --check src     # list files that need formatting
 bin/goose-tools fmt --diff src      # preview the formatting patch
-bin/goose-tools lint src/main.goose # check a program and its imports
-bin/goose-tools lsp                 # for an editor to start
+bin/goose-tools lint src/main.goose   # check a program and its imports
+bin/goose-tools expand src/main.goose # inspect generics, const if/for and coro state machines
+bin/goose-tools audit src/main.goose  # audit externs, trusted fns, casts, embeds, threads and capabilities
+bin/goose-tools lsp                   # for an editor to start
 ```
 
 `goosew` compiles it to WebAssembly and `wtime-aot` that to one sandboxed executable. The pinned releases are in
@@ -421,6 +423,35 @@ compatible compiler checkout and `WTIME_SRC` at the runtime's `src` directory
 when running `./build.sh --debug`. `GOOSE_OPT` controls the debugger host.
 Debug guests always use checked `-O0`.
 
+## Expander
+
+`bin/goose-tools expand [--kind all|const|generic|coro] [--filter NAME] [--include-stdlib] [--no-format] [--json] [--stdlib dir] ENTRY.goose`
+inspects compile-time expansions produced by the embedded Goose front end without executing user code:
+
+- `generic`: monomorphized `struct`, `enum`, and `fn` specializations with concrete type arguments and bodies.
+- `const`: evaluated `const if` and `const for` statements, record initializers, and match arms.
+- `coro`: lowered `coro fn` state structs (with field byte offsets), frame structs, state tags, yield points with kept locals, and resume/result logic.
+
+Snippets are formatted with the built-in formatter unless `--no-format` is passed. `--filter NAME` matches by
+substring on the expansion name, `--include-stdlib` includes standard-library expansions, and `--json` emits a
+sorted array of `{kind, name, path, range, originPath, originRange, typeArgs, code}` records. Exit status is
+**0** on success and **2** on bad arguments, unreadable input, or parse/type/lifetime errors.
+
+## Auditor
+
+`bin/goose-tools audit [--include-stdlib] [--fail-on KIND]... [--json] [--stdlib dir] ENTRY.goose`
+statically audits a Goose program and its imports without executing user code:
+
+- `extern`: every `extern fn` declaration with its external symbol, library, location, `stdlib`, `mainThreadOnly`, and reachability.
+- `trusted` & unsafe casts: every `trusted fn`, the front end's unsafe reference cast flags, and every unchecked `as!` cast with source/target types.
+- `embed`: every `embed_file` and `embed_shader` call with resolved path/label, shader stage, byte count, and location.
+- `thread`: every `thread_fn` with its reachable global variable closure (`thread_globals`), queue message types and operations, indirect-call status, and `mainThreadOnly` status.
+- Minimal `wtime` sandbox capabilities derived from reachable host/os `extern` imports (`pure`, `files (--allow-files)`, `env (--allow-env)`, `stdio`, `time`, `random`, `process`, `ffi`).
+
+Repeat `--fail-on KIND` (`extern`, `trusted`, `unsafe-cast`, `embed`, `thread-global`) as a CI gate: exits **1**
+if any non-stdlib finding of a gated kind exists (or any finding when `--include-stdlib` is set), **0** otherwise,
+and **2** on bad arguments, unreadable input, or check errors.
+
 ## Tests
 
 ```sh
@@ -429,6 +460,7 @@ python3 tests/test_opinionated.py
 python3 tests/test_format.py
 python3 tests/test_lsp.py
 python3 tests/test_lint.py
+python3 tests/test_expand_audit.py
 python3 tests/test_performance.py
 python3 tests/test_costs.py
 ```
