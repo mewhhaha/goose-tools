@@ -1,14 +1,18 @@
 """Compile-time, AST/generic/lifetime complexity, and cache profiler for goosew.
 
 Safety: compile-profile ONLY invokes goosew in compilation/check/IR-dump modes
-(`--target wasm-direct`, `--check`, `--dump-ir`). It NEVER executes the target
-program, making it safe to run on untrusted compilation inputs.
+(`--target wasm-direct`, `--check`, `--dump-ir`) and never executes the compiled
+target program. However, goosew itself runs with the caller's filesystem and
+environment access, reads `embed_file` paths, and can fetch remote package
+imports, so run compile-profile only on trusted inputs or in an isolated
+environment.
 """
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import struct
@@ -259,9 +263,14 @@ def parse_manifest_file(path):
         else:
             break
 
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
     return {
         "file": path.name,
         "bytes": len(raw),
+        "mtime_ns": mtime_ns,
         "valid": True,
         "key": key_hex,
         "mode": mode,
@@ -276,6 +285,82 @@ def parse_manifest_file(path):
         },
         "entries": entries,
         "footer_sha256": footer_hex,
+    }
+
+
+def _norm_path_str(path_str):
+    if not path_str:
+        return ""
+    try:
+        return str(Path(path_str).resolve())
+    except OSError:
+        return os.path.normpath(path_str)
+
+
+def manifest_matches_entry(manifest, entry_path):
+    """Return True if a valid manifest belongs to entry_path (first F entry is p.sources[0])."""
+    if not manifest or not manifest.get("valid"):
+        return False
+    target_norm = _norm_path_str(str(entry_path))
+    for ent in manifest.get("entries", []):
+        if ent.get("kind") == "F":
+            return _norm_path_str(ent.get("path", "")) == target_norm
+    return False
+
+
+def select_relevant_cache_state(before_snap, after_snap, entry_path, expected_mode, pre_mismatches_by_key, stats):
+    """Restrict manifest diffing and disk mismatch attribution to manifests for entry_path."""
+    before_manifests = before_snap["manifests"]
+    after_manifests = after_snap["manifests"]
+    before_entry_keys = {k for k, m in before_manifests.items() if manifest_matches_entry(m, entry_path)}
+    after_entry_keys = {k for k, m in after_manifests.items() if manifest_matches_entry(m, entry_path)}
+
+    new_entry_keys = sorted(after_entry_keys - before_entry_keys)
+    updated_entry_keys = sorted(
+        k
+        for k in (before_entry_keys & after_entry_keys)
+        if (
+            after_manifests[k].get("footer_sha256") != before_manifests[k].get("footer_sha256")
+            or after_manifests[k].get("mtime_ns") != before_manifests[k].get("mtime_ns")
+        )
+    )
+
+    cache_hit = bool(stats.get("cache_hit", False))
+    relevant_mismatches = []
+    cold_for_entry = False
+    manifest_key_changed = False
+
+    if cache_hit:
+        relevant_mismatches = []
+    elif updated_entry_keys:
+        for k in updated_entry_keys:
+            relevant_mismatches.extend(pre_mismatches_by_key.get(k, []))
+    elif new_entry_keys:
+        if not before_entry_keys:
+            cold_for_entry = True
+        else:
+            manifest_key_changed = True
+    else:
+        # Same key rewritten with identical bytes & mtime tick (e.g., corrupted blob repaired).
+        same_mode_dirty = [
+            k
+            for k in sorted(before_entry_keys)
+            if before_manifests[k].get("mode") == expected_mode and pre_mismatches_by_key.get(k)
+        ]
+        if same_mode_dirty:
+            for k in same_mode_dirty:
+                relevant_mismatches.extend(pre_mismatches_by_key.get(k, []))
+        elif not before_entry_keys:
+            cold_for_entry = True
+
+    return {
+        "before_entry_keys": sorted(before_entry_keys),
+        "after_entry_keys": sorted(after_entry_keys),
+        "new_entry_keys": new_entry_keys,
+        "updated_entry_keys": updated_entry_keys,
+        "cold_for_entry": cold_for_entry,
+        "manifest_key_changed": manifest_key_changed,
+        "disk_mismatches": relevant_mismatches,
     }
 
 
@@ -330,6 +415,29 @@ def check_manifest_against_disk(manifest, cache_dir):
                 "path": str(blob_path),
                 "detail": "cached output blob missing",
             })
+        else:
+            try:
+                blob_data = blob_path.read_bytes()
+            except OSError:
+                mismatches.append({
+                    "kind": "unreadable_blob",
+                    "path": str(blob_path),
+                    "detail": "cached output blob unreadable",
+                })
+            else:
+                expected_len = manifest.get("blob_bytes")
+                if expected_len is not None and len(blob_data) != expected_len:
+                    mismatches.append({
+                        "kind": "corrupt_blob",
+                        "path": str(blob_path),
+                        "detail": f"cached output blob length mismatch ({expected_len} expected, {len(blob_data)} on disk)",
+                    })
+                elif hashlib.sha256(blob_data).hexdigest() != manifest["blob_hex"]:
+                    mismatches.append({
+                        "kind": "corrupt_blob",
+                        "path": str(blob_path),
+                        "detail": "cached output blob SHA-256 digest mismatch",
+                    })
     return mismatches
 
 
@@ -1183,35 +1291,42 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
             elif nxt["kind"] == T_IDENT and nxt["text"] == "assert":
                 const_assert_sites.add(key)
 
-    # Compute expanded const_for AST node pressure (deduplicating nested expansions)
+    # Compute expanded const_for AST node pressure matching goosew's expansion_limit budget:
+    # exclude the replacement wrapper block(s) itself (created outside c.expanding = true),
+    # including for nested const-for expansions, while traversing all generated descendants.
+    expanded_root_ids = {rid for rid, _, _ in expanded_const_for_roots}
     expanded_visited = set()
+    traversed_roots = set()
     const_for_expansions = []
     for root_id, src_idx, line in expanded_const_for_roots:
-        if root_id in expanded_visited:
+        if root_id in traversed_roots:
             continue
-        # Walk subtree of expanded const_for block
-        local_seen = {root_id}
+        walk_seen = {root_id}
         stack = []
         rnode = nodes[root_id]
         for field in ("first", "left", "right", "third"):
             cid = rnode[field]
-            if 0 <= cid < nlen and cid not in local_seen:
-                local_seen.add(cid)
+            if 0 <= cid < nlen and cid not in walk_seen:
+                walk_seen.add(cid)
                 stack.append(cid)
         while stack:
             cid = stack.pop()
+            if cid in expanded_root_ids:
+                traversed_roots.add(cid)
             cn = nodes[cid]
             nxt = cn["next"]
-            if 0 <= nxt < nlen and nxt not in local_seen:
-                local_seen.add(nxt)
+            if 0 <= nxt < nlen and nxt not in walk_seen:
+                walk_seen.add(nxt)
                 stack.append(nxt)
             for field in ("first", "left", "right", "third"):
                 sub = cn[field]
-                if 0 <= sub < nlen and sub not in local_seen:
-                    local_seen.add(sub)
+                if 0 <= sub < nlen and sub not in walk_seen:
+                    walk_seen.add(sub)
                     stack.append(sub)
-        new_nodes = len(local_seen - expanded_visited)
-        expanded_visited.update(local_seen)
+        traversed_roots.add(root_id)
+        generated_nodes = walk_seen - expanded_root_ids
+        new_nodes = len(generated_nodes - expanded_visited)
+        expanded_visited.update(generated_nodes)
         const_for_expansions.append({
             "node_id": root_id,
             "source": src_disp[src_idx] if 0 <= src_idx < slen else "<unknown>",
@@ -1350,18 +1465,27 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
             if is_checked:
                 checked_checkfree_functions.append(cf_entry)
 
-    # Also match remaining Wasm sizes when running gosling (where emitted_by_id is empty)
-    if wasm_info and stats_data.get("implementation") != "goose":
-        for rec in fn_records:
-            if rec["is_checked"] and not rec["is_generic_template"] and rec["wasm_bytes"] is None:
-                nm = rec["name"]
-                if nm in wasm_name_sizes and wasm_name_sizes[nm]:
-                    sz = wasm_name_sizes[nm].pop(0)
-                    rec["wasm_bytes"] = sz
-                    rec["is_emitted"] = True
-                    sidx = src_path_to_idx.get(rec["source_path"])
-                    if sidx is not None:
-                        file_stats[sidx]["wasm_bytes"] += sz
+    # Recover Wasm function sizes & emitted counts when stats.json omits function_names
+    # (classic whole-build cache hits) or when running gosling (where IDs are not AST node IDs).
+    has_stats_fn_names = bool(stats_data.get("function_names"))
+    if wasm_info and (not has_stats_fn_names or stats_data.get("implementation") != "goose"):
+        # Prefer reachable checked non-template functions first (matches emission order).
+        candidates = [
+            rec for rec in fn_records
+            if rec["is_checked"] and not rec["is_generic_template"] and rec["wasm_bytes"] is None
+        ]
+        candidates.sort(key=lambda r: (0 if r["is_reachable"] else 1, r["node_id"]))
+        for rec in candidates:
+            nm = rec["name"]
+            if nm in wasm_name_sizes and wasm_name_sizes[nm]:
+                sz = wasm_name_sizes[nm].pop(0)
+                rec["wasm_bytes"] = sz
+                rec["is_emitted"] = True
+                sidx = src_path_to_idx.get(rec["source_path"])
+                if sidx is not None:
+                    file_stats[sidx]["wasm_bytes"] += sz
+                    if not has_stats_fn_names:
+                        file_stats[sidx]["emitted_functions"] += 1
 
     # Build generic monomorphization fan-out groups (exclude non-generic lazy stdlib clones)
     for rec in fn_records:
@@ -1569,6 +1693,44 @@ def analyze_ir(ir_data, stats_data, wasm_info, *, project_root, stdlib_dir, expa
 # ---------------------------------------------------------------------------
 
 
+# Node kinds whose `integer` field is a semantic value/operator (not a position-dependent token/node ID).
+_SEMANTIC_INT_NODE_KINDS = frozenset((12, 13, 15, 18, 19, 36, 45, 53, 60))
+
+
+def _subtree_structural_digest(nodes, tokens, root_id):
+    """Deterministic position-independent structural hash and node count of an AST subtree."""
+    nlen = len(nodes)
+    tlen = len(tokens)
+    if root_id < 0 or root_id >= nlen:
+        return "", 0
+    hasher = hashlib.sha256()
+    seen = {root_id}
+    stack = [root_id]
+    count = 0
+    while stack:
+        cid = stack.pop()
+        cn = nodes[cid]
+        count += 1
+        kind = cn["kind"]
+        ctok = cn["token"]
+        ctext = tokens[ctok]["text"] if 0 <= ctok < tlen else ""
+        if kind in _SEMANTIC_INT_NODE_KINDS:
+            hasher.update(f"{kind}:{ctext}:{cn['integer']};".encode("utf-8"))
+        else:
+            hasher.update(f"{kind}:{ctext};".encode("utf-8"))
+        for field in ("third", "right", "left", "first"):
+            sub = cn[field]
+            if 0 <= sub < nlen and sub not in seen:
+                seen.add(sub)
+                stack.append(sub)
+        if cid != root_id:
+            nxt = cn["next"]
+            if 0 <= nxt < nlen and nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return hasher.hexdigest(), count
+
+
 def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
     """Extract compact structural signatures from IR for accurate before/after diffing."""
     sources = ir_data.get("sources", [])
@@ -1596,7 +1758,7 @@ def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
         if not src_std[i]
     }
 
-    # Global variables
+    # Global variables (track type/flags separately from initializer expression digest)
     globals_map = {}
     for sym in symbols:
         if sym["flags"] & S_GLOBAL:
@@ -1608,14 +1770,16 @@ def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
                     continue
                 nm = _decl_name(nodes, tokens, symbols, nid)
                 key = f"{src_disp[sidx]}::{nm}" if 0 <= sidx < slen else nm
+                init_digest, _ = _subtree_structural_digest(nodes, tokens, nodes[nid]["right"])
                 globals_map[key] = {
                     "name": nm,
                     "source": src_disp[sidx] if 0 <= sidx < slen else "<unknown>",
                     "type": _type_signature_str(types, nodes, tokens, symbols, sym["type_id"]),
                     "flags": sym["flags"],
+                    "init_digest": init_digest,
                 }
 
-    # Struct / enum / alias declarations
+    # Struct / enum / alias declarations (including resolved target type & syntax for N_ALIAS)
     types_map = {}
     for n in nodes:
         kind = n["kind"]
@@ -1635,18 +1799,26 @@ def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
             mty = _type_signature_str(types, nodes, tokens, symbols, mn["type_id"])
             members.append(f"{mname}:{mty}:{mn['flags'] & (F_ROOT | F_REFERENCE)}")
             at = mn["next"]
-        types_map[key] = {
+        entry = {
             "name": nm,
             "source": src_disp[sidx] if 0 <= sidx < slen else "<unknown>",
             "kind": "struct" if kind == N_STRUCT else ("enum" if kind == N_ENUM else "alias"),
             "is_root": bool(n["flags"] & F_ROOT),
             "members": members,
         }
+        if kind == N_ALIAS:
+            sym_id = n["symbol"]
+            target_tid = symbols[sym_id]["type_id"] if 0 <= sym_id < len(symbols) else -1
+            if target_tid < 0 and 0 <= n["left"] < nlen:
+                target_tid = nodes[n["left"]]["type_id"]
+            entry["target"] = _type_signature_str(types, nodes, tokens, symbols, target_tid)
+            target_syntax, _ = _subtree_structural_digest(nodes, tokens, n["left"])
+            entry["target_syntax"] = target_syntax
+        types_map[key] = entry
 
-    # Top-level non-stdlib functions (signature vs body digest)
+    # Top-level non-stdlib functions (disambiguating overloaded functions by signature)
     sig_flag_mask = F_EXPORT | F_EXTERN | F_RECURSIVE | F_GENERIC | F_THREAD | F_CHECKFREE | F_INLINE | F_CORO
-    functions_map = {}
-    checked_checkfree = []
+    grouped_fns = {}
     for n in nodes:
         if n["kind"] != N_FUNCTION or n["origin"] >= 0:
             continue
@@ -1655,58 +1827,57 @@ def extract_ir_structural_summary(ir_data, *, project_root, stdlib_dir):
         if 0 <= sidx < slen and src_std[sidx]:
             continue
         nm = _decl_name(nodes, tokens, symbols, n["id"])
-        key = f"{src_disp[sidx]}::{nm}" if 0 <= sidx < slen else nm
+        base_key = f"{src_disp[sidx]}::{nm}" if 0 <= sidx < slen else nm
         params = []
+        param_types = []
         pat = n["first"]
         while 0 <= pat < nlen:
             pn = nodes[pat]
             pname = _decl_name(nodes, tokens, symbols, pat)
             pty = _type_signature_str(types, nodes, tokens, symbols, pn["type_id"])
             params.append(f"{pname}:{pty}")
+            param_types.append(pty)
             pat = pn["next"]
         ret = "?"
         ft = n["type_id"]
         if 0 <= ft < len(types) and types[ft]["kind"] == TY_FN:
             ret = _type_signature_str(types, nodes, tokens, symbols, types[ft]["element"])
         sig_str = f"({','.join(params)})->{ret}#flags={n['flags'] & sig_flag_mask}"
-
-        # Compute deterministic body structural hash (kind + token text + integer)
-        body_hasher = hashlib.sha256()
-        body_id = n["right"]
-        body_nodes = 0
-        if 0 <= body_id < nlen:
-            seen = {body_id}
-            stack = [body_id]
-            while stack:
-                cid = stack.pop()
-                cn = nodes[cid]
-                body_nodes += 1
-                ctok = cn["token"]
-                ctext = tokens[ctok]["text"] if 0 <= ctok < tlen else ""
-                body_hasher.update(f"{cn['kind']}:{ctext}:{cn['integer']};".encode("utf-8"))
-                for field in ("third", "right", "left", "first"):
-                    sub = cn[field]
-                    if 0 <= sub < nlen and sub not in seen:
-                        seen.add(sub)
-                        stack.append(sub)
-                if cid != body_id:
-                    nxt = cn["next"]
-                    if 0 <= nxt < nlen and nxt not in seen:
-                        seen.add(nxt)
-                        stack.append(nxt)
+        body_digest, body_nodes = _subtree_structural_digest(nodes, tokens, n["right"])
         is_checked = bool(n["flags"] & F_CHECKED)
         is_cf = bool(n["flags"] & F_CHECKFREE)
-        if is_checked and is_cf:
-            checked_checkfree.append(key)
-        functions_map[key] = {
+        grouped_fns.setdefault(base_key, []).append({
             "name": nm,
+            "base_key": base_key,
             "source": src_disp[sidx] if 0 <= sidx < slen else "<unknown>",
+            "param_types": ",".join(param_types),
             "signature": sig_str,
-            "body_digest": body_hasher.hexdigest(),
+            "body_digest": body_digest,
             "body_nodes": body_nodes,
             "is_checked": is_checked,
             "is_checkfree": is_cf,
-        }
+        })
+
+    functions_map = {}
+    checked_checkfree = []
+    for base_key, items in grouped_fns.items():
+        if len(items) == 1:
+            rec = items[0]
+            rec.pop("param_types", None)
+            functions_map[base_key] = rec
+            if rec["is_checked"] and rec["is_checkfree"]:
+                checked_checkfree.append(base_key)
+        else:
+            seen_keys = {}
+            for rec in items:
+                ptypes = rec.pop("param_types", "")
+                cand = f"{base_key}({ptypes})"
+                idx = seen_keys.get(cand, 0)
+                seen_keys[cand] = idx + 1
+                fkey = cand if idx == 0 else f"{cand}#{idx + 1}"
+                functions_map[fkey] = rec
+                if rec["is_checked"] and rec["is_checkfree"]:
+                    checked_checkfree.append(fkey)
 
     return {
         "file_token_digests": file_token_digests,
@@ -1726,41 +1897,82 @@ def diff_ir_structural_summaries(before, after):
             changed_token_files.append(f)
 
     changed_globals = []
+    changed_global_initializers = []
     for k in sorted(set(before["globals"]) | set(after["globals"])):
-        if before["globals"].get(k) != after["globals"].get(k):
+        bg = before["globals"].get(k)
+        ag = after["globals"].get(k)
+        if bg is None or ag is None:
             changed_globals.append(k)
+        elif bg.get("type") != ag.get("type") or bg.get("flags") != ag.get("flags"):
+            changed_globals.append(k)
+        elif bg.get("init_digest", "") != ag.get("init_digest", ""):
+            changed_global_initializers.append(k)
 
     changed_types = []
     for k in sorted(set(before["types"]) | set(after["types"])):
         if before["types"].get(k) != after["types"].get(k):
             changed_types.append(k)
 
+    # Group functions by base_key so overloaded functions are matched accurately by signature
+    # while single-definition functions still report signature edits as signature_changed_functions.
+    def group_by_base(fn_map):
+        out = {}
+        for k, rec in fn_map.items():
+            bkey = rec.get("base_key") or k.split("(", 1)[0]
+            out.setdefault(bkey, []).append((k, rec))
+        return out
+
+    bgroups = group_by_base(before["functions"])
+    agroups = group_by_base(after["functions"])
     added_fns = []
     removed_fns = []
     sig_changed_fns = []
     body_only_fns = []
-    all_fns = sorted(set(before["functions"]) | set(after["functions"]))
-    for k in all_fns:
-        bf = before["functions"].get(k)
-        af = after["functions"].get(k)
-        if bf is None:
-            added_fns.append(k)
-        elif af is None:
-            removed_fns.append(k)
-        elif bf["signature"] != af["signature"]:
-            sig_changed_fns.append(k)
-        elif bf["body_digest"] != af["body_digest"]:
-            body_only_fns.append(k)
+
+    for bkey in sorted(set(bgroups) | set(agroups)):
+        blist = bgroups.get(bkey, [])
+        alist = agroups.get(bkey, [])
+        if len(blist) == 1 and len(alist) == 1:
+            bk, bf = blist[0]
+            ak, af = alist[0]
+            if bf["signature"] != af["signature"]:
+                sig_changed_fns.append(ak)
+            elif bf["body_digest"] != af["body_digest"]:
+                body_only_fns.append(ak)
+            continue
+
+        # Match overloads by exact signature first (handling duplicate signatures via queues).
+        by_sig_b = {}
+        for bk, bf in blist:
+            by_sig_b.setdefault(bf["signature"], []).append((bk, bf))
+        unmatched_a = []
+        for ak, af in alist:
+            q = by_sig_b.get(af["signature"])
+            if q:
+                _, bf = q.pop(0)
+                if bf["body_digest"] != af["body_digest"]:
+                    body_only_fns.append(ak)
+            else:
+                unmatched_a.append((ak, af))
+        unmatched_b = [item for q in by_sig_b.values() for item in q]
+        if len(unmatched_b) == 1 and len(unmatched_a) == 1:
+            sig_changed_fns.append(unmatched_a[0][0])
+        else:
+            for bk, _ in unmatched_b:
+                removed_fns.append(bk)
+            for ak, _ in unmatched_a:
+                added_fns.append(ak)
 
     return {
         "tokens_identical_all_files": len(changed_token_files) == 0,
         "changed_token_files": changed_token_files,
         "changed_globals": changed_globals,
+        "changed_global_initializers": changed_global_initializers,
         "changed_types": changed_types,
-        "added_functions": added_fns,
-        "removed_functions": removed_fns,
-        "signature_changed_functions": sig_changed_fns,
-        "body_only_changed_functions": body_only_fns,
+        "added_functions": sorted(added_fns),
+        "removed_functions": sorted(removed_fns),
+        "signature_changed_functions": sorted(sig_changed_fns),
+        "body_only_changed_functions": sorted(body_only_fns),
         "before_checked_checkfree": before.get("checked_checkfree", []),
         "after_checked_checkfree": after.get("checked_checkfree", []),
     }
@@ -1776,6 +1988,9 @@ def explain_cache_transition(
     dep_changes=None,
     has_checked_checkfree=False,
     checkfree_names=None,
+    cold_for_entry=None,
+    manifest_key_changed_override=None,
+    new_manifest_keys_override=None,
 ):
     """Derive concrete human-readable and machine-readable cache invalidation reasons."""
     reasons = []
@@ -1788,7 +2003,9 @@ def explain_cache_transition(
 
     before_mkeys = set(before_snap["manifests"].keys())
     after_mkeys = set(after_snap["manifests"].keys())
-    new_mkeys = sorted(after_mkeys - before_mkeys)
+    new_mkeys = sorted(after_mkeys - before_mkeys) if new_manifest_keys_override is None else list(new_manifest_keys_override)
+    is_cold = (not before_mkeys) if cold_for_entry is None else bool(cold_for_entry)
+    manifest_key_changed = bool(before_mkeys and new_mkeys) if manifest_key_changed_override is None else bool(manifest_key_changed_override)
 
     before_lfps = set(before_snap["life_certs"].keys())
     after_lfps = set(after_snap["life_certs"].keys())
@@ -1801,6 +2018,22 @@ def explain_cache_transition(
     before_deltas = {k: v.get("bytes", 0) for k, v in before_snap["island_deltas"].items()}
     after_deltas = {k: v.get("bytes", 0) for k, v in after_snap["island_deltas"].items()}
     delta_appended = any(after_deltas.get(k, 0) > before_deltas.get(k, 0) for k in after_deltas)
+
+    # Classify whether Goose source files vs non-source deps (.build / embed_file) changed.
+    source_file_changed = False
+    non_source_changed = False
+    for mm in (disk_mismatches_before or []):
+        if mm["kind"] in ("modified_file", "missing_file", "absent_probe_appeared"):
+            p = mm.get("path", "")
+            if p.endswith(".goose"):
+                source_file_changed = True
+            else:
+                non_source_changed = True
+    for ch in (dep_changes or []):
+        if "source file" in ch or ch.endswith(".goose"):
+            source_file_changed = True
+        elif ".build" in ch or "embed_file" in ch:
+            non_source_changed = True
 
     if not cache_complete:
         if impl == "gosling":
@@ -1815,9 +2048,9 @@ def explain_cache_transition(
             "Whole-build cache hit (m_<key>.manifest matched all tracked sources, .build/embed files, and absent probes)."
         )
     else:
-        if not before_mkeys:
-            reasons.append("Cold build: cache directory had no prior manifest.")
-        elif new_mkeys:
+        if is_cold:
+            reasons.append("Cold build: cache directory had no prior manifest for this entry.")
+        elif manifest_key_changed:
             reasons.append(
                 "Manifest build key changed (compiler binary, opt level, target, entry path, stdlib, or build flags differed from prior cache entries)."
             )
@@ -1837,6 +2070,8 @@ def explain_cache_transition(
                     reasons.append(f"Manifest invalidated: tracked directory missing: {path}.")
                 elif kind == "missing_blob":
                     reasons.append(f"Manifest invalidated: cached output blob missing ({path}).")
+                elif kind in ("corrupt_blob", "unreadable_blob"):
+                    reasons.append(f"Manifest invalidated: cached output blob corrupted ({path}: {detail}).")
 
         if dep_changes:
             for ch in dep_changes:
@@ -1844,7 +2079,15 @@ def explain_cache_transition(
 
         # Lifetime certificate & island explanation
         if life_cache_hit:
-            if ir_diff and ir_diff["tokens_identical_all_files"]:
+            if non_source_changed and not source_file_changed:
+                reasons.append(
+                    "Lifetime certificate hit (l_<fp>.life reused): non-source dependencies (.build / embed_file) changed while the semantic Goose AST fingerprint stayed identical."
+                )
+            elif non_source_changed and source_file_changed and ir_diff and ir_diff["tokens_identical_all_files"]:
+                reasons.append(
+                    "Lifetime certificate hit (l_<fp>.life reused): non-source dependencies and comments/whitespace changed while Goose token streams and AST fingerprint stayed identical."
+                )
+            elif source_file_changed and ir_diff and ir_diff["tokens_identical_all_files"]:
                 reasons.append(
                     "Lifetime certificate hit (l_<fp>.life reused): edit changed comments/whitespace only; token streams and AST fingerprint stayed identical."
                 )
@@ -1858,17 +2101,26 @@ def explain_cache_transition(
         if ir_diff:
             if ir_diff["changed_globals"]:
                 reasons.append(
-                    f"Global variable change ({', '.join(ir_diff['changed_globals'][:5])}): alters lifetime island global context (ctx_hex) and invalidates cached islands."
+                    f"Global variable declaration/type change ({', '.join(ir_diff['changed_globals'][:5])}): alters lifetime island global context (ctx_hex) and invalidates cached islands."
+                )
+            if ir_diff.get("changed_global_initializers"):
+                reasons.append(
+                    f"Global initializer change ({', '.join(ir_diff['changed_global_initializers'][:5])}): modifies global initialization AST (invalidates lifetime certificate l_<fp>.life without changing global type layout in ctx_hex)."
                 )
             if ir_diff["changed_types"]:
                 reasons.append(
-                    f"Type/struct/enum change ({', '.join(ir_diff['changed_types'][:5])}): alters 128-bit type digests (ty_h0/ty_h1), invalidating lifetime islands referencing those types."
+                    f"Type/struct/enum/alias change ({', '.join(ir_diff['changed_types'][:5])}): alters type definitions/digests, invalidating lifetime islands referencing those types."
                 )
             if ir_diff["signature_changed_functions"]:
                 reasons.append(
                     f"Function signature/flag change ({', '.join(ir_diff['signature_changed_functions'][:5])}): invalidates edited functions and transitive callers."
                 )
-            if ir_diff["body_only_changed_functions"] and not ir_diff["changed_globals"] and not ir_diff["changed_types"] and not ir_diff["signature_changed_functions"]:
+            if (
+                ir_diff["body_only_changed_functions"]
+                and not ir_diff["changed_globals"]
+                and not ir_diff["changed_types"]
+                and not ir_diff["signature_changed_functions"]
+            ):
                 reasons.append(
                     f"Body-only function edit ({', '.join(ir_diff['body_only_changed_functions'][:5])}): preserves lifetime island global context (ctx_hex); unrelated islands can reuse cached summaries."
                 )
@@ -1882,7 +2134,7 @@ def explain_cache_transition(
 
         if new_ctxs and before_ctxs:
             reasons.append(
-                f"Lifetime island context hash changed (new is_<ctx>.isl created): global context invalidation."
+                "Lifetime island context hash changed (new is_<ctx>.isl created): global context invalidation."
             )
         elif isl_total > 0:
             ratio = round(100.0 * isl_hits / isl_total, 1)
@@ -1908,7 +2160,7 @@ def explain_cache_transition(
         "life_isl_hits": isl_hits,
         "life_isl_total": isl_total,
         "life_isl_hit_ratio": island_hit_ratio,
-        "manifest_key_changed": bool(before_mkeys and new_mkeys),
+        "manifest_key_changed": manifest_key_changed,
         "new_manifests": new_mkeys,
         "new_life_certs": new_lfps,
         "island_ctx_changed": bool(before_ctxs and new_ctxs),
@@ -1959,7 +2211,54 @@ def _diff_deps(before_deps, after_deps, project_root, stdlib_dir):
 # ---------------------------------------------------------------------------
 
 
-def _stage_project_copy(entry_path, deps, extra_paths, scratch_proj, stdlib_dir):
+_IMPORT_RE = re.compile(r"(?m)^\s*import\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\b(?!\s+from\b)")
+_EMBED_RE = re.compile(r'\bembed_file\s*\(\s*"([^"]+)"\s*\)')
+
+
+def _strip_line_comments(text):
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _discover_local_refs(source_text, file_dir, entry_dir, stdlib_dir, seen=None):
+    """Transitively find local .goose, .build, and relative embed_file paths referenced by source_text."""
+    if seen is None:
+        seen = set()
+    found = set()
+    cleaned = _strip_line_comments(source_text)
+
+    # 1. Local relative embed_file("...") assets
+    for m in _EMBED_RE.finditer(cleaned):
+        raw_rel = m.group(1)
+        if not raw_rel or os.path.isabs(raw_rel):
+            continue
+        for base in (file_dir, entry_dir):
+            cand = (base / raw_rel).resolve()
+            if cand.is_file() and not _is_stdlib_path(str(cand), stdlib_dir):
+                found.add(cand)
+                break
+
+    # 2. Local `import foo.bar;` modules (and companion .build files)
+    for m in _IMPORT_RE.finditer(cleaned):
+        mod_rel = Path(*m.group(1).split(".")).with_suffix(".goose")
+        for base in (entry_dir, file_dir):
+            cand = (base / mod_rel).resolve()
+            if cand.is_file() and not _is_stdlib_path(str(cand), stdlib_dir):
+                found.add(cand)
+                bf = cand.with_suffix(".build")
+                if bf.is_file():
+                    found.add(bf.resolve())
+                if cand not in seen:
+                    seen.add(cand)
+                    try:
+                        sub_text = cand.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        sub_text = ""
+                    found.update(_discover_local_refs(sub_text, cand.parent, entry_dir, stdlib_dir, seen))
+                break
+    return found
+
+
+def _stage_project_copy(entry_path, deps, extra_paths, scratch_proj, stdlib_dir, *, extra_stage_files=()):
     """Copy tracked non-stdlib project files into scratch_proj preserving relative layout."""
     tracked = {entry_path.resolve()}
     for d in deps:
@@ -1970,6 +2269,10 @@ def _stage_project_copy(entry_path, deps, extra_paths, scratch_proj, stdlib_dir)
         if _is_stdlib_path(str(rp), stdlib_dir):
             continue
         if rp.is_file():
+            tracked.add(rp)
+    for sf in extra_stage_files:
+        rp = Path(sf).resolve()
+        if rp.is_file() and not _is_stdlib_path(str(rp), stdlib_dir):
             tracked.add(rp)
     # Also include existing companion .build files for tracked .goose files
     for p in list(tracked):
@@ -2047,6 +2350,22 @@ def run_check_warm(goosew_bin, entry_path, deps, *, opt, compiler, check_only, s
         }
 
 
+def _collect_consumed_paths(deps, cache_snap):
+    """Return all resolved file paths read or probed by a build (deps.json + manifests)."""
+    consumed = set()
+    for d in deps:
+        p = d.get("path", "")
+        if p:
+            consumed.add(_norm_path_str(p))
+    for m in cache_snap.get("manifests", {}).values():
+        if not m.get("valid"):
+            continue
+        for ent in m.get("entries", []):
+            if ent.get("kind") in ("F", "A") and ent.get("path"):
+                consumed.add(_norm_path_str(ent["path"]))
+    return consumed
+
+
 def run_compare_edits(
     goosew_bin,
     entry_path,
@@ -2059,6 +2378,7 @@ def run_compare_edits(
     stdlib,
     expansion_limit,
     stdlib_dir,
+    extra_stage_files=(),
 ):
     """Run cold -> warm -> edited incremental rebuild in a scratch copy and attribute invalidation."""
     with tempfile.TemporaryDirectory(prefix="goose-profile-edit-") as td:
@@ -2069,8 +2389,26 @@ def run_compare_edits(
         cache_dir.mkdir()
         out_wasm = tmp / "out.wasm"
 
+        # Discover local imports / embed_file assets introduced by the edited versions
+        # so the scratch tree contains the union of dependencies from BOTH before & after.
+        discovered_after = set(extra_stage_files)
+        seen_scan = set()
+        for orig, edited in edit_pairs:
+            if orig.suffix == ".goose" or edited.suffix == ".goose":
+                try:
+                    ed_text = edited.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    ed_text = ""
+                discovered_after.update(
+                    _discover_local_refs(ed_text, orig.parent, entry_path.parent, stdlib_dir, seen_scan)
+                )
+
         orig_paths = [orig for orig, _ in edit_pairs]
-        common_root, scratch_entry = _stage_project_copy(entry_path, deps, orig_paths, scratch_proj, stdlib_dir)
+        common_root, scratch_entry = _stage_project_copy(
+            entry_path, deps, orig_paths, scratch_proj, stdlib_dir,
+            extra_stage_files=discovered_after,
+        )
+        expected_mode = 2 if check_only else 0
 
         # 1. Cold build + baseline deps & IR
         cold_stats, cold_wall, _ = run_goosew_compile(
@@ -2079,7 +2417,6 @@ def run_compare_edits(
             stdlib=stdlib, expansion_limit=expansion_limit,
             cache_dir=cache_dir, stats_path=tmp / "cold_stats.json", wasm_path=out_wasm,
         )
-        snap_after_cold = snapshot_cache_dir(cache_dir)
         before_deps = run_goosew_deps(goosew_bin, scratch_entry, tmp / "deps_before.json", stdlib=stdlib, expansion_limit=expansion_limit)
         before_ir = run_goosew_dump_ir(goosew_bin, scratch_entry, stdlib=stdlib, expansion_limit=expansion_limit)
         before_struct = extract_ir_structural_summary(before_ir, project_root=scratch_proj, stdlib_dir=stdlib_dir)
@@ -2095,22 +2432,25 @@ def run_compare_edits(
 
         # 3. Apply edits ONLY inside scratch_proj
         applied = []
+        staged_targets = []
         for orig, edited in edit_pairs:
-            rel = orig.resolve().relative_to(common_root)
-            dst = scratch_proj / rel
+            orig_res = orig.resolve()
+            rel = orig_res.relative_to(common_root)
+            dst = (scratch_proj / rel).resolve()
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(edited, dst)
+            staged_targets.append((orig_res, dst))
             applied.append({
                 "target": rel.as_posix(),
                 "original": str(orig),
                 "modified": str(edited),
             })
 
-        # Check existing manifests against modified scratch disk BEFORE running incremental rebuild
-        disk_mismatches = []
-        for m in snap_before_edit["manifests"].values():
-            if m.get("valid"):
-                disk_mismatches.extend(check_manifest_against_disk(m, cache_dir))
+        # Precompute disk mismatches per manifest matching scratch_entry BEFORE rebuild
+        pre_mismatches_by_key = {}
+        for k, m in snap_before_edit["manifests"].items():
+            if manifest_matches_entry(m, scratch_entry):
+                pre_mismatches_by_key[k] = check_manifest_against_disk(m, cache_dir)
 
         # 4. Incremental rebuild after edit
         incr_stats, incr_wall, _ = run_goosew_compile(
@@ -2121,15 +2461,40 @@ def run_compare_edits(
         )
         snap_after_edit = snapshot_cache_dir(cache_dir)
         after_deps = run_goosew_deps(goosew_bin, scratch_entry, tmp / "deps_after.json", stdlib=stdlib, expansion_limit=expansion_limit)
+
+        # Verify every edited target was actually consumed from scratch_proj (and not
+        # bypassed via an outside absolute path such as embed_file("/abs/path/data.bin")).
+        before_consumed = _collect_consumed_paths(before_deps, snap_before_edit)
+        after_consumed = _collect_consumed_paths(after_deps, snap_after_edit)
+        has_manifests = bool(snap_after_edit["manifests"] or snap_before_edit["manifests"])
+        for orig_res, dst_res in staged_targets:
+            orig_s = str(orig_res)
+            dst_s = str(dst_res)
+            if orig_s in after_consumed and orig_s != dst_s:
+                raise ProfileError(
+                    f"Edited target {orig_s} was read from outside the scratch workspace (e.g., via an absolute path); "
+                    "absolute-path references cannot be isolated in --compare-edit / --snapshot-before."
+                )
+            if dst_s not in after_consumed and dst_s not in before_consumed:
+                if orig_res.suffix != ".build" or has_manifests:
+                    raise ProfileError(
+                        f"Edited target {orig_s} (staged at {dst_s}) was not consumed by the scratch build; "
+                        "check for absolute-path references or unreachable files."
+                    )
+
         after_ir = run_goosew_dump_ir(goosew_bin, scratch_entry, stdlib=stdlib, expansion_limit=expansion_limit)
         after_struct = extract_ir_structural_summary(after_ir, project_root=scratch_proj, stdlib_dir=stdlib_dir)
 
         ir_diff = diff_ir_structural_summaries(before_struct, after_struct)
         dep_changes = _diff_deps(before_deps, after_deps, scratch_proj, stdlib_dir)
 
+        rel_state = select_relevant_cache_state(
+            snap_before_edit, snap_after_edit, scratch_entry, expected_mode, pre_mismatches_by_key, incr_stats
+        )
+
         # Normalize scratch_proj paths inside disk_mismatches for clean output
         norm_mismatches = []
-        for mm in disk_mismatches:
+        for mm in rel_state["disk_mismatches"]:
             copy_mm = dict(mm)
             copy_mm["path"] = _display_path(mm["path"], scratch_proj, stdlib_dir)
             norm_mismatches.append(copy_mm)
@@ -2144,6 +2509,9 @@ def run_compare_edits(
             dep_changes=dep_changes,
             has_checked_checkfree=len(cf_names) > 0,
             checkfree_names=cf_names,
+            cold_for_entry=rel_state["cold_for_entry"],
+            manifest_key_changed_override=rel_state["manifest_key_changed"],
+            new_manifest_keys_override=rel_state["new_entry_keys"],
         )
 
         def build_summary(st, wall_ns):
@@ -2229,7 +2597,8 @@ def format_terminal_report(report):
 
     # 1. Phase timings
     lines.append("")
-    lines.append("Phase Timings")
+    tmode = timings.get("mode")
+    lines.append(f"Phase Timings ({tmode})" if tmode else "Phase Timings")
     phase_rows = []
     multi = timings["rounds"] > 1
     for name, _ in PHASES:
@@ -2377,6 +2746,9 @@ def format_terminal_report(report):
             f"  cache_complete={ex['cache_complete']}, cache_hit={ex['cache_hit']}, "
             f"life_cache_hit={ex['life_cache_hit']}, life_islands={isl_str}"
         )
+        if c.get("run"):
+            cr = c["run"]["timings_ms"]
+            lines.append(f"  cached pass: total={cr['total']:.2f} ms (wall {cr['wall']:.2f} ms)")
         lines.append(
             f"  artifacts: manifests {len(c['before']['manifest_keys'])} -> {len(c['after']['manifest_keys'])}, "
             f"life certs {len(c['before']['life_cert_fps'])} -> {len(c['after']['life_cert_fps'])}, "
@@ -2465,8 +2837,11 @@ def parse_edit_spec(spec, entry_dir):
 
 def build_parser():
     epilog = (
-        "Safety: compile-profile ONLY compiles and inspects IR/stats (never executes the\n"
-        "target program), so it is safe on untrusted compilation inputs.\n\n"
+        "Safety: compile-profile ONLY compiles and inspects IR/stats (it never executes\n"
+        "the compiled target program). However, goosew itself runs with the caller's\n"
+        "filesystem and environment access, reads embed_file paths, and can fetch remote\n"
+        "package imports; run compile-profile only on trusted inputs or in an isolated\n"
+        "environment.\n\n"
         "Examples:\n"
         "  goose-tools compile-profile src/main.goose\n"
         "  goose-tools compile-profile --rounds 3 --top 15 --opt -O2 src/main.goose\n"
@@ -2608,17 +2983,30 @@ def main(argv=None):
             stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
         )
 
-        # Validate --compare-edit targets belong to tracked deps (or companion .build)
+        # Validate --compare-edit targets belong to tracked deps (or companion .build,
+        # or local deps introduced by another edited file in the same invocation).
         if edit_pairs:
             tracked_resolved = {entry_path}
             for d in deps:
                 if d.get("path"):
                     tracked_resolved.add(Path(d["path"]).resolve())
+            introduced_refs = set()
+            seen_scan = set()
+            for orig, edited in edit_pairs:
+                if orig.suffix == ".goose" or edited.suffix == ".goose":
+                    try:
+                        ed_text = edited.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        ed_text = ""
+                    introduced_refs.update(
+                        _discover_local_refs(ed_text, orig.parent, entry_path.parent, stdlib_dir, seen_scan)
+                    )
+            allowed_targets = tracked_resolved | introduced_refs
             for orig, _ in edit_pairs:
-                if orig not in tracked_resolved:
+                if orig not in allowed_targets:
                     is_companion_build = (
                         orig.suffix == ".build"
-                        and orig.with_suffix(".goose") in tracked_resolved
+                        and orig.with_suffix(".goose") in allowed_targets
                     )
                     if not is_companion_build:
                         raise ProfileError(
@@ -2629,27 +3017,47 @@ def main(argv=None):
         cache_report = None
         cache_before_snap = None
         cache_after_snap = None
-        cache_disk_mismatches = []
+        cache_pre_mismatches = {}
+        cache_stats = None
+        cache_wall_ns = 0
         round_records = []
+        timings_mode = "uncached"
+        expected_mode = 2 if args.check_only else 0
 
         if args.cache_dir:
             cdir = Path(args.cache_dir).resolve()
             cdir.mkdir(parents=True, exist_ok=True)
             cache_before_snap = snapshot_cache_dir(cdir)
-            for m in cache_before_snap["manifests"].values():
-                if m.get("valid"):
-                    cache_disk_mismatches.extend(check_manifest_against_disk(m, cdir))
-            st, wns, _ = run_goosew_compile(
+            for k, m in cache_before_snap["manifests"].items():
+                if manifest_matches_entry(m, entry_path):
+                    cache_pre_mismatches[k] = check_manifest_against_disk(m, cdir)
+            cache_stats, cache_wall_ns, _ = run_goosew_compile(
                 goosew_bin, entry_path,
                 opt=args.opt, compiler=args.compiler, check_only=args.check_only,
                 stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
                 cache_dir=cdir, stats_path=tmp / "cache_stats.json", wasm_path=out_wasm,
             )
             cache_after_snap = snapshot_cache_dir(cdir)
-            primary_stats = st
             if args.rounds == 1:
-                round_records.append((st, wns))
+                round_records.append((cache_stats, cache_wall_ns))
+                timings_mode = "cached"
+                primary_stats = cache_stats
+            elif cache_stats.get("cache_hit"):
+                # Warm cache hit: time all N rounds consistently against the warm cache.
+                round_records.append((cache_stats, cache_wall_ns))
+                for r in range(1, args.rounds):
+                    rst, rwns, _ = run_goosew_compile(
+                        goosew_bin, entry_path,
+                        opt=args.opt, compiler=args.compiler, check_only=args.check_only,
+                        stdlib=args.stdlib, expansion_limit=args.expansion_node_limit,
+                        cache_dir=cdir, stats_path=tmp / f"round_{r}.json", wasm_path=out_wasm,
+                    )
+                    round_records.append((rst, rwns))
+                timings_mode = "cached"
+                primary_stats = cache_stats
             else:
+                # Cache miss on initial pass: keep cached pass metrics in report["cache"]["run"]
+                # and measure N clean uncached rounds so summary.cache_hit matches timings.
                 for r in range(args.rounds):
                     rst, rwns, _ = run_goosew_compile(
                         goosew_bin, entry_path,
@@ -2658,6 +3066,8 @@ def main(argv=None):
                         cache_dir=None, stats_path=tmp / f"round_{r}.json", wasm_path=out_wasm,
                     )
                     round_records.append((rst, rwns))
+                timings_mode = "uncached"
+                primary_stats = round_records[0][0]
         else:
             for r in range(args.rounds):
                 rst, rwns, _ = run_goosew_compile(
@@ -2670,6 +3080,7 @@ def main(argv=None):
             primary_stats = round_records[0][0]
 
         timings = aggregate_phase_timings(round_records)
+        timings["mode"] = timings_mode
 
         # 3. Parse Wasm binary for exact per-function code sizes
         wasm_info = None
@@ -2688,22 +3099,39 @@ def main(argv=None):
         )
         ir_structural = extract_ir_structural_summary(ir_data, project_root=project_root, stdlib_dir=stdlib_dir)
 
-        # Build cache report now that we know checkfree status
+        # Build cache report restricted to manifests belonging to entry_path
         if args.cache_dir:
             cf_list = ir_analysis["lifetime_complexity"]["checked_checkfree_functions"]
+            rel_state = select_relevant_cache_state(
+                cache_before_snap, cache_after_snap, entry_path, expected_mode, cache_pre_mismatches, cache_stats
+            )
             cache_expl = explain_cache_transition(
                 cache_before_snap,
                 cache_after_snap,
-                primary_stats,
-                disk_mismatches_before=cache_disk_mismatches,
+                cache_stats,
+                disk_mismatches_before=rel_state["disk_mismatches"],
                 has_checked_checkfree=len(cf_list) > 0,
                 checkfree_names=[c["name"] for c in cf_list],
+                cold_for_entry=rel_state["cold_for_entry"],
+                manifest_key_changed_override=rel_state["manifest_key_changed"],
+                new_manifest_keys_override=rel_state["new_entry_keys"],
             )
+            c_phases = {name: round(int(cache_stats.get(key, 0) or 0) / 1e6, 3) for name, key in PHASES}
+            c_phases["total"] = round(sum(int(cache_stats.get(key, 0) or 0) for _, key in PHASES) / 1e6, 3)
+            c_phases["wall"] = round(cache_wall_ns / 1e6, 3)
             cache_report = {
                 "dir": str(Path(args.cache_dir).resolve()),
                 "explain_requested": bool(args.explain_cache),
                 "before": summarize_cache_snapshot(cache_before_snap),
                 "after": summarize_cache_snapshot(cache_after_snap),
+                "run": {
+                    "timings_ms": c_phases,
+                    "cache_complete": bool(cache_stats.get("cache_complete", False)),
+                    "cache_hit": bool(cache_stats.get("cache_hit", False)),
+                    "life_cache_hit": bool(cache_stats.get("life_cache_hit", False)),
+                    "life_isl_hits": int(cache_stats.get("life_isl_hits", 0) or 0),
+                    "life_isl_total": int(cache_stats.get("life_isl_total", 0) or 0),
+                },
                 "explanation": cache_expl,
             }
 
@@ -2727,16 +3155,21 @@ def main(argv=None):
                 stdlib_dir=stdlib_dir,
             )
         elif snapshot_goose is not None:
-            # Stage before=snapshot_goose, then apply after=current entry_path
+            # Stage union of dependencies from BOTH snapshot_goose (before) and entry_path (after)
             with tempfile.TemporaryDirectory(prefix="goose-profile-snap-") as snap_td:
                 snap_tmp = Path(snap_td)
                 cur_copy = snap_tmp / entry_path.name
                 shutil.copy2(entry_path, cur_copy)
-                # Build scratch copy with snapshot_goose as original and cur_copy as edited
-                # We stage the project, overwrite entry in scratch with snapshot_goose before cold build!
+                try:
+                    before_text = snapshot_goose.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    before_text = ""
+                before_extra = _discover_local_refs(before_text, entry_path.parent, entry_path.parent, stdlib_dir)
                 proj_tmp = snap_tmp / "base_proj"
                 proj_tmp.mkdir()
-                common_root, staged_entry = _stage_project_copy(entry_path, deps, [], proj_tmp, stdlib_dir)
+                _, staged_entry = _stage_project_copy(
+                    entry_path, deps, [], proj_tmp, stdlib_dir, extra_stage_files=before_extra
+                )
                 shutil.copy2(snapshot_goose, staged_entry)
                 base_deps = run_goosew_deps(
                     goosew_bin, staged_entry, snap_tmp / "base_deps.json",
@@ -2762,8 +3195,10 @@ def main(argv=None):
                     reasons.append("No token changes in user source files since snapshot (comment/whitespace-only or unchanged).")
                 if ir_diff["changed_globals"]:
                     reasons.append(f"Globals changed: {', '.join(ir_diff['changed_globals'][:5])}.")
+                if ir_diff.get("changed_global_initializers"):
+                    reasons.append(f"Global initializers changed: {', '.join(ir_diff['changed_global_initializers'][:5])}.")
                 if ir_diff["changed_types"]:
-                    reasons.append(f"Types/structs/enums changed: {', '.join(ir_diff['changed_types'][:5])}.")
+                    reasons.append(f"Types/structs/enums/aliases changed: {', '.join(ir_diff['changed_types'][:5])}.")
                 if ir_diff["signature_changed_functions"]:
                     reasons.append(f"Function signatures changed: {', '.join(ir_diff['signature_changed_functions'][:5])}.")
                 if ir_diff["body_only_changed_functions"]:
@@ -2785,7 +3220,7 @@ def main(argv=None):
                 "reasons": reasons,
             }
 
-        # Clean deps metadata (omit full source text so JSON stays compact)
+        # Clean deps metadata (omit full source text; measure exact on-disk raw bytes for binary assets)
         deps_summary = []
         for d in deps:
             if d.get("kind") == "build":
@@ -2797,12 +3232,20 @@ def main(argv=None):
                 })
             else:
                 p = d.get("path", "")
+                p_obj = Path(p) if p else None
+                if p_obj is not None and p_obj.is_file():
+                    try:
+                        byte_len = p_obj.stat().st_size
+                    except OSError:
+                        byte_len = len(d.get("text", "").encode("utf-8"))
+                else:
+                    byte_len = len(d.get("text", "").encode("utf-8"))
                 deps_summary.append({
                     "kind": "source" if p.endswith(".goose") else "embed_file",
                     "path": p,
                     "display_path": _display_path(p, project_root, stdlib_dir),
                     "is_stdlib": _is_stdlib_path(p, stdlib_dir),
-                    "bytes": len(d.get("text", "").encode("utf-8")),
+                    "bytes": byte_len,
                 })
 
         report = {

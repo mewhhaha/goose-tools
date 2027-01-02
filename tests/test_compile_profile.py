@@ -86,6 +86,12 @@ class CompileProfileTests(unittest.TestCase):
         p.write_text(text)
         return p
 
+    def write_bytes(self, rel, data):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
     def test_help_and_safety_documentation(self):
         top_proc = subprocess.run([str(TOOL), "--help"], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
         self.assertEqual(top_proc.returncode, 0, top_proc.stderr)
@@ -97,7 +103,15 @@ class CompileProfileTests(unittest.TestCase):
         self.assertIn("--cache-dir", out)
         self.assertIn("--compare-edit", out)
         self.assertIn("--explain-cache", out)
-        self.assertIn("never executes", out.lower())
+        low = out.lower()
+        self.assertIn("never executes", low)
+        self.assertIn("embed_file", low)
+        self.assertIn("trusted", low)
+        self.assertNotIn("safe on untrusted", low)
+
+        readme = (ROOT / "README.md").read_text().lower()
+        self.assertNotIn("safe on untrusted", readme)
+        self.assertIn("isolated environment", readme)
 
     def test_multifile_generics_const_expansion_and_rounds(self):
         self.write("gen.goose", """\
@@ -175,13 +189,13 @@ fn main() {
         self.assertIn("Pair", gtypes)
         self.assertGreaterEqual(gtypes["Pair"]["instantiations"], 3)
 
-        # const if / const for expansion pressure
+        # const if / const for expansion pressure (6 iterations * 4 cloned nodes = 24 exact)
         ce = data["ir"]["const_expansion"]
         self.assertGreaterEqual(ce["const_if_sites"], 1)
         self.assertGreaterEqual(ce["const_for_sites"], 1)
-        self.assertGreater(ce["expanded_const_for_nodes"], 0)
+        self.assertEqual(ce["expanded_const_for_nodes"], 24)
         self.assertEqual(ce["expansion_limit"], 100_000)
-        self.assertGreater(ce["expansion_pressure_pct"], 0.0)
+        self.assertAlmostEqual(ce["expansion_pressure_pct"], 0.024, places=3)
 
         # Wasm function size decoding succeeded
         self.assertIsNotNone(data["wasm"])
@@ -314,7 +328,7 @@ fn main() {
         self.assertEqual(ec3["incremental_after_edit"]["life_isl_hits"], 0)
         self.assertGreater(ec3["incremental_after_edit"]["life_isl_total"], 0)
         self.assertIn("lib.goose::Entry", ec3["ir_diff"]["changed_types"])
-        self.assertTrue(any("type/struct/enum change" in r.lower() for r in ec3["explanation"]["reasons"]))
+        self.assertTrue(any("type/struct/enum/alias change" in r.lower() for r in ec3["explanation"]["reasons"]))
 
         # D. Global variable addition -> changes lifetime island global context (ctx_hex)
         glob_text = "var g_counter: i64 = 0;\n\n" + ISLAND_LIB
@@ -375,6 +389,303 @@ fn main() { print(PAYLOAD.len); }
         self.assertFalse(ec2["incremental_after_edit"]["cache_hit"])
         self.assertTrue(any("data.txt" in ch for ch in ec2["dep_changes"]))
         self.assertTrue(any("data.txt" in r for r in ec2["explanation"]["reasons"]))
+        # Item 10: non-source embed_file edit must NOT be labeled "comments/whitespace only"
+        self.assertTrue(ec2["incremental_after_edit"]["life_cache_hit"])
+        self.assertTrue(any("non-source" in r.lower() for r in ec2["explanation"]["reasons"]))
+        self.assertFalse(any("comments/whitespace only" in r.lower() for r in ec2["explanation"]["reasons"]))
+
+    def test_compare_edit_rejects_unisolated_absolute_path(self):
+        # Item 2: absolute embed_file path bypasses scratch copy -> must error clearly
+        abs_data = self.write("abs_proj/data.txt", "before\n")
+        entry = self.write("abs_proj/main.goose", f"""\
+const PAYLOAD: const u8[:] = embed_file("{abs_data}");
+fn main() {{ print(PAYLOAD.len); }}
+""")
+        mod_data = self.write("abs_proj/data_v2.txt", "after-longer\n")
+        code, _, err = run_profile("--compare-edit", f"{abs_data}={mod_data}", "--json", entry)
+        self.assertEqual(code, 2)
+        self.assertIn("outside the scratch workspace", err.lower())
+        self.assertNotIn("Traceback", err)
+
+    def test_compare_edit_and_snapshot_stage_added_and_removed_imports(self):
+        # Item 3: stage union of dependencies from BOTH before and after versions
+        self.write("stage_proj/msg.txt", "hello")
+        self.write("stage_proj/helper.goose", """\
+const MSG: const u8[:] = embed_file("msg.txt");
+fn helper_len() -> i64 { return MSG.len; }
+""")
+        self.write("stage_proj/legacy.goose", """\
+fn legacy_val() -> i64 { return 7; }
+""")
+        entry = self.write("stage_proj/main.goose", """\
+fn main() { print(1); }
+""")
+        entry_v2 = self.write("stage_edits/main_v2.goose", """\
+import helper;
+fn main() { print(helper_len()); }
+""")
+        # A. --compare-edit introduces a new local `import helper;` (which uses relative embed_file)
+        c1, o1, e1 = run_profile("--compare-edit", f"{entry}={entry_v2}", "--json", entry)
+        self.assertEqual(c1, 0, e1)
+        d1 = json.loads(o1)
+        ec1 = d1["edit_comparison"]
+        self.assertTrue(ec1["warm_noop"]["cache_hit"])
+        self.assertFalse(ec1["incremental_after_edit"]["cache_hit"])
+        self.assertTrue(any("helper.goose" in ch for ch in ec1["dep_changes"]))
+
+        # B. --snapshot-before FILE.goose where old imported legacy.goose and new imports helper.goose
+        old_snap = self.write("stage_edits/old_main.goose", """\
+import legacy;
+fn main() { print(legacy_val()); }
+""")
+        entry.write_text("import helper;\nfn main() { print(helper_len()); }\n")
+        c2, o2, e2 = run_profile("--snapshot-before", old_snap, "--json", entry)
+        self.assertEqual(c2, 0, e2)
+        d2 = json.loads(o2)
+        ec2 = d2["edit_comparison"]
+        self.assertTrue(any("removed dependency legacy.goose" in ch for ch in ec2["dep_changes"]))
+        self.assertTrue(any("added dependency helper.goose" in ch for ch in ec2["dep_changes"]))
+
+    def test_warm_cache_hit_preserves_wasm_attribution(self):
+        # Item 4: warm cache hits omit stats.json function_names -> recover from .wasm name/code sections
+        self.write("warm_wasm/gen.goose", """\
+fn double_it<T>(x: T) -> T { return x + x; }
+""")
+        entry = self.write("warm_wasm/main.goose", """\
+import gen;
+fn main() { print(double_it(10 as i64) + (double_it(3 as i32) as i64)); }
+""")
+        cache_dir = self.root / "warm_wasm_cache"
+        c1, o1, e1 = run_profile("--opt", "-O0", "--cache-dir", cache_dir, "--json", entry)
+        self.assertEqual(c1, 0, e1)
+        d1 = json.loads(o1)
+        self.assertFalse(d1["summary"]["cache_hit"])
+
+        c2, o2, e2 = run_profile("--opt", "-O0", "--cache-dir", cache_dir, "--json", entry)
+        self.assertEqual(c2, 0, e2)
+        d2 = json.loads(o2)
+        self.assertTrue(d2["summary"]["cache_hit"])
+        # File, function, and generic Wasm attribution must be preserved on warm cache hit
+        warm_files = {f["display_path"]: f for f in d2["ir"]["top_files"]}
+        self.assertGreater(warm_files["gen.goose"]["wasm_bytes"], 0)
+        self.assertGreater(warm_files["gen.goose"]["emitted_functions"], 0)
+        self.assertGreater(warm_files["main.goose"]["wasm_bytes"], 0)
+        self.assertGreater(len(d2["ir"]["top_wasm_functions"]), 0)
+        warm_gens = {g["name"]: g for g in d2["ir"]["generics"]["top_origins"]}
+        self.assertGreater(warm_gens["double_it"]["wasm_bytes"], 0)
+
+    def test_cache_dir_multi_round_consistency(self):
+        # Item 5: --cache-dir DIR --rounds N must keep timings consistent with summary.cache_hit
+        entry = self.write("rounds_cache/main.goose", "fn work(x: i64) -> i64 { return x * 3 + 1; }\nfn main() { print(work(7)); }\n")
+        cache_dir = self.root / "rounds_cache_dir"
+
+        # Cold --cache-dir + --rounds 2 -> cached pass is a miss, timing rounds are labeled uncached
+        c1, o1, e1 = run_profile("--cache-dir", cache_dir, "--rounds", "2", "--json", entry)
+        self.assertEqual(c1, 0, e1)
+        d1 = json.loads(o1)
+        self.assertEqual(d1["timings"]["rounds"], 2)
+        self.assertEqual(d1["timings"]["mode"], "uncached")
+        self.assertFalse(d1["summary"]["cache_hit"])
+        self.assertGreater(d1["timings"]["total"]["median_ns"], 0)
+        self.assertTrue(d1["cache"]["run"]["cache_complete"])
+        self.assertFalse(d1["cache"]["run"]["cache_hit"])
+
+        # Warm --cache-dir + --rounds 2 -> all rounds hit the warm cache consistently (0 ms)
+        c2, o2, e2 = run_profile("--cache-dir", cache_dir, "--rounds", "2", "--json", entry)
+        self.assertEqual(c2, 0, e2)
+        d2 = json.loads(o2)
+        self.assertEqual(d2["timings"]["rounds"], 2)
+        self.assertEqual(d2["timings"]["mode"], "cached")
+        self.assertTrue(d2["summary"]["cache_hit"])
+        self.assertEqual(d2["timings"]["total"]["median_ns"], 0)
+        self.assertTrue(d2["cache"]["run"]["cache_hit"])
+
+    def test_shared_cache_dir_ignores_unrelated_project_manifests(self):
+        # Item 6: shared --cache-dir must restrict invalidation attribution to the current entry's manifest
+        proj_a = self.write("shared/a/main.goose", "fn main() { print(1); }\n")
+        proj_b = self.write("shared/b/main.goose", "fn main() { print(2); }\n")
+        proj_c = self.write("shared/c/main.goose", "fn main() { print(3); }\n")
+        shared_cache = self.root / "shared_cache"
+
+        for p in (proj_a, proj_b):
+            c, _, e = run_profile("--cache-dir", shared_cache, "--json", p)
+            self.assertEqual(c, 0, e)
+
+        # Modify Project A on disk (unrelated to B and C)
+        proj_a.write_text("fn main() { print(100); }\n")
+
+        # 1. Warm build of Project B must hit and must NOT report Project A in mismatches
+        cb, ob, eb = run_profile("--cache-dir", shared_cache, "--explain-cache", "--json", proj_b)
+        self.assertEqual(cb, 0, eb)
+        db = json.loads(ob)
+        self.assertTrue(db["summary"]["cache_hit"])
+        self.assertEqual(db["cache"]["explanation"]["disk_mismatches_before"], [])
+
+        # 2. Cold build of Project C in the shared cache must say cold build, NOT manifest key changed or Project A
+        cc, oc, ec = run_profile("--cache-dir", shared_cache, "--explain-cache", "--json", proj_c)
+        self.assertEqual(cc, 0, ec)
+        dc = json.loads(oc)
+        self.assertFalse(dc["summary"]["cache_hit"])
+        self.assertFalse(dc["cache"]["explanation"]["manifest_key_changed"])
+        self.assertEqual(dc["cache"]["explanation"]["disk_mismatches_before"], [])
+        self.assertTrue(any("cold build" in r.lower() for r in dc["cache"]["explanation"]["reasons"]))
+        self.assertFalse(any(str(proj_a) in r for r in dc["cache"]["explanation"]["reasons"]))
+
+        # 3. Modify Project B and rebuild B -> blames ONLY B, never A
+        proj_b.write_text("fn main() { print(200); }\n")
+        cb2, ob2, eb2 = run_profile("--cache-dir", shared_cache, "--explain-cache", "--json", proj_b)
+        self.assertEqual(cb2, 0, eb2)
+        db2 = json.loads(ob2)
+        mm_paths = [m["path"] for m in db2["cache"]["explanation"]["disk_mismatches_before"]]
+        self.assertEqual(mm_paths, [str(proj_b)])
+
+    def test_overloaded_functions_alias_and_global_initializer_diffs(self):
+        # Items 7, 8, 9: overloads distinguished, N_ALIAS targets tracked, global initializers tracked separately
+        base_src = """\
+type Alias = i64;
+var g_val: i64 = 10;
+
+fn twice(x: i64) -> i64 { return x * 2; }
+fn twice(x: i32) -> i32 { return x * 2; }
+
+fn main() {
+    let a: Alias = g_val;
+    print(twice(a) + (twice(3 as i32) as i64));
+}
+"""
+        entry = self.write("struct_diff/main.goose", base_src)
+
+        # Item 7a: body-only edit on twice(i64) only
+        ov1 = self.write("struct_diff/ov1.goose", base_src.replace(
+            "fn twice(x: i64) -> i64 { return x * 2; }",
+            "fn twice(x: i64) -> i64 { return x * 2 + 1; }",
+        ))
+        c1, o1, e1 = run_profile("--compare-edit", f"{entry}={ov1}", "--json", entry)
+        self.assertEqual(c1, 0, e1)
+        d1 = json.loads(o1)["edit_comparison"]["ir_diff"]
+        self.assertEqual(d1["body_only_changed_functions"], ["main.goose::twice(i64)"])
+        self.assertEqual(d1["signature_changed_functions"], [])
+
+        # Item 7b: body-only edit on twice(i32) only
+        ov2 = self.write("struct_diff/ov2.goose", base_src.replace(
+            "fn twice(x: i32) -> i32 { return x * 2; }",
+            "fn twice(x: i32) -> i32 { return x * 2 + 1; }",
+        ))
+        c2, o2, e2 = run_profile("--compare-edit", f"{entry}={ov2}", "--json", entry)
+        self.assertEqual(c2, 0, e2)
+        d2 = json.loads(o2)["edit_comparison"]["ir_diff"]
+        self.assertEqual(d2["body_only_changed_functions"], ["main.goose::twice(i32)"])
+
+        # Item 8: N_ALIAS target change `type Alias = i64` -> `type Alias = i32`
+        alias_mod = self.write("struct_diff/alias_mod.goose", base_src.replace(
+            "type Alias = i64;", "type Alias = i32;"
+        ).replace("let a: Alias = g_val;", "let a: Alias = g_val as i32;"))
+        c3, o3, e3 = run_profile("--compare-edit", f"{entry}={alias_mod}", "--json", entry)
+        self.assertEqual(c3, 0, e3)
+        ec3 = json.loads(o3)["edit_comparison"]
+        self.assertIn("main.goose::Alias", ec3["ir_diff"]["changed_types"])
+        self.assertTrue(any("alias" in r.lower() for r in ec3["explanation"]["reasons"]))
+
+        # Item 9: Global initializer change `var g_val: i64 = 10;` -> `var g_val: i64 = 11;`
+        init_mod = self.write("struct_diff/init_mod.goose", base_src.replace(
+            "var g_val: i64 = 10;", "var g_val: i64 = 11;"
+        ))
+        c4, o4, e4 = run_profile("--compare-edit", f"{entry}={init_mod}", "--json", entry)
+        self.assertEqual(c4, 0, e4)
+        ec4 = json.loads(o4)["edit_comparison"]
+        self.assertEqual(ec4["ir_diff"]["changed_globals"], [])
+        self.assertEqual(ec4["ir_diff"]["changed_global_initializers"], ["main.goose::g_val"])
+        self.assertTrue(any("global initializer" in r.lower() for r in ec4["explanation"]["reasons"]))
+
+    def test_const_for_expansion_budget_exact_and_nested(self):
+        # Item 11: exclude replacement wrapper blocks (single and nested) to match goosew's budget
+        single = self.write("exp/single.goose", """\
+fn unrolled(x: i64) -> i64 {
+    var acc = x;
+    const for <v> in [1, 2, 3, 4] {
+        acc += v;
+    }
+    return acc;
+}
+fn main() { print(unrolled(0)); }
+""")
+        # Exact limit 16 passes, limit 15 fails in goosew
+        c_ok, o_ok, e_ok = run_profile("--expansion-node-limit", "16", "--json", single)
+        self.assertEqual(c_ok, 0, e_ok)
+        d_ok = json.loads(o_ok)
+        self.assertEqual(d_ok["ir"]["const_expansion"]["expanded_const_for_nodes"], 16)
+        self.assertAlmostEqual(d_ok["ir"]["const_expansion"]["expansion_pressure_pct"], 100.0, places=2)
+
+        c_fail, _, _ = run_profile("--expansion-node-limit", "15", "--json", single)
+        self.assertEqual(c_fail, 2)
+
+        # Nested const for: both outer and inner wrapper blocks are excluded from generated node count
+        nested = self.write("exp/nested.goose", """\
+fn nested_cf(x: i64) -> i64 {
+    var acc = x;
+    const for <a> in [1, 2] {
+        const for <b> in [10, 20] {
+            acc += a + b;
+        }
+    }
+    return acc;
+}
+fn main() { print(nested_cf(0)); }
+""")
+        cn, on, en = run_profile("--json", nested)
+        self.assertEqual(cn, 0, en)
+        dn = json.loads(on)
+        # 2 outer iter blocks (2) + 4 inner iter blocks * 6 nodes (24) = 26 (excludes 3 wrapper blocks)
+        self.assertEqual(dn["ir"]["const_expansion"]["expanded_const_for_nodes"], 26)
+        self.assertEqual(dn["ir"]["const_expansion"]["expanded_const_for_sites"], 1)
+
+    def test_corrupted_cache_blob_detected_and_explained(self):
+        # Item 12: truncated or SHA-256-mismatched cached b_*.bin blob must be flagged in explanation
+        entry = self.write("blob_corrupt/main.goose", "fn main() { print(42); }\n")
+        cache_dir = self.root / "blob_corrupt_cache"
+
+        c1, _, e1 = run_profile("--cache-dir", cache_dir, "--json", entry)
+        self.assertEqual(c1, 0, e1)
+        blobs = list(cache_dir.glob("b_*.bin"))
+        self.assertEqual(len(blobs), 1)
+        orig_blob = blobs[0].read_bytes()
+
+        # Case A: same length, flipped byte (SHA-256 mismatch)
+        flipped = bytearray(orig_blob)
+        flipped[-1] ^= 0xFF
+        blobs[0].write_bytes(bytes(flipped))
+        c2, o2, e2 = run_profile("--cache-dir", cache_dir, "--explain-cache", "--json", entry)
+        self.assertEqual(c2, 0, e2)
+        d2 = json.loads(o2)
+        self.assertFalse(d2["summary"]["cache_hit"])
+        mm2 = d2["cache"]["explanation"]["disk_mismatches_before"]
+        self.assertTrue(any(m["kind"] == "corrupt_blob" and "sha-256" in m["detail"].lower() for m in mm2))
+        self.assertTrue(any("blob corrupted" in r.lower() for r in d2["cache"]["explanation"]["reasons"]))
+
+        # Case B: truncated blob (length mismatch)
+        blobs[0].write_bytes(orig_blob[:10])
+        c3, o3, e3 = run_profile("--cache-dir", cache_dir, "--explain-cache", "--json", entry)
+        self.assertEqual(c3, 0, e3)
+        d3 = json.loads(o3)
+        self.assertFalse(d3["summary"]["cache_hit"])
+        mm3 = d3["cache"]["explanation"]["disk_mismatches_before"]
+        self.assertTrue(any(m["kind"] == "corrupt_blob" and "length mismatch" in m["detail"].lower() for m in mm3))
+
+    def test_embedded_binary_dependency_exact_byte_size(self):
+        # Item 13: raw binary embed_file with non-UTF-8 bytes must report exact on-disk byte length
+        raw_bytes = b"\x80\xff\x00\xfe\x81\x82\x01\x02\x03\xfe\xff"
+        self.assertEqual(len(raw_bytes), 11)
+        self.write_bytes("bin_dep/raw.bin", raw_bytes)
+        entry = self.write("bin_dep/main.goose", """\
+const RAW: const u8[:] = embed_file("raw.bin");
+fn main() { print(RAW.len); }
+""")
+        code, out, err = run_profile("--json", entry)
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        emb_deps = [d for d in data["deps"] if d["kind"] == "embed_file"]
+        self.assertEqual(len(emb_deps), 1)
+        self.assertEqual(emb_deps[0]["bytes"], 11)
 
     def test_snapshot_before_json_and_goose(self):
         entry = self.write("snap/main.goose", """\

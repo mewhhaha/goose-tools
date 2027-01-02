@@ -425,8 +425,10 @@ Debug guests always use checked `-O0`.
 
 `bin/goose-tools compile-profile [--opt -O0|-O2] [--cache-dir DIR] [--explain-cache] [--check-warm] [--compare-edit FILE=MODIFIED_FILE | --snapshot-before FILE] [--top N] [--rounds N] [--json] ENTRY.goose`
 profiles `goosew` compile phases, AST/generic/lifetime complexity, and incremental cache behavior.
-It **only compiles** (`goosew --target wasm-direct`, `--check`, and `--dump-ir`) and **never executes**
-the target program, so it is safe on untrusted compilation inputs.
+It **does not execute** the compiled target program (it only invokes `goosew` in compilation, `--check`,
+and `--dump-ir` modes). However, `goosew` itself runs with the caller's filesystem and environment access,
+reads `embed_file` paths, and can fetch remote package imports, so run `compile-profile` only on trusted
+inputs or inside an isolated environment.
 
 - **Phase timings** (`--rounds N` for median/min/max): parse, typecheck, lifetime, optimize, and backend times
   in ms and % share, plus node, type, function, source-file, and Wasm module sizes.
