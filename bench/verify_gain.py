@@ -488,7 +488,7 @@ def _is_compiler_stdlib(path, stdlib_dirs):
     return False
 
 
-def _parse_wasm_deps_file(deps_file, entry_parent, stdlib_dirs):
+def _parse_wasm_deps_file(deps_file, entry_parent, stdlib_dirs, *, include_sources=True):
     if not deps_file.is_file():
         return []
     rows = json.loads(deps_file.read_text("utf-8"))
@@ -499,12 +499,16 @@ def _parse_wasm_deps_file(deps_file, entry_parent, stdlib_dirs):
         raw_path = item.get("path")
         if not raw_path:
             continue
-        if item.get("kind") == "build" and not item.get("exists"):
+        is_build = item.get("kind") == "build"
+        if is_build and not item.get("exists"):
             continue
         p = Path(raw_path)
         if not p.is_absolute():
             p = entry_parent / p
         p_norm = Path(os.path.normpath(str(p)))
+        is_source = is_build or p_norm.suffix in (".goose", ".build")
+        if not include_sources and is_source:
+            continue
         try:
             resolved = p.resolve(strict=True)
         except OSError:
@@ -512,13 +516,18 @@ def _parse_wasm_deps_file(deps_file, entry_parent, stdlib_dirs):
         if _is_compiler_stdlib(resolved, stdlib_dirs):
             continue
         if resolved.is_file():
-            if p_norm.is_symlink():
+            if not include_sources:
+                # Preserve the referenced asset path (not a pre-resolved target of a source import);
+                # _ensure_asset_and_symlink_targets validates every symlink hop against allow_source.
                 paths.append(p_norm)
-            paths.append(resolved)
+            else:
+                if p_norm.is_symlink():
+                    paths.append(p_norm)
+                paths.append(resolved)
     return list(dict.fromkeys(paths))
 
 
-def _probe_check_deps(entry, tmp_dir, *, goosew=None):
+def _probe_check_deps(entry, tmp_dir, *, goosew=None, include_sources=True):
     """Best-effort dependency discovery via `goosew --check --wasm-deps`."""
     try:
         compiler = Path(goosew).resolve() if goosew is not None else _resolve_default_goosew()
@@ -535,7 +544,9 @@ def _probe_check_deps(entry, tmp_dir, *, goosew=None):
     deps_file = tmp_dir / "probe-check-deps.json"
     try:
         _run_cmd([str(compiler), entry, "--check", "--wasm-deps", deps_file], entry.parent)
-        return _parse_wasm_deps_file(deps_file, entry.parent, stdlib_dirs), stdlib_dir
+        return _parse_wasm_deps_file(
+            deps_file, entry.parent, stdlib_dirs, include_sources=include_sources,
+        ), stdlib_dir
     except (OSError, ValueError, json.JSONDecodeError):
         return [], stdlib_dir
     finally:
@@ -726,7 +737,7 @@ _GOOSE_TOKEN = re.compile(
     r"|//[^\n]*"
     r"|/\*[\s\S]*?\*/"
     r"|[A-Za-z_][A-Za-z0-9_]*"
-    r"|[()=:,;.]"
+    r"|[(){}\[\]=:,;.]"
 )
 
 
@@ -788,15 +799,15 @@ def _reachable_goose_files(tree_root, rel_entry):
     """Return rel_entry and all transitively imported local .goose files inside tree_root."""
     root = Path(tree_root).resolve()
     entry_rel = Path(rel_entry)
-    entry_dir = entry_rel.parent
     entry_path = root / entry_rel
     if not entry_path.is_file():
         return []
     visited = []
     seen = set()
-    queue = [entry_rel]
+    # Each queue item tracks (file_rel, package_root_rel).
+    queue = [(entry_rel, entry_rel.parent)]
     while queue:
-        cur = queue.pop(0)
+        cur, pkg_root = queue.pop(0)
         key = cur.as_posix()
         if key in seen:
             continue
@@ -812,30 +823,58 @@ def _reachable_goose_files(tree_root, rel_entry):
         i = 0
         n = len(tokens)
         while i < n:
-            if tokens[i] == "import" and i + 1 < n and re.match(r"^[A-Za-z_]", tokens[i + 1]):
-                parts = [tokens[i + 1]]
-                j = i + 2
+            if tokens[i] == "import" and i + 1 < n:
+                j = i + 1
+                dots = 0
+                while j < n and tokens[j] == ".":
+                    dots += 1
+                    j += 1
+                if j >= n or not re.match(r"^[A-Za-z_]", tokens[j]):
+                    i += 1
+                    continue
+                parts = [tokens[j]]
+                j += 1
                 while j + 1 < n and tokens[j] == "." and re.match(r"^[A-Za-z_]", tokens[j + 1]):
                     parts.append(tokens[j + 1])
                     j += 2
-                # Skip remote `import foo from "host/repo@ref";`
+                # Scan until `;` for an optional `from "<source>"` clause.
                 k = j
-                is_remote = False
+                from_source = None
                 while k < n and tokens[k] != ";":
-                    if tokens[k] == "from":
-                        is_remote = True
-                        break
+                    if tokens[k] == "from" and k + 1 < n and tokens[k + 1].startswith('"'):
+                        from_source = _unquote_goose_string(tokens[k + 1])
+                        k += 1
                     k += 1
-                if not is_remote:
-                    mod_rel = Path(*parts).with_suffix(".goose")
-                    for base_dir in (entry_dir, cur.parent):
-                        cand = base_dir / mod_rel
-                        cand_norm = Path(os.path.normpath(str(root / cand)))
-                        if _is_within_lexical(cand_norm, root) and cand_norm.is_file():
-                            rel_cand = cand_norm.relative_to(root)
-                            if rel_cand.as_posix() not in seen:
-                                queue.append(rel_cand)
-                            break
+                mod_rel = Path(*parts).with_suffix(".goose")
+                if from_source is not None:
+                    # Distinguish local directory packages (`from "./dept"`, `from "../pkg"`)
+                    # from remote references (`from "host/repo@ref"`).
+                    if "@" not in from_source and "://" not in from_source and not os.path.isabs(from_source):
+                        pkg_dir = Path(os.path.normpath(str(root / cur.parent / from_source)))
+                        if _is_within_lexical(pkg_dir, root) and pkg_dir.is_dir():
+                            cand_norm = Path(os.path.normpath(str(pkg_dir / mod_rel)))
+                            if _is_within_lexical(cand_norm, root) and cand_norm.is_file():
+                                rel_cand = cand_norm.relative_to(root)
+                                if rel_cand.as_posix() not in seen:
+                                    queue.append((rel_cand, pkg_dir.relative_to(root)))
+                elif dots > 0:
+                    # Leading-dot relative import (`import .helper;`, `import ..shared;`) resolves
+                    # relative to the importing file's directory (and ancestors for extra dots).
+                    base = cur.parent
+                    for _ in range(dots - 1):
+                        base = base.parent
+                    cand_norm = Path(os.path.normpath(str(root / base / mod_rel)))
+                    if _is_within_lexical(cand_norm, root) and cand_norm.is_file():
+                        rel_cand = cand_norm.relative_to(root)
+                        if rel_cand.as_posix() not in seen:
+                            queue.append((rel_cand, pkg_root))
+                else:
+                    # Ordinary module imports resolve against the current package root.
+                    cand_norm = Path(os.path.normpath(str(root / pkg_root / mod_rel)))
+                    if _is_within_lexical(cand_norm, root) and cand_norm.is_file():
+                        rel_cand = cand_norm.relative_to(root)
+                        if rel_cand.as_posix() not in seen:
+                            queue.append((rel_cand, pkg_root))
                 i = k
             i += 1
     return visited
@@ -865,7 +904,7 @@ def _scan_embedded_assets(tree_root, rel_entry):
     """Find embed_file/embed_shader string paths in rel_entry and its reachable imports."""
     root = Path(tree_root).resolve()
     global_consts = {}
-    file_consts = {}
+    file_module_consts = {}
     calls = []
 
     for rel in _reachable_goose_files(root, rel_entry):
@@ -874,34 +913,59 @@ def _scan_embedded_assets(tree_root, rel_entry):
             tokens = _tokenize_goose(path.read_text("utf-8", errors="replace"))
         except OSError:
             continue
-        local_consts = {}
-        file_consts[rel] = local_consts
+        scopes = [{}]  # scopes[0] is module-level; inner blocks push/pop lexical scopes.
+        file_module_consts[rel] = scopes[0]
+        paren_depth = 0
         i = 0
         n = len(tokens)
         while i < n:
             tok = tokens[i]
-            if tok == "const" and i + 2 < n and re.match(r"^[A-Za-z_]", tokens[i + 1]):
+            if tok == "{":
+                scopes.append({})
+                i += 1
+                continue
+            if tok == "}":
+                if len(scopes) > 1:
+                    scopes.pop()
+                i += 1
+                continue
+            if tok == "(":
+                paren_depth += 1
+                i += 1
+                continue
+            if tok == ")":
+                paren_depth = max(0, paren_depth - 1)
+                i += 1
+                continue
+            # Match `const NAME ... = <expr>;` only outside parenthesized lists
+            # and only when NAME is followed by `:` or `=` (never matching `const u8[:]`).
+            if (tok == "const" and paren_depth == 0 and i + 2 < n
+                    and re.match(r"^[A-Za-z_]", tokens[i + 1])
+                    and tokens[i + 2] in (":", "=")):
                 name = tokens[i + 1]
                 j = i + 2
-                while j < n and tokens[j] not in ("=", ";"):
+                while j < n and tokens[j] not in ("=", ";", "{", "}", ")"):
                     j += 1
                 if j + 1 < n and tokens[j] == "=":
                     k = j + 1
-                    while k < n and tokens[k] != ";":
+                    while k < n and tokens[k] not in (";", "{", "}"):
                         k += 1
-                    inner = _unwrap_goose_expr_tokens(tokens[j + 1:k])
-                    if len(inner) == 1:
-                        if inner[0].startswith('"'):
-                            binding = ("str", _unquote_goose_string(inner[0]))
-                            local_consts[name] = binding
-                            global_consts.setdefault(name, binding)
-                        elif re.match(r"^[A-Za-z_]", inner[0]):
-                            binding = ("ref", inner[0])
-                            local_consts[name] = binding
-                            global_consts.setdefault(name, binding)
-                    # Do not jump to `k`: the RHS itself may contain embed_file(...).
-                    i = j
-            elif tok in ("embed_file", "embed_shader") and i + 2 < n and tokens[i + 1] == "(":
+                    if k < n and tokens[k] == ";":
+                        inner = _unwrap_goose_expr_tokens(tokens[j + 1:k])
+                        if len(inner) == 1:
+                            binding = None
+                            if inner[0].startswith('"'):
+                                binding = ("str", _unquote_goose_string(inner[0]))
+                            elif re.match(r"^[A-Za-z_]", inner[0]):
+                                binding = ("ref", inner[0])
+                            if binding is not None:
+                                scopes[-1][name] = binding
+                                if len(scopes) == 1:
+                                    global_consts.setdefault(name, binding)
+                # Never skip past `=` or `{`; continue scanning so RHS embed_file(...) is visited.
+                i += 1
+                continue
+            if tok in ("embed_file", "embed_shader") and i + 2 < n and tokens[i + 1] == "(":
                 depth = 1
                 k = i + 2
                 while k < n and depth > 0:
@@ -911,25 +975,30 @@ def _scan_embedded_assets(tree_root, rel_entry):
                         depth -= 1
                         if depth == 0:
                             break
-                    elif tokens[k] == ";" and depth > 0:
+                    elif tokens[k] in (";", "{", "}") and depth > 0:
                         break
                     k += 1
                 if depth == 0:
                     inner = _unwrap_goose_expr_tokens(tokens[i + 2:k])
                     if len(inner) == 1:
+                        inner_locals = {}
+                        for scope in scopes[1:]:
+                            inner_locals.update(scope)
                         if inner[0].startswith('"'):
-                            calls.append((rel, "str", _unquote_goose_string(inner[0])))
+                            calls.append((rel, "str", _unquote_goose_string(inner[0]), inner_locals))
                         elif re.match(r"^[A-Za-z_]", inner[0]):
-                            calls.append((rel, "ref", inner[0]))
-                    i = k
+                            calls.append((rel, "ref", inner[0], inner_locals))
+                    i = k + 1
+                    continue
             i += 1
 
     results = []
-    for rel, kind, payload in calls:
+    for rel, kind, payload, inner_locals in calls:
         if kind == "str":
             resolved_lit = payload
         else:
-            resolved_lit = _resolve_const_string(payload, file_consts.get(rel, {}), global_consts)
+            visible = {**file_module_consts.get(rel, {}), **inner_locals}
+            resolved_lit = _resolve_const_string(payload, visible, global_consts)
         if resolved_lit:
             results.append((rel, resolved_lit))
     return results
@@ -1136,14 +1205,13 @@ def _parse_patch_paths(patch_bytes):
                 if old_p != new_p:
                     deleted_raw.append(old_p)
             elif section["git_pair"] is not None:
+                # Preserve the original diff --git pair for strip-level detection
+                # (e.g., `diff --git a/seed.bin a/seed.bin` with `--no-prefix` is -p0,
+                # whereas replacing one side with /dev/null would misclassify it as -p1).
                 old_p, new_p = section["git_pair"]
+                pairs.append((old_p, new_p))
                 if section["deleted"]:
-                    pairs.append((old_p, "/dev/null"))
                     deleted_raw.append(old_p)
-                elif section["created"]:
-                    pairs.append(("/dev/null", new_p))
-                else:
-                    pairs.append((old_p, new_p))
         section = None
 
     for line in text.splitlines():
@@ -1296,38 +1364,40 @@ def _validate_git_ref(git_root, ref, label):
     return commit
 
 
+def _match_outer_symlink_to_root(norm_abs, git_resolved):
+    """Map norm_abs relative to git_resolved by resolving only outer parent symlinks, never entry itself."""
+    if _is_within_lexical(norm_abs, git_resolved):
+        return norm_abs.relative_to(git_resolved)
+    cur = norm_abs.parent
+    suffix = [norm_abs.name]
+    while True:
+        try:
+            if cur.exists() and cur.resolve() == git_resolved:
+                rel = Path(*reversed(suffix))
+                if ".." in rel.parts or rel.is_absolute():
+                    break
+                return rel
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        suffix.append(cur.name)
+        cur = cur.parent
+    return None
+
+
 def _lexical_rel_to_git_root(entry, git_root, fallback_base=None):
     """Resolve entry relative to git_root without dereferencing checkout symlinks inside git_root."""
     git_resolved = Path(git_root).resolve()
-    if entry.is_absolute():
-        norm_abs = Path(os.path.normpath(str(entry)))
-        if _is_within_lexical(norm_abs, git_resolved):
-            return norm_abs.relative_to(git_resolved)
-        # Allow symlinked outer parent directories leading to git_root (never resolving entry itself).
-        cur = norm_abs.parent
-        suffix = [norm_abs.name]
-        while True:
-            try:
-                if cur.exists() and cur.resolve() == git_resolved:
-                    rel = Path(*reversed(suffix))
-                    if ".." in rel.parts or rel.is_absolute():
-                        break
-                    return rel
-            except OSError:
-                pass
-            if cur.parent == cur:
-                break
-            suffix.append(cur.name)
-            cur = cur.parent
-        raise ValueError(f"benchmark {entry} is outside git repository {git_resolved}")
-
-    cwd_candidate = Path(os.path.normpath(str(Path.cwd().resolve() / entry)))
-    if _is_within_lexical(cwd_candidate, git_resolved):
-        return cwd_candidate.relative_to(git_resolved)
-    if fallback_base is not None:
-        base_candidate = Path(os.path.normpath(str(fallback_base / entry)))
-        if _is_within_lexical(base_candidate, git_resolved):
-            return base_candidate.relative_to(git_resolved)
+    candidates = [Path(os.path.abspath(str(entry)))]
+    if not entry.is_absolute():
+        candidates.append(Path(os.path.normpath(str(Path.cwd().resolve() / entry))))
+        if fallback_base is not None:
+            candidates.append(Path(os.path.normpath(str(fallback_base / entry))))
+    for cand in candidates:
+        matched = _match_outer_symlink_to_root(cand, git_resolved)
+        if matched is not None:
+            return matched
     raise ValueError(f"benchmark {entry} is outside git repository {git_resolved}")
 
 
@@ -1344,8 +1414,7 @@ def _resolve_git_entry_path(entry, project_dir):
             raise ValueError(f"not inside a git repository: {proj}")
         return git_root, _lexical_rel_to_git_root(entry, git_root, fallback_base=proj)
 
-    raw_abs = entry if entry.is_absolute() else (Path.cwd().resolve() / entry)
-    norm_abs = Path(os.path.normpath(str(raw_abs)))
+    norm_abs = Path(os.path.abspath(str(entry)))
     # Start strictly from entry's parent directory so a symlink at entry itself
     # cannot hijack repo discovery or redirect the archived path.
     probe_dir = norm_abs.parent
@@ -1872,10 +1941,11 @@ def check_compare_git(entry, base_ref, rounds, inputs=(), *, head_ref=None,
             if not (tree_b / rel_entry).exists() and not (tree_b / rel_entry).is_symlink():
                 _copy_relative_entry(git_root, rel_entry, tree_b)
             # Supplement only non-source embedded assets referenced by the working tree
-            # (combining reachable static scan + compiler --check --wasm-deps), never .goose/.build.
-            wt_deps, _ = _probe_check_deps(entry_resolved, tmp_path)
+            # (combining reachable static scan + compiler --check --wasm-deps with sources excluded),
+            # never .goose/.build sources or resolved targets of .goose imports.
+            wt_assets, _ = _probe_check_deps(entry_resolved, tmp_path, include_sources=False)
             _stage_referenced_assets(
-                git_root, tree_b, rel_entry, allow_source=False, extra_asset_paths=wt_deps,
+                git_root, tree_b, rel_entry, allow_source=False, extra_asset_paths=wt_assets,
             )
             head_label = "working-tree"
 
