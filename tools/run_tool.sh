@@ -12,7 +12,11 @@ esac
 
 caller=$PWD
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-script="$root/tools/${sub}.py"
+if [[ "$sub" == inspect ]]; then
+    script="$root/tools/inspect_tool.py"
+else
+    script="$root/tools/bloat.py"
+fi
 
 if [[ $# -eq 0 ]]; then
     exec python3 -B "$script"
