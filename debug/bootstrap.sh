@@ -2,7 +2,7 @@
 # Called by ./build.sh --debug with its private stage and verified bootstrap.
 set -euo pipefail
 stage=$1
-compiler=0cd71aee8025237138e2d7040246c621988a4bd5
+compiler=140c11c35178e3992ff82e22bc7ffcc1d4cfff22
 runtime=571fafc56d1f989544cdb5d97ee055a5479cf814
 
 checkout() {
