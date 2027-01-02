@@ -7,8 +7,12 @@ const USAGE: const u8[:] = """
     usage: goose-tools fmt [--check | --diff | --verify] [path...]
            goose-tools lint [[--json | --sarif] [--no-fixes] | --diff] [--advice] [--explain-skipped] [--performance-only] [--stdlib dir] entry.goose
            goose-tools lint [--json] (--list-rules | --explain RULE)
-           goose-tools verify-gain [--json | --diff] [--rounds N] [--input FILE]... TRUSTED.goose
+           goose-tools verify-gain [options] TRUSTED.goose
+           goose-tools verify-gain --compare-file BEFORE.goose AFTER.goose [options]
+           goose-tools inspect [--ir] [--wasm] [--asm] [--fn NAME] [--opt -O0|-O2] [--diff-opt | --diff OTHER.goose] [--goosew-flag FLAG]... [--json] entry.goose
+           goose-tools bloat [--opt -O0|-O2] [--top N] [--group-by fn|file|origin|section] [--wasm-only] [--goosew-flag FLAG]... [--json] entry.goose
            goose-tools regions [--input FILE]... [--args "..."] [--opt -O0|-O2] [--headroom PCT] [--compare-modes] [--write-profile FILE] [--json] TRUSTED.goose
+           goose-tools compile-profile [--opt -O0|-O2] [--cache-dir DIR] [--explain-cache] [--check-warm] [--compare-edit FILE=MODIFIED_FILE | --snapshot-before FILE] [--top N] [--rounds N] [--json] ENTRY.goose
            goose-tools lsp [--stdlib dir]
            goose-tools debug MODULE.wasm --input N [commands...]
            goose-tools --version

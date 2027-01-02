@@ -119,7 +119,7 @@ class Performance(unittest.TestCase):
                         if "fix" in row:
                             edited.add(rule)
                             forms += 1
-        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 90, 30, sum(EDITS.values())))
+        self.assertEqual((len(warnings), len(advice), len(edited), forms), (30, 104, 30, sum(EDITS.values())))
         rc, text, err = lint("--list-rules", "--json")
         self.assertEqual((rc, err), (0, ""))
         catalogue = [r for r in json.loads(text) if r["category"] == "performance"]
@@ -129,7 +129,7 @@ class Performance(unittest.TestCase):
         self.assertFalse(warnings & advice)
         self.assertEqual(warnings, edited)
         guide = (ROOT / "PERFORMANCE.md").read_text()
-        documented = re.findall(r"^\| `([a-z-]+)` \|", guide, re.MULTILINE)
+        documented = re.findall(r"^\| `([a-z0-9-]+)` \|", guide, re.MULTILINE)
         self.assertCountEqual(documented, warnings | advice)
         # Compare actual dictionary keys, including duplicates, without importing
         # the differential runner or depending on any build tool being on PATH.
@@ -1945,6 +1945,144 @@ class Performance(unittest.TestCase):
                        [("truncate-loop", "pop")] * 2 +
                        [("bounded-truncate", "while b.data.len > 1 {\n        b.data.pop();\n    }",
                          "if b.data.len > 1 {\n        b.data.resize(1);\n    }")])
+
+    def test_new_advice_categories(self):
+        cases = [
+            ("bounds_checkfree",
+             ["unproven-loop-index"] * 4 + ["checkfree-blocker"] * 6),
+            ("layout_copies",
+             ["struct-padding-hole", "struct-padding-hole",
+              "variable-layout-field", "variable-layout-field",
+              "large-value-param"]),
+            ("scratch_stdlib",
+             ["loop-scratch-buffer", "loop-regex-compile", "loop-json-parse",
+              "loop-csv-parse", "loop-pool-churn", "loop-pool-churn"]),
+            ("control_cost",
+             ["coro-yield-live-frame", "coro-yield-live-frame",
+              "loop-invariant-div", "loop-invariant-div", "loop-invariant-div",
+              "signed-pow2-div", "loop-defer-unwind"]),
+        ]
+        for stem, expected in cases:
+            with self.subTest(fixture=stem):
+                path = COSTS.with_name(stem + ".goose")
+                self.assertEqual(self.rows(path, 0), [])
+                rows = self.rows(path, 0, "--advice")
+                self.assertEqual([r["rule"] for r in rows], expected)
+                self.assertTrue(all(r["severity"] == "advice" and "fix" not in r for r in rows))
+                controls = COSTS.with_name(stem + "_controls.goose")
+                self.assertEqual(self.rows(controls, 0, "--advice"), [])
+        # Direct checkfree fn with an unproven index (even after an unrelated length check).
+        self.entry.write_text(
+            "checkfree fn bad(a: const i64[:], i: i64) -> i64 {\n"
+            "    if a.len == 0 { return 0; }\n"
+            "    return a[i];\n"
+            "}\n"
+            "fn main() { let a: i64[2] = [1, 2]; print(bad(a, 0)); }\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "checkfree-blocker")
+        self.assertEqual(row["severity"], "advice")
+        self.assertNotIn("fix", row)
+        # Guard invalidated inside else branch when index is mutated.
+        self.entry.write_text(
+            "checkfree fn bad_else(a: const i64[:], i: i64) -> i64 {\n"
+            "    var idx = i;\n"
+            "    if idx < 0 || idx >= a.len { return 0; } else {\n"
+            "        idx += 1;\n"
+            "        return a[idx];\n"
+            "    }\n"
+            "}\n"
+            "fn main() { let a: i64[2] = [1, 2]; print(bad_else(a, 0)); }\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "checkfree-blocker")
+        # Guard on order[i] invalidated when order is mutated before the indexed read.
+        self.entry.write_text(
+            "fn bad_mut_order(data: const i64[:], order: i64[:]) -> i64 {\n"
+            "    var total = 0;\n"
+            "    for i in order.len {\n"
+            "        if order[i] >= 0 && order[i] < data.len {\n"
+            "            order[i] = 99;\n"
+            "            total += data[order[i]];\n"
+            "        }\n"
+            "    }\n"
+            "    return total;\n"
+            "}\n"
+            "fn main() {\n"
+            "    let data: i64[2] = [1, 2];\n"
+            "    var order: i64[2] = [0, 1];\n"
+            "    print(bad_mut_order(data, order));\n"
+            "}\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "unproven-loop-index")
+        # Global coroutine frame resumed from main must trigger coro-yield-live-frame,
+        # while one only resumed behind `if false` must stay suppressed.
+        self.entry.write_text(
+            "coro fn live_global(n: i64) yield i64 {\n"
+            "    var big: u8[128] = [0; 128];\n"
+            "    big[0] = n as! u8;\n"
+            "    yield 1;\n"
+            "    yield big[0];\n"
+            "}\n"
+            "coro fn dead_global(n: i64) yield i64 {\n"
+            "    var big: u8[128] = [0; 128];\n"
+            "    big[0] = n as! u8;\n"
+            "    yield 1;\n"
+            "    yield big[0];\n"
+            "}\n"
+            "var g_live = live_global { n: 5, .. };\n"
+            "var g_dead = dead_global { n: 6, .. };\n"
+            "fn main() {\n"
+            "    let a, _ = g_live.resume();\n"
+            "    let b, _ = g_live.resume();\n"
+            "    if false { let c, _ = g_dead.resume(); print(c); }\n"
+            "    print(a + b);\n"
+            "}\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "coro-yield-live-frame")
+        # Unreachable exit before free_slice must not suppress loop-pool-churn.
+        self.entry.write_text(
+            "import slice_pool;\n"
+            "fn run(n: i64) -> i64 {\n"
+            "    var sp = slice_pool<u8> {};\n"
+            "    var total = 0;\n"
+            "    for i in n {\n"
+            "        let buf = alloc_slice(sp, 16);\n"
+            "        buf[0] = i as! u8;\n"
+            "        if false { continue; }\n"
+            "        total += buf[0];\n"
+            "        free_slice(sp, buf);\n"
+            "    }\n"
+            "    return total;\n"
+            "}\n"
+            "fn main() { print(run(4)); }\n"
+        )
+        row, = self.rows(self.entry, 0, "--advice")
+        self.assertEqual(row["rule"], "loop-pool-churn")
+        # Modified stdlib module with the same filename must not inherit stdlib contracts.
+        stdlib_dir = self.entry.parent / "custom_stdlib"
+        stdlib_dir.mkdir(exist_ok=True)
+        regex_lib = ROOT / "build/stdlib/regex.goose"
+        for f in (ROOT / "build/stdlib").glob("*.goose"):
+            dst = stdlib_dir / f.name
+            if f.name == "regex.goose":
+                dst.write_bytes(b"// custom regex\n" + regex_lib.read_bytes())
+            else:
+                dst.write_bytes(f.read_bytes())
+        self.entry.write_text(
+            'import regex;\n'
+            'fn main() {\n'
+            '    var hits = 0;\n'
+            '    for i in 4 {\n'
+            '        let re = regex::compile("[0-9]+");\n'
+            '        if regex::matches(re, "a1") { hits += i; }\n'
+            '    }\n'
+            '    print(hits);\n'
+            '}\n'
+        )
+        self.assertEqual(self.rows(self.entry, 0, "--advice", "--stdlib", stdlib_dir), [])
 
     def test_type_and_lifetime_gate(self):
         for src in ["fn bad() { print(unknown); }", "fn bad() -> i64& { var x = 1; return x; }"]:
