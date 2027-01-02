@@ -740,6 +740,9 @@ fn emit_syntax_spans(raw: const u8[:], out: u8[>..]&) {
                     src[l.toks[d.name].start..l.toks[d.header].end]
                 } else { "" };
                 put_string(out, imp_name);
+                if d.name > first && l.toks[d.name - 1].kind == syn::T_DOT {
+                    out.append(",\"relative\":true");
+                }
                 format(
                     out,
                     ",\"start\":",

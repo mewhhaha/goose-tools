@@ -201,6 +201,16 @@ class SyntaxSpans(unittest.TestCase):
         )
         self.assertIn("variants", lists_by_kind)
 
+        # Verify relative import flag on `import .helper;`
+        rel_src = b"import .helper;\nimport std;\nfn main() {}\n"
+        rcode, rout, rerr = run_tool("syntax-spans", "-", stdin=rel_src)
+        self.assertEqual((rcode, rerr), (0, ""))
+        rdata = json.loads(rout)
+        self.assertTrue(rdata["ok"])
+        self.assertTrue(rdata["decls"][0].get("relative"))
+        self.assertEqual(rdata["decls"][0]["name"], "helper")
+        self.assertFalse(rdata["decls"][1].get("relative", False))
+
         # Verify standalone block was classified as `block`.
         block_kinds = [b["kind"] for b in data["blocks"]]
         self.assertIn("block", block_kinds)
@@ -1174,6 +1184,267 @@ grep -q "let keep_me = 1;" "$f" || exit 1
                 self.assertEqual((code, err), (0, ""))
                 self.assertIn("missing_symbol", out)
                 self.assertNotIn("dead", out)
+
+    def test_staged_sibling_files_isolated_from_oracle_writes(self):
+        # Regression for P1 #1: staged dependencies are copied (never symlinked),
+        # so an oracle writing beside `{file}` can never mutate original files.
+        orig_wasm = self.write("iso/main.wasm", "ORIGINAL-WASM")
+        orig_foo = self.write("iso/foo.goose", "fn foo_v() -> i64 {\n    return 5;\n}\n")
+        orig_sub = self.write("iso/sub/note.txt", "ORIGINAL-NOTE")
+        entry = self.write(
+            "iso/main.goose",
+            "import foo;\n"
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let keep_iso = foo_v();\n"
+            "    print(keep_iso);\n"
+            "}\n",
+        )
+        oracle = self.write(
+            "clobber_oracle.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+# Ensure staged dependency exists as a real file (NOT a symlink).
+[ -f "$d/foo.goose" ] && [ ! -L "$d/foo.goose" ] || exit 1
+echo "CLOBBERED-WASM" > "$d/main.wasm"
+echo "CLOBBERED-FOO" > "$d/foo.goose"
+grep -q "keep_iso" "$f"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool("reduce", "--cmd", f"{oracle} {{file}}", entry)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("keep_iso", out)
+        self.assertNotIn("dead", out)
+        # Original files MUST remain 100% untouched!
+        self.assertEqual(orig_wasm.read_text(encoding="utf-8"), "ORIGINAL-WASM")
+        self.assertEqual(orig_foo.read_text(encoding="utf-8"), "fn foo_v() -> i64 {\n    return 5;\n}\n")
+        self.assertEqual(orig_sub.read_text(encoding="utf-8"), "ORIGINAL-NOTE")
+
+    def test_stdlib_excluded_from_staging_root_selection(self):
+        # Regression for P1 #2: goosew's bin/stdlib is excluded from staging root
+        # selection so `import std;` never forces stage_root to `/` or copies std.goose.
+        self.write("stdtest/shared/msg.txt", "shared-ok")
+        entry = self.write(
+            "stdtest/app/entry.goose",
+            "import std;\n"
+            "fn dead() -> i64 { return 1; }\n"
+            "fn main() {\n"
+            '    let bad: bool = embed_file("../shared/msg.txt").len;\n'
+            "    print(bad);\n"
+            "}\n",
+        )
+        check_oracle = self.write(
+            "check_no_stdlib_staged.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+# std.goose must NOT have been copied into the staging directory, and
+# ../shared/msg.txt MUST exist relative to the staged entry directory!
+[ ! -e "$d/std.goose" ] || exit 1
+[ -f "$d/../shared/msg.txt" ] || exit 1
+out=$("$GOOSEW" --check "$f" 2>&1)
+[ "$?" -ne 0 ] || exit 1
+printf "%s" "$out" | grep -q "cannot open embedded file" && exit 1
+printf "%s" "$out" | grep -q "got .i64., expected .bool."
+""",
+            executable=True,
+        )
+        code, out, err = run_tool(
+            "reduce", "--cmd", f"{check_oracle} {{file}} # $GOOSEW", entry
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("embed_file", out)
+        self.assertNotIn("dead", out)
+
+    def test_preserves_symlinked_dependency_logical_paths(self):
+        # Regression for P2 #3: symlinked imports (`lib.goose -> actual.goose`) and
+        # symlinked embed_file targets (`alias.txt -> real_data.txt`) are copied at
+        # their logical paths rather than resolved target names.
+        real_mod = self.write(
+            "symproj/other/actual.goose",
+            "struct ActualType { v: i64 }\n"
+            "fn actual_fn() -> ActualType {\n"
+            "    return ActualType { v: 1 };\n"
+            "}\n",
+        )
+        real_data = self.write("symproj/other/real_data.txt", "real-bytes")
+        proj_dir = self.root / "symproj/app"
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "lib.goose").symlink_to(real_mod)
+        (proj_dir / "alias.txt").symlink_to(real_data)
+        entry = self.write(
+            "symproj/app/entry.goose",
+            "import lib;\n"
+            "fn dead() {}\n"
+            "fn main() {\n"
+            '    let d = embed_file("alias.txt");\n'
+            "    let a = actual_fn();\n"
+            "    let bad: bool = a;\n"
+            "    print(d.len, bad);\n"
+            "}\n",
+        )
+        oracle = self.write(
+            "check_sym_deps.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/lib.goose" ] && [ ! -L "$d/lib.goose" ] || exit 1
+[ -f "$d/alias.txt" ] && [ ! -L "$d/alias.txt" ] || exit 1
+out=$("$GOOSEW" --check "$f" 2>&1)
+[ "$?" -ne 0 ] || exit 1
+printf "%s" "$out" | grep -q "cannot open embedded file" && exit 1
+printf "%s" "$out" | grep -q "ActualType"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool(
+            "reduce", "--cmd", f"{oracle} {{file}} # $GOOSEW", entry
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("import lib;", out)
+        self.assertNotIn("dead", out)
+        self.assertEqual(real_data.read_text(encoding="utf-8"), "real-bytes")
+
+    def test_relative_imports_from_importing_module_and_build_dir_dep(self):
+        # Regression for P2 #4: `import .helper;` inside `sub/mod.goose` resolves
+        # against `sub/` (not entry dir), and explicit deps under `build/` are staged.
+        self.write("relproj/helper.goose", "fn wrong_root_helper() -> i64 { return 1; }\n")
+        self.write(
+            "relproj/sub/helper.goose",
+            "struct SubHelperType { n: i64 }\n"
+            "fn sub_helper() -> SubHelperType {\n"
+            "    return SubHelperType { n: 2 };\n"
+            "}\n",
+        )
+        self.write(
+            "relproj/sub/mod.goose",
+            "import .helper;\n"
+            "fn from_sub() -> SubHelperType {\n"
+            "    return sub_helper();\n"
+            "}\n",
+        )
+        self.write(
+            "relproj/build/gen.goose",
+            "fn gen_num() -> i64 {\n"
+            "    return 3;\n"
+            "}\n",
+        )
+        entry = self.write(
+            "relproj/entry.goose",
+            "import sub.mod;\n"
+            "import build.gen;\n"
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let g = gen_num();\n"
+            "    let bad: bool = from_sub();\n"
+            "    print(g, bad);\n"
+            "}\n",
+        )
+        # Run with `--cmd` WITHOUT setting GOOSEW during staging? Even with GOOSEW
+        # unset in staging, `_collect_local_deps_bfs` alone must find sub/helper.goose
+        # and build/gen.goose! Verify both files exist in the staging dir.
+        oracle = self.write(
+            "check_rel_build.sh",
+            """#!/bin/sh
+f="$1"
+d=$(dirname "$f")
+[ -f "$d/sub/helper.goose" ] && [ ! -L "$d/sub/helper.goose" ] || exit 1
+[ -f "$d/build/gen.goose" ] && [ ! -L "$d/build/gen.goose" ] || exit 1
+[ ! -e "$d/helper.goose" ] || exit 1
+grep -q "from_sub" "$f" && grep -q "gen_num" "$f"
+""",
+            executable=True,
+        )
+        code, out, err = run_tool("reduce", "--cmd", f"{oracle} {{file}}", entry)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("from_sub", out)
+        self.assertIn("gen_num", out)
+        self.assertNotIn("dead", out)
+
+        # Also verify with real goosew --crash --check-only!
+        code2, out2, err2 = run_tool(
+            "reduce", "--crash", "--check-only", "--match", "SubHelperType", entry
+        )
+        self.assertEqual((code2, err2), (0, ""))
+        self.assertIn("import sub.mod;", out2)
+        self.assertIn("from_sub", out2)
+        self.assertNotIn("dead", out2)
+
+    def test_reserves_candidate_companion_build_filename(self):
+        # Regression for P2 #5: if `candidate.build` exists in entry.parent while
+        # entry has spaces in its name, choose_candidate_name skips `candidate.goose`.
+        self.write("buildcoll/candidate.build", "main_thread_only = 1;\n")
+        entry = self.write(
+            "buildcoll/my bug.goose",
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    print(missing_sym);\n"
+            "}\n",
+        )
+        code, out, err = run_tool(
+            "reduce",
+            "--crash",
+            "--check-only",
+            "--match",
+            "unknown name",
+            entry,
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("missing_sym", out)
+        self.assertNotIn("dead", out)
+        self.assertEqual(
+            (self.root / "buildcoll/candidate.build").read_text(encoding="utf-8"),
+            "main_thread_only = 1;\n",
+        )
+
+    def test_nested_shell_quoting_in_file_placeholder_with_spaces(self):
+        # Regression for P2 #6: nested `$(dirname "{file}")` / backtick quoting
+        # works when TMPDIR contains spaces.
+        spaced_tmp = self.root / "nested tmp spaces"
+        spaced_tmp.mkdir()
+        entry = self.write(
+            "nested_q.goose",
+            "fn dead() {}\n"
+            "fn main() {\n"
+            "    let keep_nested = 1;\n"
+            "}\n",
+        )
+        env = dict(os.environ, TMPDIR=str(spaced_tmp))
+        for cmd in (
+            'test -d "$(dirname "{file}")" && grep -q keep_nested "{file}"',
+            'test -d "$(dirname {file})" && grep -q keep_nested {file}',
+            'test -d "$(dirname \'{file}\')" && grep -q keep_nested \'{file}\'',
+            'test -d "`dirname {file}`" && grep -q keep_nested {file}',
+        ):
+            with self.subTest(cmd=cmd):
+                code, out, err = run_tool("reduce", "--cmd", cmd, entry, env=env)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("keep_nested", out)
+                self.assertNotIn("dead", out)
+
+    def test_ignores_malformed_embed_file_with_nul_byte(self):
+        # Regression for P3 #7: malformed embed_file("x\x00y") must not crash
+        # dependency discovery with ValueError: embedded null byte.
+        p = self.root / "nul_embed.goose"
+        p.write_bytes(
+            b'// embed_file("x\x00y")\n'
+            b"fn dead() {}\n"
+            b"fn main() {\n"
+            b"    let keep_nul = 1;\n"
+            b"}\n"
+        )
+        code, out, err = run_tool(
+            "reduce",
+            "--cmd",
+            "grep -q keep_nul {file}",
+            "--no-format",
+            p,
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("keep_nul", out)
+        self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

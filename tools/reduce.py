@@ -31,7 +31,7 @@ DEFAULT_TOOL = ROOT / "bin/goose-tools"
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.goose$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:]*(?:<.*>)?$")
 EMBED_FILE_RE = re.compile(rb'\bembed_file\s*\(\s*"([^"\\\r\n]+)"\s*\)')
-SKIP_STAGE_NAMES = frozenset({".git", "build", "target", "node_modules", "__pycache__"})
+REL_IMPORT_RE = re.compile(rb"^import\s*\.")
 SINGLE_VALUE_OPTS = frozenset({
     "--cmd", "--match", "--stdlib", "--timeout", "--max-steps", "--output",
 })
@@ -113,56 +113,86 @@ class Oracle:
         raise NotImplementedError
 
 
-def expand_file_placeholder(shell_cmd: str, candidate: Path) -> str:
-    """Replace `{file}` in a POSIX shell command, preserving quoting for paths with spaces."""
-    path_str = str(candidate)
-    unquoted = shlex.quote(path_str)
-    dquoted = (
-        path_str.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("`", "\\`")
-    )
-    squoted = path_str.replace("'", "'\\''")
-
+def expand_file_placeholder(shell_cmd: str, _candidate: Path | None = None) -> str:
+    """Replace `{file}` using `$GOOSE_REDUCE_FILE`, tracking nested POSIX shell quoting."""
     out: list[str] = []
-    state: str | None = None  # None, "'", or '"'
+    stack: list[str] = ["normal"]
     i = 0
     n = len(shell_cmd)
     while i < n:
-        ch = shell_cmd[i]
+        top = stack[-1]
         if shell_cmd.startswith("{file}", i):
-            if state is None:
-                out.append(unquoted)
-            elif state == '"':
-                out.append(dquoted)
+            if top == "dquote":
+                out.append("${GOOSE_REDUCE_FILE}")
+            elif top == "squote":
+                out.append('\'"${GOOSE_REDUCE_FILE}"\'')
+            elif top == "bquote" and "dquote" in stack:
+                out.append('\\"${GOOSE_REDUCE_FILE}\\"')
             else:
-                out.append(squoted)
+                out.append('"${GOOSE_REDUCE_FILE}"')
             i += 6
             continue
-        if state is None:
-            if ch == "\\" and i + 1 < n:
-                out.append(shell_cmd[i:i + 2])
-                i += 2
-                continue
-            if ch in ("'", '"'):
-                state = ch
-            out.append(ch)
-            i += 1
-        elif state == "'":
+        ch = shell_cmd[i]
+        if top == "squote":
             if ch == "'":
-                state = None
+                stack.pop()
             out.append(ch)
             i += 1
-        else:  # state == '"'
+        elif top == "dquote":
             if ch == "\\" and i + 1 < n and shell_cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
                 out.append(shell_cmd[i:i + 2])
                 i += 2
                 continue
             if ch == '"':
-                state = None
-            out.append(ch)
-            i += 1
+                stack.pop()
+                out.append(ch)
+                i += 1
+            elif shell_cmd.startswith("$(", i):
+                stack.append("cmdsub")
+                out.append("$(")
+                i += 2
+            elif ch == "`":
+                stack.append("bquote")
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+        else:  # normal, cmdsub, paren, bquote
+            if ch == "\\" and i + 1 < n:
+                out.append(shell_cmd[i:i + 2])
+                i += 2
+                continue
+            if ch == "'":
+                stack.append("squote")
+                out.append(ch)
+                i += 1
+            elif ch == '"':
+                stack.append("dquote")
+                out.append(ch)
+                i += 1
+            elif shell_cmd.startswith("$(", i):
+                stack.append("cmdsub")
+                out.append("$(")
+                i += 2
+            elif ch == "(" and top in ("cmdsub", "paren"):
+                stack.append("paren")
+                out.append(ch)
+                i += 1
+            elif ch == ")" and top in ("cmdsub", "paren"):
+                stack.pop()
+                out.append(ch)
+                i += 1
+            elif ch == "`":
+                if top == "bquote":
+                    stack.pop()
+                else:
+                    stack.append("bquote")
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
     return "".join(out)
 
 
@@ -1517,27 +1547,71 @@ class Reducer:
 
 
 def choose_candidate_name(entry: Path) -> str:
-    """Choose a safe, collision-free candidate filename in `entry.parent`."""
+    """Choose a safe, collision-free candidate filename (both .goose and .build)."""
     try:
         existing = {p.name for p in entry.parent.iterdir()}
     except OSError:
         existing = {entry.name}
     if SAFE_FILENAME_RE.match(entry.name):
         return entry.name
-    if "candidate.goose" not in existing:
-        return "candidate.goose"
-    idx = 0
-    while True:
-        name = f"__goose_reduce_candidate_{idx}.goose"
-        if name not in existing:
-            return name
-        idx += 1
+    stems = ("candidate", *(f"__goose_reduce_candidate_{i}" for i in range(10000)))
+    for stem in stems:
+        goose_name = f"{stem}.goose"
+        build_name = f"{stem}.build"
+        if goose_name not in existing and build_name not in existing:
+            return goose_name
+    raise RuntimeError("could not find collision-free candidate filename")
+
+
+def _stdlib_roots(goosew: str | None, stdlib: str | None) -> list[Path]:
+    """Return resolved stdlib directories to exclude from project staging."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(p: Path | None) -> None:
+        if p is None:
+            return
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp not in seen:
+            seen.add(rp)
+            roots.append(rp)
+
+    if stdlib:
+        add(Path(stdlib))
+    if goosew:
+        try:
+            gdir = Path(goosew).resolve().parent
+            add(gdir / "stdlib")
+            add(gdir.parent / "stdlib")
+        except OSError:
+            pass
+    env_stdlib = os.environ.get("GOOSE_TOOLS_STDLIB")
+    if env_stdlib:
+        add(Path(env_stdlib))
+    bundled = ROOT / "build/stdlib"
+    if bundled.is_dir():
+        add(bundled)
+    return roots
+
+
+def _is_under_any(path: Path, roots: list[Path]) -> bool:
+    return any(r == path or r in path.parents for r in roots)
+
+
+def _logical_abspath(path: Path) -> Path:
+    """Return an absolute path with `.` / `..` normalized without resolving symlinks."""
+    return Path(os.path.normpath(os.path.abspath(str(path))))
 
 
 def _discover_wasm_deps(
-    entry: Path,
+    entry_logical: Path,
+    entry_real: Path,
     goosew: str | None,
     stdlib: str | None,
+    stdlib_roots: list[Path],
     work_dir: Path,
 ) -> list[Path]:
     """Ask `goosew --check --wasm-deps` for transitive imports and embedded files."""
@@ -1547,10 +1621,10 @@ def _discover_wasm_deps(
     cmd = [goosew, "--check", "--wasm-deps", str(deps_file)]
     if stdlib:
         cmd.extend(["--stdlib", stdlib])
-    cmd.append(str(entry))
+    cmd.append(str(entry_logical))
     env = dict(os.environ, GOOSEW_DAEMON="0")
     try:
-        run_proc(cmd, cwd=entry.parent, env=env, timeout=5.0)
+        run_proc(cmd, cwd=entry_logical.parent, env=env, timeout=5.0)
         if not deps_file.is_file():
             return []
         rows = json.loads(deps_file.read_text(encoding="utf-8", errors="replace"))
@@ -1561,36 +1635,40 @@ def _discover_wasm_deps(
             deps_file.unlink(missing_ok=True)
         except OSError:
             pass
-    stdlib_real = Path(stdlib).resolve() if stdlib else None
-    goosew_stdlib = (Path(goosew).resolve().parent.parent / "stdlib").resolve()
-    entry_real = entry.resolve()
+
+    entry_dir = entry_logical.parent
     found: list[Path] = []
     for row in rows if isinstance(rows, list) else []:
         raw_p = row.get("path") if isinstance(row, dict) else None
-        if not raw_p:
+        if not raw_p or not isinstance(raw_p, str) or "\x00" in raw_p:
             continue
-        p = Path(raw_p)
-        if not p.is_absolute():
-            p = (entry.parent / p)
         try:
-            rp = p.resolve(strict=True)
-        except OSError:
+            p = Path(raw_p)
+            logical_p = Path(os.path.normpath(str(p if p.is_absolute() else (entry_dir / p))))
+            if not logical_p.is_file():
+                continue
+            real_p = Path(os.path.realpath(str(logical_p)))
+        except (OSError, ValueError):
             continue
-        if rp == entry_real:
+        if real_p == entry_real:
             continue
-        if stdlib_real and stdlib_real in rp.parents:
+        if _is_under_any(real_p, stdlib_roots):
             continue
-        if goosew_stdlib in rp.parents:
-            continue
-        found.append(rp)
+        found.append(logical_p)
     return found
 
 
-def _collect_local_deps_bfs(entry: Path, tool_bin: str, source: bytes) -> list[Path]:
-    """Recursively discover transitive imports and embed_file() targets from Goose sources."""
-    entry_real = entry.resolve()
-    visited_goose: set[Path] = {entry_real}
-    queue: list[tuple[Path, bytes]] = [(entry_real, source)]
+def _collect_local_deps_bfs(
+    entry_logical: Path,
+    entry_real: Path,
+    tool_bin: str,
+    source: bytes,
+    stdlib_roots: list[Path],
+) -> list[Path]:
+    """Recursively discover transitive imports and embed_file() targets at logical paths."""
+    entry_dir = entry_logical.parent
+    visited_goose: set[tuple[Path, Path]] = {(entry_dir, entry_real)}
+    queue: list[tuple[Path, bytes]] = [(entry_logical, source)]
     found: list[Path] = []
     found_set: set[Path] = set()
 
@@ -1599,17 +1677,25 @@ def _collect_local_deps_bfs(entry: Path, tool_bin: str, source: bytes) -> list[P
         cur_dir = cur_path.parent
         # Scan literal embed_file("...") paths.
         for m in EMBED_FILE_RE.finditer(cur_bytes):
-            rel = m.group(1).decode("utf-8", "replace")
-            if not rel:
+            raw_rel = m.group(1)
+            if b"\x00" in raw_rel:
                 continue
-            target = Path(rel) if Path(rel).is_absolute() else (cur_dir / rel)
+            rel = raw_rel.decode("utf-8", "replace")
+            if not rel or "\x00" in rel:
+                continue
             try:
-                rt = target.resolve(strict=True)
-            except OSError:
+                target = Path(rel) if Path(rel).is_absolute() else (cur_dir / rel)
+                logical_t = Path(os.path.normpath(str(target)))
+                if not logical_t.is_file():
+                    continue
+                real_t = Path(os.path.realpath(str(logical_t)))
+            except (OSError, ValueError):
                 continue
-            if rt != entry_real and rt not in found_set:
-                found_set.add(rt)
-                found.append(rt)
+            if real_t == entry_real or _is_under_any(real_t, stdlib_roots):
+                continue
+            if logical_t not in found_set:
+                found_set.add(logical_t)
+                found.append(logical_t)
 
         # Parse imports with syntax-spans.
         rc, out, _, timed_out = run_proc(
@@ -1627,41 +1713,49 @@ def _collect_local_deps_bfs(entry: Path, tool_bin: str, source: bytes) -> list[P
             if d.get("kind") != "import":
                 continue
             mod = d.get("name", "")
-            if not mod:
+            if not mod or "\x00" in mod:
                 continue
+            decl_slice = cur_bytes[d.get("start", 0):d.get("end", 0)]
+            is_rel = bool(d.get("relative")) or bool(REL_IMPORT_RE.match(decl_slice))
             rel_parts = [p for p in mod.split(".") if p and p not in (".", "..")]
             if not rel_parts:
                 continue
-            # Goose resolves `import a.b;` relative to the entry dir (and current dir).
-            for base_dir in (entry_real.parent, cur_dir):
-                mod_file = base_dir.joinpath(*rel_parts).with_suffix(".goose")
-                if mod_file.is_file():
-                    try:
-                        rm = mod_file.resolve(strict=True)
-                    except OSError:
+            # Relative imports (`import .foo;`) resolve against the importing file's dir.
+            search_dirs = (cur_dir,) if is_rel else (entry_dir, cur_dir)
+            for base_dir in search_dirs:
+                try:
+                    mod_file = base_dir.joinpath(*rel_parts).with_suffix(".goose")
+                    logical_m = Path(os.path.normpath(str(mod_file)))
+                    if not logical_m.is_file():
                         continue
-                    if rm != entry_real and rm not in found_set:
-                        found_set.add(rm)
-                        found.append(rm)
-                    if rm not in visited_goose:
-                        visited_goose.add(rm)
-                        try:
-                            queue.append((rm, rm.read_bytes()))
-                        except OSError:
-                            pass
+                    real_m = Path(os.path.realpath(str(logical_m)))
+                except (OSError, ValueError):
+                    continue
+                if real_m == entry_real or _is_under_any(real_m, stdlib_roots):
                     break
+                if logical_m not in found_set:
+                    found_set.add(logical_m)
+                    found.append(logical_m)
+                vkey = (logical_m.parent, real_m)
+                if vkey not in visited_goose:
+                    visited_goose.add(vkey)
+                    try:
+                        queue.append((logical_m, logical_m.read_bytes()))
+                    except OSError:
+                        pass
+                break
     return found
 
 
-def _safe_symlink(src: Path, dst: Path, reserved: Path) -> None:
-    """Create symlink `dst -> src`, never clobbering `reserved` or existing entries."""
-    if dst == reserved:
+def _safe_copy(src: Path, dst: Path, reserved: set[Path]) -> None:
+    """Copy `src` into isolated `dst` as a regular file without symlinks or clobbering `reserved`."""
+    if dst in reserved:
         return
     if dst.exists() or dst.is_symlink():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
-        dst.symlink_to(src)
+        shutil.copy2(src, dst, follow_symlinks=True)
     except OSError:
         pass
 
@@ -1677,29 +1771,50 @@ def stage_workspace_dependencies(
     stdlib: str | None = None,
     artifacts_dir: Path | None = None,
 ) -> Path:
-    """Stage transitive imports and embedded files in `work_dir` and return `candidate_path`.
+    """Copy required transitive imports and embedded files into isolated `work_dir`.
 
-    Never creates a symlink at `candidate_path` and never exposes the original
-    entry file through a writable candidate symlink.
+    Never symlinks back to the user's source directory so oracle writes beside
+    `{file}` can never mutate original project files.
     """
-    entry_real = entry.resolve()
-    entry_parent = entry_real.parent
+    entry_logical = _logical_abspath(entry)
+    entry_real = Path(os.path.realpath(str(entry_logical)))
+    entry_parent = entry_logical.parent
+    entry_build = entry_logical.with_suffix(".build")
+    entry_build_real = (
+        Path(os.path.realpath(str(entry_build))) if entry_build.is_file() else None
+    )
+    stdlib_roots = _stdlib_roots(goosew, stdlib)
 
-    deps = _discover_wasm_deps(entry_real, goosew, stdlib, artifacts_dir or work_dir)
-    deps_set = set(deps)
-    for p in _collect_local_deps_bfs(entry_real, tool_bin, source):
+    deps: list[Path] = []
+    deps_set: set[Path] = set()
+    for p in _discover_wasm_deps(
+        entry_logical, entry_real, goosew, stdlib, stdlib_roots, artifacts_dir or work_dir
+    ):
+        if p not in deps_set:
+            deps.append(p)
+            deps_set.add(p)
+    for p in _collect_local_deps_bfs(entry_logical, entry_real, tool_bin, source, stdlib_roots):
         if p not in deps_set:
             deps.append(p)
             deps_set.add(p)
 
-    # Check whether any discovered dependency sits outside `entry_parent`.
+    # Filter out the entry's own companion `.build` (copied explicitly to candidate stem).
+    if entry_build_real is not None:
+        deps = [
+            p for p in deps
+            if p != entry_build and Path(os.path.realpath(str(p))) != entry_build_real
+        ]
+
+    # Check whether any discovered project dependency sits outside `entry_parent`.
     external_deps = [
         p for p in deps if entry_parent != p.parent and entry_parent not in p.parents
     ]
     stage_root = entry_parent
     if external_deps:
         try:
-            common = Path(os.path.commonpath([str(entry_parent), *(str(p.parent) for p in external_deps)]))
+            common = Path(
+                os.path.commonpath([str(entry_parent), *(str(p.parent) for p in external_deps)])
+            )
             rel_entry = entry_parent.relative_to(common)
             if common != Path("/") and len(rel_entry.parts) <= 6:
                 stage_root = common
@@ -1713,56 +1828,20 @@ def stage_workspace_dependencies(
         stage_dir.mkdir(parents=True, exist_ok=True)
 
     candidate_path = stage_dir / cand_name
+    cand_build_path = candidate_path.with_suffix(".build")
+    reserved = {candidate_path, cand_build_path}
 
-    # Decide whether `entry_parent` is a dedicated project/temp directory we can
-    # mirror directly (preserving all sibling files, subdirectories, transitive
-    # imports, and embedded assets) or a shared system dir (/tmp, $HOME, /).
-    shared_dirs = {Path("/"), Path("/tmp").resolve(), Path("/var/tmp").resolve()}
-    home = os.environ.get("HOME")
-    if home:
-        try:
-            shared_dirs.add(Path(home).resolve())
-        except OSError:
-            pass
-
-    mirror_siblings = entry_parent not in shared_dirs
-    sibling_entries: list[Path] = []
-    if mirror_siblings:
-        try:
-            with os.scandir(entry_parent) as it:
-                for de in it:
-                    if len(sibling_entries) > 500:
-                        mirror_siblings = False
-                        break
-                    sibling_entries.append(Path(de.path))
-        except OSError:
-            mirror_siblings = False
-
-    if mirror_siblings:
-        for item in sibling_entries:
-            name = item.name
-            if name in SKIP_STAGE_NAMES or name == cand_name or name == entry_real.name:
-                continue
-            try:
-                if item.resolve() == entry_real:
-                    continue
-            except OSError:
-                pass
-            _safe_symlink(item, stage_dir / name, candidate_path)
-
-    # Ensure every explicitly discovered dependency (including external/parent-relative
-    # deps or transitive deps when `entry_parent` is a shared dir) is linked.
+    # Copy each explicitly discovered dependency at its logical relative path.
     for dep in deps:
         try:
             rel = dep.relative_to(stage_root)
         except ValueError:
             continue
-        _safe_symlink(dep, work_dir / rel, candidate_path)
+        _safe_copy(dep, work_dir / rel, reserved)
 
-    # Companion .build file when candidate filename differs from entry filename.
-    companion = entry_real.with_suffix(".build")
-    if cand_name != entry_real.name and companion.is_file():
-        _safe_symlink(companion, candidate_path.with_suffix(".build"), candidate_path)
+    # Copy entry's own companion `.build` file (if any) beside the candidate.
+    if entry_build.is_file():
+        _safe_copy(entry_build, cand_build_path, {candidate_path})
 
     return candidate_path
 
@@ -2029,7 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"goose-tools reduce: {err}", file=sys.stderr)
             return 2
 
-        cand_name = choose_candidate_name(entry.resolve())
+        cand_name = choose_candidate_name(_logical_abspath(entry))
         candidate_path = stage_workspace_dependencies(
             entry,
             stage_base,
