@@ -186,7 +186,395 @@ CASES = {
                         "dst.resize(n,'a'); dst.append(s); print(dst); dst.clear();"),
     "loop-scan": ("var k = 0; for i in n { k += find(s,t); } print(k);",
                   "var k = 0; if n > 0 { let hit = find(s,t); for i in n { k += hit; } } print(k);"),
+    "unproven-loop-index": (
+        """var table: i64[>..] = [];
+fn sum_order(order: const i64[:]) -> i64 {
+    var total = 0;
+    for idx in order { total += table[idx]; }
+    return total;
 }
+fn main() {
+    table.push(10); table.push(20); table.push(30);
+    let order: i64[3] = [0, 2, 1];
+    print(sum_order(order));
+}
+""",
+        """var table: i64[>..] = [];
+fn sum_order(order: const (u32 in table)[:]) -> i64 {
+    var total = 0;
+    for idx in order { total += table[idx]; }
+    return total;
+}
+fn main() {
+    table.push(10); table.push(20); table.push(30);
+    let order: (u32 in table)[3] = [0 as u32 in table, 2 as u32 in table, 1 as u32 in table];
+    print(sum_order(order));
+}
+"""),
+    "checkfree-blocker": (
+        """var table: i64[>..] = [];
+fn sum_pair(a: u32 in table, b: i64, n: i64) -> i64 {
+    var total = 0;
+    for i in n { total += table[a] + table[b]; }
+    return total;
+}
+fn main() {
+    table.push(10); table.push(20); table.push(30);
+    let a = 0 as u32 in table;
+    print(sum_pair(a, 2, 16));
+}
+""",
+        """var table: i64[>..] = [];
+checkfree fn sum_pair(a: u32 in table, b: u32 in table, n: i64) -> i64 {
+    var total = 0;
+    for i in n { total += table[a] + table[b]; }
+    return total;
+}
+fn main() {
+    table.push(10); table.push(20); table.push(30);
+    let a = 0 as u32 in table;
+    let b = 2 as u32 in table;
+    print(sum_pair(a, b, 16));
+}
+"""),
+    "large-value-param": (
+        """struct Big { id: i64, bytes: u8[64] }
+fn score(b: Big, step: i64) -> i64 {
+    var s = b.id;
+    for i in 64 { s += b.bytes[i] * step; }
+    return s;
+}
+fn main() {
+    var a = Big { id: 7, bytes: [3; 64] };
+    var b = Big { id: 9, bytes: [5; 64] };
+    var t = 0;
+    for i in 8 {
+        a.bytes[0] = i as! u8;
+        b.bytes[0] = (i + 1) as! u8;
+        t += score(a, i) + score(b, i + 1);
+    }
+    print(t);
+}
+""",
+        """struct Big { id: i64, bytes: u8[64] }
+fn score(b: const Big&, step: i64) -> i64 {
+    var s = b.id;
+    for i in 64 { s += b.bytes[i] * step; }
+    return s;
+}
+fn main() {
+    var a = Big { id: 7, bytes: [3; 64] };
+    var b = Big { id: 9, bytes: [5; 64] };
+    var t = 0;
+    for i in 8 {
+        a.bytes[0] = i as! u8;
+        b.bytes[0] = (i + 1) as! u8;
+        t += score(a, i) + score(b, i + 1);
+    }
+    print(t);
+}
+"""),
+    "struct-padding-hole": (
+        """struct Padded { a: u8, pad 7, b: i64, c: u8, pad 7 }
+fn main() {
+    var items: Padded[>..] = [];
+    for i in 16 {
+        items.push(Padded { a: i as! u8, b: i * 3, c: (i + 1) as! u8 });
+    }
+    let dup = copy(items);
+    var t = 0;
+    for p in dup { t += p.a + p.b + p.c; }
+    print(t);
+}
+""",
+        """struct Padded { b: i64, a: u8, c: u8, pad 6 }
+fn main() {
+    var items: Padded[>..] = [];
+    for i in 16 {
+        items.push(Padded { b: i * 3, a: i as! u8, c: (i + 1) as! u8 });
+    }
+    let dup = copy(items);
+    var t = 0;
+    for p in dup { t += p.a + p.b + p.c; }
+    print(t);
+}
+"""),
+    "variable-layout-field": (
+        """struct Entry { id: i64, name: u8[] }
+fn main() {
+    var items: Entry[>..] = [];
+    items.push(Entry { id: 1, name: [65, 66] });
+    items.push(Entry { id: 2, name: [67] });
+    var total = 0;
+    for e in items { total += e.id + e.name.len; }
+    print(total);
+}
+""",
+        """struct Entry { id: i64, name: u8[..8] }
+fn main() {
+    var items: Entry[>..] = [];
+    items.push(Entry { id: 1, name: [65, 66] });
+    items.push(Entry { id: 2, name: [67] });
+    var total = 0;
+    for e in items { total += e.id + e.name.len; }
+    print(total);
+}
+"""),
+    "loop-scratch-buffer": (
+        """import std;
+fn run(s: const u8[:], n: i64) -> i64 {
+    var k = 0;
+    for i in n {
+        var tmp: u8[>..] = [];
+        format(tmp, i, s);
+        k += tmp.len;
+    }
+    return k;
+}
+fn main() { print(run("ab cd", 8)); }
+""",
+        """import std;
+fn run(s: const u8[:], n: i64) -> i64 {
+    var k = 0;
+    var tmp: u8[>..] = [];
+    for i in n {
+        tmp.clear();
+        format(tmp, i, s);
+        k += tmp.len;
+    }
+    return k;
+}
+fn main() { print(run("ab cd", 8)); }
+"""),
+    "loop-regex-compile": (
+        """import regex;
+fn run(text: const u8[:], n: i64) -> i64 {
+    var hits = 0;
+    for i in n {
+        let re = regex::compile("[0-9]+");
+        if regex::matches(re, text) { hits += i + 1; }
+    }
+    return hits;
+}
+fn main() { print(run("a12b", 4)); }
+""",
+        """import regex;
+fn run(text: const u8[:], n: i64) -> i64 {
+    var hits = 0;
+    let re = regex::compile("[0-9]+");
+    for i in n {
+        if regex::matches(re, text) { hits += i + 1; }
+    }
+    return hits;
+}
+fn main() { print(run("a12b", 4)); }
+"""),
+    "loop-json-parse": (
+        """import json;
+fn run(raw: const u8[:], n: i64) -> i64 {
+    var total = 0;
+    for i in n {
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(raw, doc, dec);
+        if root && err.len == 0 {
+            let v, ok = json::as_i64(json::member(root, "a"));
+            if ok { total += v + i; }
+        }
+    }
+    return total;
+}
+fn main() { print(run("{\\"a\\":5}", 4)); }
+""",
+        """import json;
+fn run(raw: const u8[:], n: i64) -> i64 {
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    var total = 0;
+    let root, err = json::parse(raw, doc, dec);
+    if root && err.len == 0 {
+        let v, ok = json::as_i64(json::member(root, "a"));
+        if ok {
+            for i in n { total += v + i; }
+        }
+    }
+    return total;
+}
+fn main() { print(run("{\\"a\\":5}", 4)); }
+"""),
+    "loop-csv-parse": (
+        """import csv;
+fn run(raw: const u8[:], n: i64) -> i64 {
+    var total = 0;
+    for i in n {
+        let ok = csv::each_record(raw) { fields => total += fields.len; };
+        if ok { total += i; }
+    }
+    return total;
+}
+fn main() { print(run("1,2\\n3,4", 4)); }
+""",
+        """import csv;
+fn run(raw: const u8[:], n: i64) -> i64 {
+    var per = 0;
+    let ok = csv::each_record(raw) { fields => per += fields.len; };
+    var total = 0;
+    for i in n {
+        total += per;
+        if ok { total += i; }
+    }
+    return total;
+}
+fn main() { print(run("1,2\\n3,4", 4)); }
+"""),
+    "loop-pool-churn": (
+        """import slice_pool;
+fn run(n: i64) -> i64 {
+    var sp = slice_pool<u8> {};
+    var total = 0;
+    for i in n {
+        let buf = alloc_slice(sp, 16);
+        buf[0] = i as! u8;
+        total += buf[0];
+        free_slice(sp, buf);
+    }
+    return total;
+}
+fn main() { print(run(4)); }
+""",
+        """import slice_pool;
+fn run(n: i64) -> i64 {
+    var sp = slice_pool<u8> {};
+    var total = 0;
+    let buf = alloc_slice(sp, 16);
+    for i in n {
+        buf[0] = i as! u8;
+        total += buf[0];
+    }
+    free_slice(sp, buf);
+    return total;
+}
+fn main() { print(run(4)); }
+"""),
+    "loop-invariant-div": (
+        """fn run(n: i64, limit: i64, denom: i64) -> i64 {
+    var total = 0;
+    for i in n { total += (limit / denom) + i; }
+    return total;
+}
+fn main() { print(run(6, 42, 5)); }
+""",
+        """fn run(n: i64, limit: i64, denom: i64) -> i64 {
+    var total = 0;
+    if n > 0 {
+        let q = limit / denom;
+        for i in n { total += q + i; }
+    }
+    return total;
+}
+fn main() { print(run(6, 42, 5)); }
+"""),
+    "signed-pow2-div": (
+        """fn run(xs: const i64[:]) -> i64 {
+    var total = 0;
+    for x in xs { total += x / 8; }
+    return total;
+}
+fn main() {
+    let xs: i64[4] = [16, 24, 32, 48];
+    print(run(xs));
+}
+""",
+        """fn run(xs: const i64[:]) -> i64 {
+    var total = 0;
+    for x in xs { total += ((x as! u64) >> 3) as! i64; }
+    return total;
+}
+fn main() {
+    let xs: i64[4] = [16, 24, 32, 48];
+    print(run(xs));
+}
+"""),
+    "loop-defer-unwind": (
+        """fn run(n: i64, skip: i64) -> i64 {
+    var total = 0;
+    var buf: u8[>..] = [];
+    for i in n {
+        defer { buf.clear(); }
+        buf.push(i as! u8);
+        if i == skip { continue; }
+        if i > skip + 3 { break; }
+        total += buf[0] + i;
+    }
+    return total;
+}
+fn main() { print(run(12, 3)); }
+""",
+        """fn run(n: i64, skip: i64) -> i64 {
+    var total = 0;
+    var buf: u8[>..] = [];
+    for i in n {
+        buf.clear();
+        buf.push(i as! u8);
+        if i == skip { continue; }
+        if i > skip + 3 { break; }
+        total += buf[0] + i;
+    }
+    buf.clear();
+    return total;
+}
+fn main() { print(run(12, 3)); }
+"""),
+    "coro-yield-live-frame": (
+        """coro fn gen(n: i64) yield i64 {
+    var scratch: u8[128] = [0; 128];
+    scratch[0] = n as! u8;
+    yield 1;
+    yield scratch[0];
+}
+fn main() {
+    var g = gen { n: 5, .. };
+    let a, _ = g.resume();
+    let b, _ = g.resume();
+    print(a, b);
+}
+""",
+        """coro fn gen(n: i64) yield i64 {
+    var scratch: u8[128] = [0; 128];
+    scratch[0] = n as! u8;
+    let saved: i64 = scratch[0];
+    yield 1;
+    yield saved;
+}
+fn main() {
+    var g = gen { n: 5, .. };
+    let a, _ = g.resume();
+    let b, _ = g.resume();
+    print(a, b);
+}
+"""),
+}
+
+STANDALONE = {
+    "unproven-loop-index",
+    "checkfree-blocker",
+    "large-value-param",
+    "struct-padding-hole",
+    "variable-layout-field",
+    "loop-scratch-buffer",
+    "loop-regex-compile",
+    "loop-json-parse",
+    "loop-csv-parse",
+    "loop-pool-churn",
+    "loop-invariant-div",
+    "signed-pow2-div",
+    "loop-defer-unwind",
+    "coro-yield-live-frame",
+}
+
+
+def assemble(code, post):
+    return code if post is None else PRE + code + post
 
 
 def execute(root, source, opt, expect, reason=None):
@@ -218,6 +606,9 @@ def scenarios():
     vetoes = {rule: reason for reason, rules in VETOES.items() for rule in rules}
     assert vetoes.keys() <= CASES.keys()
     for rule, (original, alternative) in CASES.items():
+        if rule in STANDALONE:
+            yield rule, original, alternative, None, None
+            continue
         yield rule, original, alternative, LARGER if rule in vetoes else POST, None
         if rule in vetoes:
             if rule == "resize-tail-copy":
@@ -261,8 +652,8 @@ def main():
         print("WAT counts are whole-module loop, memory.copy, memory.fill, i32.store, lines")
         for opt in ("-O0", "-O2"):
             for rule, original, alternative, post, reason in scenarios():
-                a, stats_a = execute(root, PRE + original + post, opt, rule, reason)
-                b, stats_b = execute(root, PRE + alternative + post, opt, None)
+                a, stats_a = execute(root, assemble(original, post), opt, rule, reason)
+                b, stats_b = execute(root, assemble(alternative, post), opt, None)
                 assert a == b and a[0] and not a[1], (rule, a, b)
                 print(opt, rule, reason or "advice", stats_a, stats_b, "matched", flush=True)
             check_growth(root, opt)

@@ -16,6 +16,9 @@ import performance.passes;
 import performance.queries;
 import performance.heads;
 import performance.reuse;
+import performance.bounds_layout;
+import performance.scratch_stdlib;
+import performance.control_cost;
 
 // Source bytes can be program data. source_embed_file leaves a T_STRLIT
 // pointing to the whole embedded file, even for an import or a constant
@@ -571,6 +574,11 @@ fn performance_checks(
                 visits
             );
         }
+    }
+    if advice {
+        perf_bounds_and_layout(p, c, scopes, walked, rows);
+        perf_scratch_and_stdlib(p, c, scopes, walked, rows);
+        perf_control_costs(p, c, scopes, walked, rows);
     }
     perf_guard_edits(p, rows);
     perf_screen(p, scopes, walked, dict, single_thread, rows, explain);

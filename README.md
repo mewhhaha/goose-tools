@@ -9,10 +9,15 @@ them without an upstream Goose installation.
 bin/goose-tools fmt src             # rewrite files in the project layout
 bin/goose-tools fmt --check src     # list files that need formatting
 bin/goose-tools fmt --diff src      # preview the formatting patch
-bin/goose-tools lint src/main.goose   # check a program and its imports
-bin/goose-tools expand src/main.goose # inspect generics, const if/for and coro state machines
-bin/goose-tools audit src/main.goose  # audit externs, trusted fns, casts, embeds, threads and capabilities
-bin/goose-tools lsp                   # for an editor to start
+bin/goose-tools lint src/main.goose    # check a program and its imports
+bin/goose-tools expand src/main.goose  # inspect generics, const if/for and coro state machines
+bin/goose-tools audit src/main.goose   # audit externs, trusted fns, casts, embeds, threads and capabilities
+bin/goose-tools inspect src/main.goose # inspect IR, Wasm and AOT x64
+bin/goose-tools bloat src/main.goose   # attribute Wasm and x64 binary size
+bin/goose-tools compile-profile src/main.goose # profile compile phases, complexity and cache
+bin/goose-tools regions app.goose      # profile & tune Wasm data regions (executes app.goose)
+bin/goose-tools reduce --crash --match "error" repro.goose # shrink a reproducer
+bin/goose-tools lsp                    # for an editor to start
 ```
 
 `goosew` compiles it to WebAssembly and `wtime-aot` that to one sandboxed executable. The pinned releases are in
@@ -147,12 +152,9 @@ See [how to run the measurements](PERFORMANCE.md#limits-and-reproduction).
 For a trusted, standalone benchmark, [verify the actual patch](PERFORMANCE.md#check-a-workload-before-taking-a-patch)
 with `bin/goose-tools verify-gain /path/to/bench.goose --diff`.
 This separate command **executes** the benchmark. Ordinary lint never does.
-Repeat `--input FILE` to test different stdin cases independently. The whole
-patch and every edit must pass in both compiler profiles on each input.
-For up to four edits it tests every way to add one edit. It withholds
-the patch if output changes, if the gains are inconsistent or if the 90th
-percentile gets slower. Use `--json` to see the raw timings. Allow for
-startup cost and choose inputs that represent your workload.
+It also supports general A/B verification across source files, multi-file patches,
+Git revisions, `goosew` codegen flags and compiler binaries; see
+[Verify performance gains](#verify-performance-gains).
 
 Use `--explain-skipped` to review candidates the cost or ownership analysis declined.
 Each has severity `advice`, a reason in `evidence.skipped`, no fix and no exit penalty.
@@ -171,12 +173,124 @@ bin/goose-tools lint --json tests/performance/disjoint.goose
 Lint never writes files. Apply independent edits to the exact input snapshot in descending byte
 order and recheck the result.
 
-`--advice` enables 90 more rules for loop work, buffers, materialization, repeated passes and
-dictionaries. Some observations describe a cost without recommending a substitution. For example,
+`--advice` enables 104 more rules for loop work, buffers, materialization, repeated passes,
+dictionaries, bounds, layout, stdlib reuse and control cost. Some observations describe a cost without recommending a substitution. For example,
 pre-sizing a conversion loop can add an initialization pass even on large inputs. Advice never
 carries edits or affects the exit status. See the [rule catalogue](PERFORMANCE.md) for examples,
 evidence and limits. Performance checks run only in the CLI. Editor quick fixes still come from
 the compiler diagnostics. Editor formatting, including on save, uses the [same layout](STYLE.md) as `fmt`.
+
+## Verify performance gains
+
+`bin/goose-tools verify-gain` compiles and **executes** trusted local Goose benchmarks on Linux x86-64
+using strict paired A/B gating. Ordinary `lint` never executes code. Every mode stages variants in a
+private temporary directory with identical relative paths, never mutates source files or Git state,
+requires identical nonempty stdout, empty stderr and exit status 0 across all warm-ups and measured
+pairs, rejects identical Wasm/ELF builds, and gates every profile, input, execution order
+(`original-first`, `edited-first`) and metric (elapsed, child CPU) on split-half consistency and
+nearest-rank p90 non-regression.
+
+| Mode | Command | What it compares |
+| --- | --- | --- |
+| Lint edits (default) | `verify-gain bench.goose [--diff]` | CLI performance edits on one standalone file (all subsets up to 4 edits) |
+| Source files | `verify-gain --compare-file BEFORE.goose AFTER.goose` | Two `.goose` source files directly |
+| Multi-file patch | `verify-gain entry.goose --patch change.diff` | Isolated scratch copy of a project before and after `git apply` |
+| Git revisions | `verify-gain entry.goose --compare-git BASE_REF [--head-ref HEAD_REF]` | `git archive` of `BASE_REF` against the working tree or `HEAD_REF` |
+| Codegen flags | `verify-gain entry.goose --compare-flags FLAGS_A FLAGS_B` | Same target compiled with two validated `goosew` flag strings |
+| Compiler upgrade | `verify-gain entry.goose --compare-goosew GOOSEW_A GOOSEW_B` | Same target compiled with two `goosew` compiler binaries |
+
+Common options:
+
+- `--profiles LIST`: comma-separated profiles from `-O0`, `-O1`, `-O2` (default `-O0,-O2`; e.g. `--profiles -O2` for `-O2`-only flags such as `--wasm-word-views`).
+- `--rounds N`: even number of paired rounds, at least 32 (default 32).
+- `--input FILE`: feed `FILE` on stdin; repeat to require independent agreement and gain on every case.
+- `--args "..."`: extra runtime argv passed to the compiled benchmark after `--`.
+- `--project-dir DIR`: explicit project root for multi-file staging (defaults to the entry directory, or Git root for `--compare-git`).
+- `--goosew-flags "..."`: common validated `goosew` codegen flags applied to both sides in non-lint modes (disallowed with `--compare-flags` and `--diff`).
+- `--json`: emit full samples, per-order medians, p90, split halves, compiler/source/Wasm/ELF/stdout SHA-256 digests and profiles.
+- `--diff`: in default lint mode only, write the verified CLI patch to stdout if and only if every check passes.
+- `--allow-regression-report`: exit 0 after a clean measurement even when gain is unconfirmed (output mismatches and errors still exit 2; incompatible with `--diff`).
+
+```sh
+bin/goose-tools verify-gain bench.goose --diff >build/bench.patch
+bin/goose-tools verify-gain --compare-file before.goose after.goose --rounds 48 --json
+bin/goose-tools verify-gain src/entry.goose --patch fix.diff --project-dir . --input case.bin
+bin/goose-tools verify-gain src/entry.goose --compare-git HEAD~1 --args "10000"
+bin/goose-tools verify-gain bench.goose --compare-flags "" "--unsafe-no-index-checks" --profiles -O2
+bin/goose-tools verify-gain bench.goose --compare-goosew /opt/goosew-old /opt/goosew-new --allow-regression-report
+```
+
+## Region profiler & tuner
+
+For a trusted Goose program, profile and tune Wasm data regions and sparse stacks with:
+
+```sh
+bin/goose-tools regions [--input FILE]... [--args "..."] [--opt -O0|-O2] [--headroom PCT] \
+    [--compare-modes] [--write-profile FILE] [--json] TRUSTED.goose
+```
+
+This separate command compiles and **executes** the trusted program using the cached `goosew` and
+`wtime-aot` toolchain (never downloading during execution). Ordinary `lint` never executes code.
+
+- **Static region map:** Reads `goose.region_table` / `goose.region_meta` and `--dump-ir` to list
+  every persistent global region and scoped stack-region slot with its Goose symbol, type and
+  source location.
+- **Dynamic high-water measurement:** Runs the workload with `--compiler classic` under both
+  Wasm32 fixed regions and Wasm64 sparse stacks (growing capacity automatically on exhaustion and
+  aggregating per-region maxima across repeated `--input FILE` cases and `--args "..."`), captures
+  exact peak bytes vs reserved capacity, and flags unused, underutilized/oversized, near-exhaustion
+  and overflowed regions.
+- **Profile & reserve recommendations:** Computes tuned `--wasm-region-profile` weights from Wasm32
+  peaks (and `--wasm-max-pages` when default 16 MiB is insufficient) plus `--wasm-stack-reserve`
+  from Wasm64 sparse-stack peaks with configurable `--headroom PCT` (default 25%), writes the
+  profile via `--write-profile FILE` (refusing to overwrite sources or inputs), and validates that
+  both tuned builds compile and produce identical stdout and stderr.
+- **Mode comparison (`--compare-modes`):** Compares Wasm size, ELF size, memory bank count,
+  isolated guest peak RSS and wall/CPU time across `--compiler classic` builds of
+  `--wasm-fixed-regions`, tuned `--wasm-fixed-regions --wasm-region-profile ...`,
+  `--wasm-sparse-stacks` and `--wasm-multi-memory`, checking identical stdout and stderr on every
+  warmup and timed execution.
+- **Structured output (`--json`):** Emits the full static map, high-water measurements,
+  recommendations and mode comparison as JSON.
+
+## Reducer
+
+`bin/goose-tools reduce` is a syntax-aware delta debugger that shrinks a Goose reproducer down to a
+minimal valid Goose file. It combines the real lexer and parser in `src/syntax` (exposed via
+`bin/goose-tools syntax-spans`) with a multi-pass hierarchical `ddmin` driver (`tools/reduce.py`)
+and content-hash memoization so no candidate is evaluated twice.
+
+```sh
+bin/goose-tools reduce --cmd './check.sh {file}' big.goose --output min.goose
+bin/goose-tools reduce --crash --match 'returned reference' --check-only big.goose
+bin/goose-tools reduce --diff-opt big.goose --output min.goose --json
+bin/goose-tools reduce --diff-compiler /path/to/goosew-a /path/to/goosew-b --run big.goose
+```
+
+Oracles:
+
+- `--cmd SHELL`: runs `SHELL` (substituting `{file}`, or setting `$GOOSE_REDUCE_FILE` and passing
+  the candidate path as the last argument when neither appears). Exit status 0 is interesting.
+- `--crash [--match REGEX] [--check-only]`: runs `goosew`; interesting when `goosew` exits non-zero
+  (or crashes) and stdout+stderr matches `REGEX` (when given).
+- `--diff-opt [--include-compile-diff]`: compiles the candidate at `-O0` and `-O2` with `goosew`
+  and `wtime-aot` and runs both; interesting when both compile cleanly and their `(returncode,
+  stdout, stderr)` differ.
+- `--diff-compiler GOOSEW_A GOOSEW_B [--run]`: compares two `goosew` binaries (compile/check, or
+  also AOT-compile and execute both with `--run`).
+
+**Note:** `--cmd`, `--diff-opt`, and `--diff-compiler --run` execute the oracle command and/or
+compiled candidate program. Run those modes only on trusted local code.
+
+Reduction runs in a fixpoint loop over five hierarchical passes — top-level declarations (`decls`),
+function body stubbing (`bodies`), block statements and control-flow unwrapping (`stmts`),
+comma-separated fields/variants/parameters/arguments/elements (`items`), and a line-level `ddmin`
+fallback (`lines`) — followed by `bin/goose-tools fmt` (kept only if still interesting, or skipped
+with `--no-format`). When the initial input parses cleanly, syntax validity is preserved across
+reductions unless `--allow-invalid-syntax` is passed. The original file is never modified unless
+`--in-place` is given (and `--output` refuses to alias the input). Use `--output FILE`, `--timeout
+SEC`, `--max-steps N`, and `--json` for automation. Exits **0** on reduction and **2** on usage
+errors or when the initial file does not satisfy the oracle.
 
 ## Language server
 
@@ -452,6 +566,55 @@ Repeat `--fail-on KIND` (`extern`, `trusted`, `unsafe-cast`, `embed`, `thread-gl
 if any non-stdlib finding of a gated kind exists (or any finding when `--include-stdlib` is set), **0** otherwise,
 and **2** on bad arguments, unreadable input, or check errors.
 
+## Compiler inspection and binary bloat
+
+`inspect` and `bloat` use the cached `goosew` and `wtime-aot` compilers from `./build.sh` (without downloading) to inspect Goose IR (`--dump-ir`), Wasm bytecode (`--wasm-names --wasm-stats`), and AOT x64 machine code (`wtime-aot --backend x64 --function-map`).
+
+```sh
+bin/goose-tools inspect main.goose
+bin/goose-tools inspect --ir --wasm --asm --fn scale_sum main.goose
+bin/goose-tools inspect --diff-opt --fn work main.goose
+bin/goose-tools inspect --diff after.goose --wasm --asm before.goose
+bin/goose-tools bloat --group-by fn --top 20 main.goose
+bin/goose-tools bloat --group-by file main.goose
+bin/goose-tools bloat --group-by origin main.goose
+bin/goose-tools bloat --group-by section main.goose
+bin/goose-tools bloat --wasm-only --json main.goose
+```
+
+`inspect` accepts `--ir`, `--wasm`, `--asm`, repeatable `--fn NAME`, `--opt -O0|-O2`, `--diff-opt`, `--diff OTHER.goose`, repeatable `--goosew-flag FLAG`, and `--json`. Omitting the view flags prints a summary and per-function Wasm/x64 breakdown (plus Wasm and x64 disassembly when `--fn` is given).
+
+`bloat` accepts `--opt -O0|-O2`, `--top N` (`0` for all), `--group-by fn|file|origin|section`, `--wasm-only`, repeatable `--goosew-flag FLAG`, and `--json`. `--group-by origin` attributes generic specializations back to their generic declarations using `--dump-ir` `origin` chains and reports `const for` and `inline` expansions. `--group-by section` breaks down Wasm sections, ELF segments, and `embed_file` / `embed_shader` payloads inside Wasm data segments.
+
+## Compile profiler
+
+`bin/goose-tools compile-profile [--opt -O0|-O2] [--cache-dir DIR] [--explain-cache] [--check-warm] [--compare-edit FILE=MODIFIED_FILE | --snapshot-before FILE] [--top N] [--rounds N] [--json] ENTRY.goose`
+profiles `goosew` compile phases, AST/generic/lifetime complexity, and incremental cache behavior.
+It **does not execute** the compiled target program (it only invokes `goosew` in compilation, `--check`,
+and `--dump-ir` modes). However, `goosew` itself runs with the caller's filesystem and environment access,
+reads `embed_file` paths, and can fetch remote package imports, so run `compile-profile` only on trusted
+inputs or inside an isolated environment.
+
+- **Phase timings** (`--rounds N` for median/min/max): parse, typecheck, lifetime, optimize, and backend times
+  in ms and % share, plus node, type, function, source-file, and Wasm module sizes.
+- **Complexity attribution**: top source files by AST nodes/declarations/emitted functions, top functions by AST
+  nodes and decoded Wasm body bytes (`--wasm-names`), generic monomorphization fan-out grouped back to each
+  generic `origin`, `const if` / `const for` expansion pressure relative to `expansion_limit` (100,000), and
+  lifetime-checker signals (`F_CHECKFREE`, reference-parameter and `root struct` density, recursive call-graph
+  SCCs, and `lifetime_ns` share of check time).
+- **Incremental cache & lifetime-island analysis** (`--cache-dir DIR`, `--explain-cache`, `--check-warm`,
+  `--compare-edit FILE=MODIFIED_FILE`, `--snapshot-before FILE`): inspects `m_*.manifest`, `l_*.life`, and
+  `is_*.isl`/`.isld` before and after builds, verifies cold-vs-warm hits, and attributes invalidations to exact
+  changed sources/`.build`/`embed_file` entries, token-identical comment edits, global/type/signature vs body-only
+  changes, `F_CHECKFREE` presence, or build-flag changes.
+
+```sh
+bin/goose-tools compile-profile --rounds 3 --top 10 src/main.goose
+bin/goose-tools compile-profile --check-warm tests/performance/costs.goose
+bin/goose-tools compile-profile --cache-dir build/cache --explain-cache src/main.goose
+bin/goose-tools compile-profile --compare-edit lib.goose=lib_v2.goose --json main.goose
+```
+
 ## Tests
 
 ```sh
@@ -461,8 +624,13 @@ python3 tests/test_format.py
 python3 tests/test_lsp.py
 python3 tests/test_lint.py
 python3 tests/test_expand_audit.py
+python3 tests/test_inspect_bloat.py
 python3 tests/test_performance.py
+python3 tests/test_verify_gain.py
 python3 tests/test_costs.py
+python3 tests/test_compile_profile.py
+python3 tests/test_regions.py
+python3 tests/test_reduce.py
 ```
 
 MIT licensed. See [THIRD_PARTY.md](THIRD_PARTY.md) for the parts from elsewhere.
