@@ -1,17 +1,33 @@
-// Command lines for lint and lsp. The server needs two programs. The lifetime
-// checker follows a program's tables apart only where each is a local here:
-// through a struct or a function that makes a program, clearing one table
-// counts as clearing them all.
+// Command lines for lsp, lint, expand and audit. The server and linter need two
+// programs. The lifetime checker follows a program's tables apart only where
+// each is a local here: through a struct or a function that makes a program,
+// clearing one table counts as clearing them all.
 import std;
 import os;
 import lsp.server;
 import lint;
 import catalogue;
+import expand;
+import audit;
 
-fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
-    let name = if lint { "goose-tools lint: " } else { "goose-tools lsp: " };
+const MODE_LSP: i64 = 0;
+const MODE_LINT: i64 = 1;
+const MODE_EXPAND: i64 = 2;
+const MODE_AUDIT: i64 = 3;
+
+fn checker_main(arguments: u8[:][:], mode: i64) -> i64 {
+    let lint = mode == MODE_LINT;
+    let expand = mode == MODE_EXPAND;
+    let audit = mode == MODE_AUDIT;
+    let needs_entry = lint || expand || audit;
+    let name = if lint { "goose-tools lint: " } else if expand { "goose-tools expand: " } else if audit {
+        "goose-tools audit: "
+    } else { "goose-tools lsp: " };
     var entry: u8[>..] = [];
+    var filter: u8[>..] = [];
     var options = LintOptions {};
+    var expand_options = ExpandOptions {};
+    var audit_options = AuditOptions {};
     var catalogue = false;
     var explain = -1;
     var i = 0;
@@ -62,9 +78,102 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             options.diff = true;
             continue;
         }
-        if !lint && a == "--stdio" { continue; }
+        if expand && a == "--json" {
+            expand_options.json = true;
+            continue;
+        }
+        if expand && a == "--no-format" {
+            expand_options.no_format = true;
+            continue;
+        }
+        if expand && a == "--include-stdlib" {
+            expand_options.include_stdlib = true;
+            continue;
+        }
+        if expand && a == "--kind" {
+            if i >= arguments.len {
+                fmt_error(name, "--kind requires one of: all, const, generic, coro");
+                return 2;
+            }
+            let k = arguments[i];
+            i++;
+            if !expand_options.kind_set {
+                expand_options.kind_set = true;
+                expand_options.want_generic = false;
+                expand_options.want_const = false;
+                expand_options.want_coro = false;
+            }
+            if k == "all" {
+                expand_options.want_generic = true;
+                expand_options.want_const = true;
+                expand_options.want_coro = true;
+            } else if k == "generic" {
+                expand_options.want_generic = true;
+            } else if k == "const" {
+                expand_options.want_const = true;
+            } else if k == "coro" {
+                expand_options.want_coro = true;
+            } else {
+                fmt_error(name, "unknown --kind (expected all, const, generic, or coro): ", k);
+                return 2;
+            }
+            continue;
+        }
+        if expand && a == "--filter" {
+            if i >= arguments.len {
+                fmt_error(name, "--filter requires a name");
+                return 2;
+            }
+            filter.clear();
+            filter.append(arguments[i]);
+            i++;
+            continue;
+        }
+        if audit && a == "--json" {
+            audit_options.json = true;
+            continue;
+        }
+        if audit && a == "--include-stdlib" {
+            audit_options.include_stdlib = true;
+            continue;
+        }
+        if audit && a == "--fail-on" {
+            if i >= arguments.len {
+                fmt_error(
+                    name,
+                    "--fail-on requires one of: extern, trusted, unsafe-cast, embed, thread-global"
+                );
+                return 2;
+            }
+            let k = arguments[i];
+            i++;
+            if k == "extern" {
+                audit_options.fail_extern = true;
+            } else if k == "trusted" {
+                audit_options.fail_trusted = true;
+            } else if k == "unsafe-cast" {
+                audit_options.fail_unsafe_cast = true;
+            } else if k == "embed" {
+                audit_options.fail_embed = true;
+            } else if k == "thread-global" {
+                audit_options.fail_thread_global = true;
+            } else {
+                fmt_error(
+                    name,
+                    "unknown --fail-on kind (expected extern, trusted, unsafe-cast, embed, or thread-global): ",
+                    k
+                );
+                return 2;
+            }
+            continue;
+        }
+        if mode == MODE_LSP && a == "--stdio" { continue; }
         if a == "--help" || a == "-h" {
-            write_stdout(if lint { LINT_USAGE } else { LSP_USAGE });
+            write_stdout(
+                if lint { LINT_USAGE } else if expand { EXPAND_USAGE } else if audit {
+                    AUDIT_USAGE
+                } else { LSP_USAGE }
+            );
             return 0;
         }
         if a == "--stdlib" && i < arguments.len {
@@ -76,7 +185,7 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             i++;
             continue;
         }
-        if lint && a.len > 0 && a[0] != '-' {
+        if needs_entry && a.len > 0 && a[0] != '-' {
             if entry.len > 0 {
                 fmt_error(name, "give one entry file");
                 return 2;
@@ -123,8 +232,10 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
         fmt_error(name, "--diff cannot be combined with --json");
         return 2;
     }
-    if lint && entry.len == 0 {
-        write_stderr(LINT_USAGE);
+    if needs_entry && entry.len == 0 {
+        write_stderr(
+            if lint { LINT_USAGE } else if expand { EXPAND_USAGE } else { AUDIT_USAGE }
+        );
         return 2;
     }
     if !file_exists(str(standard_library, "/std.goose")) {
@@ -264,6 +375,17 @@ fn checker_main(arguments: u8[:][:], lint: bool) -> i64 {
             entry,
             options
         );
+    }
+    if expand {
+        return expand_run(
+            a,
+            entry,
+            filter,
+            expand_options
+        );
+    }
+    if audit {
+        return audit_run(a, entry, audit_options);
     }
     var state = State {};
     var v = Server {

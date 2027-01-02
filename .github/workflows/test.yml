@@ -28,6 +28,7 @@ jobs:
       - run: python3 tests/test_reduce.py
       - run: python3 tests/test_lsp.py
       - run: python3 tests/test_lint.py
+      - run: python3 tests/test_expand_audit.py
       - run: python3 tests/test_inspect_bloat.py
       - run: python3 tests/test_performance.py
       - run: python3 tests/test_verify_gain.py
